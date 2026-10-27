@@ -18,6 +18,7 @@
 package pulsar
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -108,6 +109,30 @@ func (i *immediateAckGroupingTracker) flushAndClean() {
 }
 
 func (i *immediateAckGroupingTracker) close() {
+}
+
+// nonPersistentAckGroupingTracker is a no-op tracker for non-persistent
+// topics. Non-persistent messages all carry the placeholder MessageID
+// (ledgerID=0, entryID=0), so grouping acks by MessageID would mark every
+// message after the first acked one as a duplicate. Acknowledgments are
+// meaningless there anyway — nothing is persisted — so this tracker
+// discards them and never reports a duplicate, like the Java and C++
+// clients' non-persistent trackers.
+type nonPersistentAckGroupingTracker struct{}
+
+func (*nonPersistentAckGroupingTracker) add(_ MessageID)              {}
+func (*nonPersistentAckGroupingTracker) addCumulative(_ MessageID)    {}
+func (*nonPersistentAckGroupingTracker) isDuplicate(_ MessageID) bool { return false }
+func (*nonPersistentAckGroupingTracker) flush()                       {}
+func (*nonPersistentAckGroupingTracker) flushAndClean()               {}
+func (*nonPersistentAckGroupingTracker) close()                       {}
+
+func newNonPersistentAckGroupingTracker() ackGroupingTracker {
+	return &nonPersistentAckGroupingTracker{}
+}
+
+func isNonPersistentTopic(topic string) bool {
+	return strings.HasPrefix(topic, "non-persistent://")
 }
 
 type position struct {
