@@ -326,6 +326,7 @@ func newClosableTestProducer(t *testing.T, maxPending int) *partitionProducer {
 		client: &client{
 			rpcClient: &closeTestRPC{},
 			memLimit:  internal.NewMemoryLimitController(1<<20, 0),
+			metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
 		},
 		topic:            "topic",
 		log:              plog.DefaultNopLogger(),
@@ -334,6 +335,7 @@ func newClosableTestProducer(t *testing.T, maxPending int) *partitionProducer {
 		cmdChan:          make(chan interface{}, 10),
 		closedCh:         make(chan struct{}),
 		selfClosedCh:     make(chan struct{}),
+		closingCh:        make(chan struct{}),
 		loopDone:         make(chan struct{}),
 		connectClosedCh:  make(chan *connectionClosed, 1),
 		batchFlushTicker: time.NewTicker(time.Hour),
@@ -471,6 +473,7 @@ func TestSendAsyncBlockedWhenProducerClosesDoesNotPanic(t *testing.T) {
 func TestFlushBlockedWhenProducerClosesDoesNotPanic(t *testing.T) {
 	p := newClosableTestProducer(t, 1)
 	// No event loop runs here, so the full cmdChan keeps FlushWithCtx blocked on its send.
+	close(p.loopDone)
 	for i := 0; i < cap(p.cmdChan); i++ {
 		p.cmdChan <- &flushRequest{doneCh: make(chan struct{})}
 	}
@@ -538,6 +541,7 @@ func TestCloseAfterSelfCloseFinishedReturns(t *testing.T) {
 func TestCloseBlockedOnFullCmdChanReturnsWhenProducerClosesItself(t *testing.T) {
 	p := newClosableTestProducer(t, 1)
 	// No event loop runs, so the full cmdChan keeps Close blocked on its send.
+	close(p.loopDone)
 	for i := 0; i < cap(p.cmdChan); i++ {
 		p.cmdChan <- &flushRequest{doneCh: make(chan struct{})}
 	}
@@ -702,8 +706,9 @@ func TestFlushWhilePendingMessagesFailReturnsError(t *testing.T) {
 }
 
 // The producer closes itself with two pending messages, and the first callback is held. A Flush queued before that
-// can still be handled by the event loop after the teardown took the pending messages out of pendingQueue. It must
-// not report success for messages that are being failed.
+// can still be handled by the event loop once the producer is closing. The teardown waits for the loop to exit
+// before it takes the pending messages, so the flush waits for them. It must not report success for messages that
+// are being failed.
 func TestQueuedFlushDuringSelfCloseReturnsError(t *testing.T) {
 	p := newClosableTestProducer(t, 2)
 	p.options = &ProducerOptions{DisableBatching: true}
@@ -729,10 +734,13 @@ func TestQueuedFlushDuringSelfCloseReturnsError(t *testing.T) {
 	awaitSignal(t, ctx.waiting, "Flush to wait for its request")
 
 	selfCloseDone := runAsync(func() { p.doClose(ErrTopicTerminated) })
+	// Play the event loop, which may still pick the flush request after closingCh is closed, and then exits.
+	awaitSignal(t, p.closingCh, "the producer to start closing")
+	p.internalFlush(fr)
+	close(p.loopDone)
 	awaitSignal(t, cbEntered, "the first pending callback to run")
 
-	// Play the event loop, which may pick the flush request after closedCh is closed, then let Flush see both.
-	p.internalFlush(fr)
+	// Let Flush see closedCh and its request.
 	close(ctx.release)
 	select {
 	case err := <-flushErr:
@@ -744,6 +752,9 @@ func TestQueuedFlushDuringSelfCloseReturnsError(t *testing.T) {
 	close(cbRelease)
 	awaitSignal(t, selfCloseDone, "the self-close to finish")
 	require.ErrorIs(t, <-cbErr, ErrTopicTerminated)
+	// The flush request waited for the last pending message, and got its error.
+	awaitSignal(t, fr.doneCh, "the flush request to complete")
+	require.ErrorIs(t, fr.err, ErrTopicTerminated)
 }
 
 // The producer closes itself with two pending messages, and the first callback is held. The teardown returns the
@@ -751,6 +762,8 @@ func TestQueuedFlushDuringSelfCloseReturnsError(t *testing.T) {
 // still holds its payload, and other producers of the client share that limit.
 func TestSelfCloseKeepsMemoryOfPendingMessagesUntilTheyFail(t *testing.T) {
 	p := newClosableTestProducer(t, 2)
+	// No event loop runs. Mark the loop as already exited.
+	close(p.loopDone)
 	memory := p.client.memLimit
 	cbEntered, cbRelease := make(chan struct{}), make(chan struct{})
 	addPendingSendWithMemory(t, p, 100, func(_ MessageID, _ *ProducerMessage, _ error) {
@@ -775,4 +788,79 @@ func TestSelfCloseKeepsMemoryOfPendingMessagesUntilTheyFail(t *testing.T) {
 	awaitSignal(t, selfCloseDone, "the self-close to finish")
 	require.Zero(t, <-usageInSecondCallback)
 	require.Zero(t, memory.CurrentUsage())
+}
+
+// Regression for #1582: send requests still buffered in dataChan when the producer closes itself must fail
+// with the close reason, and must release their permits and memory reservations.
+func TestBufferedSendRequestsFailWhenProducerCloses(t *testing.T) {
+	p := newClosableTestProducer(t, 10)
+	// No event loop runs, so the requests stay in dataChan. Mark the loop as already exited.
+	close(p.loopDone)
+
+	const n = 3
+	results := make(chan error, n)
+	for i := 0; i < n; i++ {
+		p.SendAsync(context.Background(), &ProducerMessage{Payload: make([]byte, 1024)},
+			func(_ MessageID, _ *ProducerMessage, err error) { results <- err })
+	}
+	require.Len(t, p.dataChan, n)
+	require.Positive(t, p.client.memLimit.CurrentUsage())
+
+	p.doClose(ErrTopicTerminated)
+
+	for i := 0; i < n; i++ {
+		select {
+		case err := <-results:
+			require.ErrorIs(t, err, ErrTopicTerminated)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("callback %d of %d was never invoked", i+1, n)
+		}
+	}
+	require.Zero(t, p.client.memLimit.CurrentUsage())
+	for i := 0; i < 10; i++ {
+		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released", i)
+	}
+}
+
+// Regression for #1582: messages still in the open batch when the producer closes itself must fail their
+// callbacks and release their memory reservations.
+func TestBatchedMessagesFailWhenProducerCloses(t *testing.T) {
+	p := newClosableTestProducer(t, 10)
+	provider, err := GetBatcherBuilderProvider(DefaultBatchBuilder)
+	require.NoError(t, err)
+	p.batchBuilder, err = provider(1000, 128*1024, 5*1024*1024, "test", 1, pb.CompressionType_NONE,
+		compression.Level(0), buffersPool, p.client.metrics, p.log, internalcrypto.NewNoopEncryptor())
+	require.NoError(t, err)
+	p.encryptor = internalcrypto.NewNoopEncryptor()
+	p.sequenceIDGenerator = new(uint64)
+	// No event loop runs. Feed requests into the batch builder the way the loop does, one at a time.
+	close(p.loopDone)
+
+	const n = 5
+	results := make(chan error, n)
+	for i := 0; i < n; i++ {
+		p.SendAsync(context.Background(), &ProducerMessage{Payload: make([]byte, 1024)},
+			func(_ MessageID, _ *ProducerMessage, err error) { results <- err })
+	}
+	for i := 0; i < n; i++ {
+		p.internalSend(<-p.dataChan)
+	}
+	// The messages must be held in the open batch, not in pendingQueue, or this does not test the batch path.
+	require.Zero(t, p.pendingQueue.Size())
+	require.Positive(t, p.client.memLimit.CurrentUsage())
+
+	p.doClose(ErrTopicTerminated)
+
+	for i := 0; i < n; i++ {
+		select {
+		case err := <-results:
+			require.ErrorIs(t, err, ErrTopicTerminated)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("batched callback %d of %d was never invoked", i+1, n)
+		}
+	}
+	require.Zero(t, p.client.memLimit.CurrentUsage())
+	for i := 0; i < 10; i++ {
+		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released", i)
+	}
 }
