@@ -20,6 +20,7 @@ package pulsar
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -467,6 +468,7 @@ func TestRaiseLastSequenceID(t *testing.T) {
 // lowering LastSequenceID, including when it is read from the send callback.
 func TestReceivedSendReceiptKeepsRecoveredLastSequenceID(t *testing.T) {
 	p, q := newReceiptTestProducer()
+	p.topic = "persistent://public/default/topic"
 	p.raiseLastSequenceID(9)
 
 	seenInCallback, callbackErrs := enqueuePendingSends(p, 8, 9)
@@ -487,6 +489,26 @@ func TestReceivedSendReceiptKeepsRecoveredLastSequenceID(t *testing.T) {
 	require.NoError(t, callbackErrs[9])
 	require.Equal(t, int64(9), seenInCallback[9])
 	require.Equal(t, int64(9), p.LastSequenceID())
+	require.Zero(t, q.Size())
+}
+
+// TestReceivedSendReceiptNonPersistentDropStoresSequenceID covers a non-persistent topic, where the
+// broker also answers with ledger and entry id -1 when it drops a send at its per-connection in-flight
+// limit. Non-persistent topics have no deduplication, so that receipt is not a replay and keeps the
+// plain store: the callback for custom id 8 observes 8 even though LastSequenceID was 9.
+func TestReceivedSendReceiptNonPersistentDropStoresSequenceID(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	p.topic = "non-persistent://public/default/topic"
+	atomic.StoreInt64(&p.lastSequenceID, 9)
+
+	seenInCallback, callbackErrs := enqueuePendingSends(p, 8)
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(8),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(^uint64(0)), EntryId: proto.Uint64(^uint64(0))},
+	})
+	require.NoError(t, callbackErrs[8])
+	require.Equal(t, int64(8), seenInCallback[8])
+	require.Equal(t, int64(8), p.LastSequenceID())
 	require.Zero(t, q.Size())
 }
 

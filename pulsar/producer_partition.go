@@ -1590,19 +1590,21 @@ func (p *partitionProducer) LastSequenceID() int64 {
 
 // updateLastSequenceID records the sequence id acknowledged by a send receipt. An ordinary receipt
 // stores it as is, so LastSequenceID reports the most recently published id even when explicit
-// sequence ids go backwards. A receipt for a send the broker deduplicated (ledger and entry id -1)
-// may be a replay of a message persisted before a reconnect whose receipt was lost; it only raises
-// the value, so it cannot move LastSequenceID behind the id recovered from ProducerSuccess.
+// sequence ids go backwards. On a persistent topic, a receipt for a send the broker deduplicated
+// (ledger and entry id -1) may be a replay of a message persisted before a reconnect whose receipt was
+// lost; it only raises the value, so it cannot move LastSequenceID behind the id recovered from
+// ProducerSuccess.
 func (p *partitionProducer) updateLastSequenceID(response *pb.CommandSendReceipt, sequenceID int64) {
-	if isDuplicateSendReceipt(response) {
+	if isDuplicateSendReceipt(response) && !internal.IsNonPersistentTopic(p.topic) {
 		p.raiseLastSequenceID(sequenceID)
 		return
 	}
 	atomic.StoreInt64(&p.lastSequenceID, sequenceID)
 }
 
-// isDuplicateSendReceipt reports whether the broker answered the send as a duplicate, which it does
-// with ledger and entry id -1.
+// isDuplicateSendReceipt reports whether the receipt carries ledger and entry id -1. On a persistent
+// topic the broker sends that for a duplicate. Non-persistent topics have no deduplication; there the
+// broker sends it when it drops the send at its per-connection in-flight limit.
 func isDuplicateSendReceipt(response *pb.CommandSendReceipt) bool {
 	id := response.GetMessageId()
 	return int64(id.GetLedgerId()) == -1 && int64(id.GetEntryId()) == -1

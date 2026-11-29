@@ -106,6 +106,12 @@ func ParseTopicName(topic string) (*TopicName, error) {
 	return tn, nil
 }
 
+// IsNonPersistentTopic reports whether the topic is in the non-persistent domain. A short topic
+// name has no domain and resolves to a persistent topic.
+func IsNonPersistentTopic(topic string) bool {
+	return strings.HasPrefix(topic, "non-persistent://")
+}
+
 func TopicNameWithoutPartitionPart(tn *TopicName) string {
 	if tn == nil {
 		return ""
