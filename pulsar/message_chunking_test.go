@@ -405,9 +405,8 @@ func TestChunkSize(t *testing.T) {
 	// The proto messageMetaData size as following. (all with tag) (maxMessageSize = 1024 * 1024)
 	// | producerName | sequenceID | publishTime | uncompressedSize |
 	// | ------------ | ---------- | ----------- | ---------------- |
-	// | 6            | 11         | 7           | 4                |
-	// The automatic sequence id is assigned after the chunks are sized, so the widest one is budgeted.
-	payloadChunkSize := _brokerMaxMessageSize - 28
+	// | 6            | 2          | 7           | 4                |
+	payloadChunkSize := _brokerMaxMessageSize - 19
 
 	topic := newTopicName()
 
@@ -555,7 +554,7 @@ func sendSingleChunk(p Producer, uuid string, chunkID int, totalChunks int) {
 	mm.NumChunksFromMsg = proto.Int32(int32(totalChunks))
 	mm.TotalChunkMsgSize = proto.Int32(int32(len(wholePayload)))
 	mm.ChunkId = proto.Int32(int32(chunkID))
-	producerImpl.updateMetadataSeqID(mm, msg, true)
+	producerImpl.updateMetadataSeqID(mm, msg)
 	producerImpl.internalSingleSend(
 		mm,
 		msg.Payload,

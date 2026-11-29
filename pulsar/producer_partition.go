@@ -668,9 +668,12 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 
 	// Write the messages buffered in the batch before this one, which then takes the next sequence
 	// id. Sequence ids go out in increasing order, so the broker's deduplication never sees an id
-	// below the highest_sequence_id of a batch it has already persisted.
-	p.internalFlushCurrentBatch()
-	p.updateMetadataSeqID(sr.mm, sr.msg, true)
+	// below the highest_sequence_id of a batch it has already persisted. A chunking producer has
+	// no batch and already took its id in updateMetaData, where the chunks were sized with it.
+	if !p.options.EnableChunking {
+		p.internalFlushCurrentBatch()
+		p.updateMetadataSeqID(sr.mm, sr.msg)
+	}
 
 	if sr.totalChunks <= 1 {
 		p.internalSingleSend(sr.mm, sr.compressedPayload, sr, uint32(sr.maxMessageSize))
@@ -781,18 +784,11 @@ func (p *partitionProducer) genMetadata(msg *ProducerMessage,
 	return
 }
 
-// updateMetadataSeqID sets the message's sequence id: the one set by the application if any,
-// otherwise the next automatic id. An automatic id is only taken from the generator when reserve
-// is true, which must happen on the event loop; otherwise it is set to math.MaxUint64, whose
-// varint encoding is the widest, so that a metadata size computed from it is never too small.
-func (p *partitionProducer) updateMetadataSeqID(mm *pb.MessageMetadata, msg *ProducerMessage, reserve bool) {
-	switch {
-	case msg.SequenceID != nil:
+func (p *partitionProducer) updateMetadataSeqID(mm *pb.MessageMetadata, msg *ProducerMessage) {
+	if msg.SequenceID != nil {
 		mm.SequenceId = proto.Uint64(uint64(*msg.SequenceID))
-	case reserve:
+	} else {
 		mm.SequenceId = proto.Uint64(internal.GetAndAdd(p.sequenceIDGenerator, 1))
-	default:
-		mm.SequenceId = proto.Uint64(math.MaxUint64)
 	}
 }
 
@@ -1300,12 +1296,12 @@ func (p *partitionProducer) updateMetaData(sr *sendRequest) {
 		sr.msg.ReplicationClusters == nil &&
 		deliverAt.UnixNano() < 0
 
-	if !sr.sendAsBatch {
-		// Set the sequence id now so the metadata size used to split chunks accounts for it. The event
-		// loop assigns an automatic id in internalSend, like it does for batched messages, so that
-		// sequence ids reach the broker in increasing order. That id is not known yet and may take
-		// more bytes to encode than any estimate, so budget the widest one until then.
-		p.updateMetadataSeqID(sr.mm, sr.msg, false)
+	if p.options.EnableChunking {
+		// Chunking requires batching to be disabled, so there is no batch to keep the sequence ids
+		// in order with. Take the id now so that the chunks are sized, and the queue permits charged,
+		// for the exact metadata that is sent. Other unbatched sends take their id on the event
+		// loop, in internalSend, after the batch buffered before them is written.
+		p.updateMetadataSeqID(sr.mm, sr.msg)
 	}
 
 	sr.deliverAt = deliverAt

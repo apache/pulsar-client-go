@@ -774,10 +774,11 @@ func exactFitPayloadSize(p *partitionProducer, msg *ProducerMessage, seqID uint6
 	return size
 }
 
-// An automatic sequence id is assigned on the event loop, so it can be larger, and take more bytes
-// to encode, than the one known when the chunks are sized. A message that fits exactly with id 127
-// must still fit when another send takes 127 and it gets 128, whose varint is one byte longer.
-func TestChunkSizingBudgetsAutomaticSequenceIDWidth(t *testing.T) {
+// A chunking producer takes the automatic sequence id when it sizes the chunks, so the id on the
+// wire is the one the size was computed for. A message that fits exactly with id 127 is sent whole
+// with id 127, even when a send prepared after it reaches the event loop first and takes 128, whose
+// varint is one byte longer.
+func TestChunkSizingUsesTheAutomaticSequenceIDItSends(t *testing.T) {
 	cnx := &frameRecordingConnection{}
 	p := newSequenceTestProducer(t, cnx)
 	p.options.EnableChunking = true
@@ -789,22 +790,19 @@ func TestChunkSizingBudgetsAutomaticSequenceIDWidth(t *testing.T) {
 	var sendErr error
 	sr := prepareSend(t, p, msg, false)
 	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+	require.Equal(t, 1, sr.totalChunks)
 
-	// An intervening send takes sequence id 127.
+	// A send prepared later reaches the event loop first.
 	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("intervening")}, false))
 	require.Len(t, cnx.sends, 1)
-	require.Equal(t, uint64(127), cnx.sends[0].GetSequenceId())
+	require.Equal(t, uint64(128), cnx.sends[0].GetSequenceId())
 
 	p.internalSend(sr)
 
-	// Sized with the widest sequence id, the message no longer fits in one chunk, so it is split
-	// instead of being rejected for exceeding the max message size.
 	require.NoError(t, sendErr)
-	require.Equal(t, 2, sr.totalChunks)
-	require.Len(t, cnx.sends, 3)
-	for _, send := range cnx.sends[1:] {
-		require.Equal(t, uint64(128), send.GetSequenceId())
-	}
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, uint64(127), cnx.sends[1].GetSequenceId())
+	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[1])
 }
 
 // A sequence id set by the application is known when the chunks are sized, so a message that fits
@@ -828,5 +826,34 @@ func TestChunkSizingIsExactForExplicitSequenceID(t *testing.T) {
 	require.NoError(t, sendErr)
 	require.Len(t, cnx.sends, 1)
 	require.Equal(t, uint64(id), cnx.sends[0].GetSequenceId())
+	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+}
+
+// A chunking producer with a single queue slot must send a message that fits exactly in one frame:
+// planning it as two chunks would need two permits and fail with ErrSendQueueIsFull on an empty queue.
+func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+	p.options.MaxPendingMessages = 1
+	p.options.DisableBlockIfQueueFull = true
+	p.publishSemaphore = internal.NewSemaphore(1)
+	p.client.memLimit = internal.NewMemoryLimitController(64*1024*1024, 0)
+
+	msg := &ProducerMessage{}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 0))
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.ctx = context.Background()
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+
+	require.NoError(t, p.reserveResources(sr))
+	require.Equal(t, 1, sr.totalChunks)
+	p.internalSend(sr)
+
+	require.NoError(t, sendErr)
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
 }
