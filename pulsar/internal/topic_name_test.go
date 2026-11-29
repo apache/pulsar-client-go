@@ -212,6 +212,10 @@ func TestIsPartitionTopicName(t *testing.T) {
 		{"persistent://public/default/my-topic-partition--1", false},
 		{"persistent://public/default/my-topic-partition-+1", false},
 		{"persistent://public/default/my-topic-partition-01", false},
+		// Java parses the index as an int, so an index beyond int32 range does not name a partition.
+		{"persistent://public/default/my-topic-partition-2147483647", true},
+		{"persistent://public/default/my-topic-partition-2147483648", false},
+		{"persistent://public/default/my-topic-partition-9223372036854775808", false},
 	}
 	for _, test := range tests {
 		assert.Equal(t, test.expected, IsPartitionTopicName(test.topic), test.topic)

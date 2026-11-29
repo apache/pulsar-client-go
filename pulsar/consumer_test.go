@@ -7270,6 +7270,20 @@ func TestNegativeOnePartitionIndexAcceptedOnNonPartitionedTopicWithPartitionToke
 	assert.Equal(t, 1, size)
 }
 
+// The Java client parses the partition index as an int, so a "-partition-<index>" suffix beyond int32
+// range does not name a partition. A consumer of such a non-partitioned topic must accept partition index -1.
+func TestNegativeOnePartitionIndexAcceptedOnNonPartitionedTopicWithOutOfRangePartitionSuffix(t *testing.T) {
+	const topic = "persistent://public/default/orders-partition-2147483648"
+	msgID := NewMessageID(1, 2, -1, -1)
+
+	c, pc := newSinglePartitionConsumerForAckTestWithTopic(t, topic, false)
+	var acked []MessageID
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { acked = append(acked, id) }, nil, nil)
+	require.NoError(t, c.AckID(msgID))
+	require.Len(t, acked, 1)
+}
+
 func TestAckIDListWithResponseRejectsNegativeOnePartitionIndexOnPartitionOfPartitionedTopic(t *testing.T) {
 	_, pc := newSinglePartitionConsumerForAckTestWithTopic(t,
 		"persistent://public/default/test-topic-partition-0", true)
