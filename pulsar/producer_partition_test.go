@@ -635,10 +635,12 @@ func TestReceivedSendReceiptUpdatesLastSequenceIDToHighest(t *testing.T) {
 	}
 }
 
-// frameRecordingConnection records the SEND commands written to the connection.
+// frameRecordingConnection records the SEND commands written to the connection, and the size of
+// each message's metadata and payload, which the broker limits to the max message size.
 type frameRecordingConnection struct {
 	dummyConnection
-	sends []*pb.CommandSend
+	sends    []*pb.CommandSend
+	msgSizes []int
 }
 
 func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Buffer) {
@@ -649,6 +651,8 @@ func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Bu
 		panic(err)
 	}
 	c.sends = append(c.sends, cmd.GetSend())
+	// [TOTAL_SIZE] [CMD_SIZE][CMD] [MAGIC_NUMBER][CHECKSUM] [METADATA_SIZE][METADATA] [PAYLOAD]
+	c.msgSizes = append(c.msgSizes, len(frame)-8-int(cmdSize)-2-4-4)
 }
 
 func newSequenceTestProducer(t *testing.T, cnx internal.Connection) *partitionProducer {
@@ -752,4 +756,77 @@ func TestExplicitSequenceIDIsKeptForUnbatchedSend(t *testing.T) {
 	require.Len(t, cnx.sends, 2)
 	require.Equal(t, uint64(42), cnx.sends[0].GetSequenceId())
 	require.Equal(t, uint64(0), cnx.sends[1].GetSequenceId())
+}
+
+// exactFitPayloadSize returns the payload size that, with the metadata of msg carrying sequence id
+// seqID, makes a message of exactly the connection's max message size.
+func exactFitPayloadSize(p *partitionProducer, msg *ProducerMessage, seqID uint64) int {
+	maxSize := int(p._getConn().GetMaxMessageSize())
+	size := maxSize
+	if msg.Payload == nil {
+		msg.Payload = []byte{} // a nil payload would mark the metadata null_value
+	}
+	for i := 0; i < 3; i++ { // the uncompressed size field depends on the payload size
+		mm := p.genMetadata(msg, size, time.Time{})
+		mm.SequenceId = proto.Uint64(seqID)
+		size = maxSize - proto.Size(mm)
+	}
+	return size
+}
+
+// An automatic sequence id is assigned on the event loop, so it can be larger, and take more bytes
+// to encode, than the one known when the chunks are sized. A message that fits exactly with id 127
+// must still fit when another send takes 127 and it gets 128, whose varint is one byte longer.
+func TestChunkSizingBudgetsAutomaticSequenceIDWidth(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+	*p.sequenceIDGenerator = 127
+
+	msg := &ProducerMessage{}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 127))
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+
+	// An intervening send takes sequence id 127.
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("intervening")}, false))
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(127), cnx.sends[0].GetSequenceId())
+
+	p.internalSend(sr)
+
+	// Sized with the widest sequence id, the message no longer fits in one chunk, so it is split
+	// instead of being rejected for exceeding the max message size.
+	require.NoError(t, sendErr)
+	require.Equal(t, 2, sr.totalChunks)
+	require.Len(t, cnx.sends, 3)
+	for _, send := range cnx.sends[1:] {
+		require.Equal(t, uint64(128), send.GetSequenceId())
+	}
+}
+
+// A sequence id set by the application is known when the chunks are sized, so a message that fits
+// exactly with it is still sent as a single message.
+func TestChunkSizingIsExactForExplicitSequenceID(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+
+	id := int64(128)
+	msg := &ProducerMessage{SequenceID: &id}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, uint64(id)))
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+	require.Equal(t, 1, sr.totalChunks)
+
+	p.internalSend(sr)
+
+	require.NoError(t, sendErr)
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(id), cnx.sends[0].GetSequenceId())
+	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
 }
