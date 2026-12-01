@@ -1980,7 +1980,7 @@ func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeCons
 	// stall until OperationTimeout. Ignore closes from stale connections.
 	if closeConsumer != nil {
 		switch pc.connectCanceler.cancelInFlight(cnx, &brokerClosedDuringConnectError{
-			assignedBrokerURL: assignedBrokerURL,
+			assignedBroker: newAssignedBrokerTarget(assignedBrokerURL, cnx),
 		}) {
 		case connectCancelMatched, connectCancelOtherConn:
 			return
@@ -2382,9 +2382,9 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 	}
 	bo := pc.backoffPolicyFunc()
 
-	var assignedBrokerURL string
+	var assignedBroker assignedBrokerTarget
 	if connectionClosed != nil && connectionClosed.HasURL() {
-		assignedBrokerURL = connectionClosed.assignedBrokerURL
+		assignedBroker = newAssignedBrokerTarget(connectionClosed.assignedBrokerURL, connectionClosed.cnx)
 	}
 
 	if maxRetry == 0 || pc.getConsumerState() != consumerReady {
@@ -2394,10 +2394,10 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 	// Match Java client's ConnectionHandler.connectionClosed behavior:
 	// when the broker did not assign a target broker URL, wait one initial backoff
 	// before the first reconnect attempt instead of immediately reconnecting.
-	if assignedBrokerURL == "" {
+	if assignedBroker.url == "" {
 		initialDelay := bo.Next()
 		pc.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": initialDelay,
 		}).Info("Reconnecting to broker")
 		timer := time.NewTimer(initialDelay)
@@ -2442,13 +2442,13 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		}
 
 		redirectedBeforeAttempt := pc.getRedirectedClusterURI()
-		if assignedBrokerURL != "" {
-			seenAssigned[assignedBrokerURL] = struct{}{}
+		if assignedBroker.url != "" {
+			seenAssigned[assignedBroker.url] = struct{}{}
 		}
-		err := pc.grabConn(assignedBrokerURL)
-		if assignedBrokerURL != "" {
+		err := pc.grabConnTarget(assignedBroker)
+		if assignedBroker.url != "" {
 			// Attempt connecting to the assigned broker just once
-			assignedBrokerURL = ""
+			assignedBroker = assignedBrokerTarget{}
 		}
 		if err == nil {
 			// Successfully reconnected
@@ -2498,9 +2498,9 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		}
 
 		if !redirectedThisAttempt {
-			if nextAssigned := extractAssignedBrokerURL(err); nextAssigned != "" {
-				assignedBrokerURL = nextAssigned
-				if _, seen := seenAssigned[nextAssigned]; !seen {
+			if nextAssigned := extractAssignedBrokerTarget(err); nextAssigned.url != "" {
+				assignedBroker = nextAssigned
+				if _, seen := seenAssigned[nextAssigned.url]; !seen {
 					immediateRetry = true
 				}
 			}
@@ -2524,7 +2524,7 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		}
 		delayReconnectTime := bo.Next()
 		pc.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": delayReconnectTime,
 		}).Info("Reconnecting to broker")
 		return delayReconnectTime
@@ -2532,8 +2532,12 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 }
 
 func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
+	return pc.lookupTopicTarget(assignedBrokerTarget{url: brokerServiceURL})
+}
+
+func (pc *partitionConsumer) lookupTopicTarget(target assignedBrokerTarget) (*internal.LookupResult, error) {
 	redirectedURI := pc.getRedirectedClusterURI()
-	if len(brokerServiceURL) == 0 {
+	if len(target.url) == 0 {
 		lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get lookup service: %w", err)
@@ -2551,16 +2555,23 @@ func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.Loo
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lookup service: %w", err)
 	}
+	if target.hasProxy {
+		return lookupService.GetBrokerAddress(target.url, target.isProxied)
+	}
 	cnx := pc.loadConn()
 	if cnx == nil {
 		// Proxy mode cannot be inferred without an existing connection; fall back to fresh lookup.
 		return lookupService.Lookup(pc.topic)
 	}
-	return lookupService.GetBrokerAddress(brokerServiceURL, cnx.IsProxied())
+	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
 func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
-	lr, err := pc.lookupTopic(assignedBrokerURL)
+	return pc.grabConnTarget(assignedBrokerTarget{url: assignedBrokerURL})
+}
+
+func (pc *partitionConsumer) grabConnTarget(assignedBroker assignedBrokerTarget) error {
+	lr, err := pc.lookupTopicTarget(assignedBroker)
 	if err != nil {
 		return err
 	}

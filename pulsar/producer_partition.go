@@ -280,8 +280,12 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 }
 
 func (p *partitionProducer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
+	return p.lookupTopicTarget(assignedBrokerTarget{url: brokerServiceURL})
+}
+
+func (p *partitionProducer) lookupTopicTarget(target assignedBrokerTarget) (*internal.LookupResult, error) {
 	redirectedURI := p.getRedirectedClusterURI()
-	if len(brokerServiceURL) == 0 {
+	if len(target.url) == 0 {
 		lookupService, err := p.client.rpcClient.LookupService(redirectedURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get lookup service: %w", err)
@@ -299,20 +303,27 @@ func (p *partitionProducer) lookupTopic(brokerServiceURL string) (*internal.Look
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lookup service: %w", err)
 	}
+	if target.hasProxy {
+		return lookupService.GetBrokerAddress(target.url, target.isProxied)
+	}
 	cnx := p.loadConn()
 	if cnx == nil {
 		// Proxy mode cannot be inferred without an existing connection; fall back to fresh lookup.
 		return lookupService.Lookup(p.topic)
 	}
-	return lookupService.GetBrokerAddress(brokerServiceURL, cnx.IsProxied())
+	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
 func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
+	return p.grabCnxTarget(assignedBrokerTarget{url: assignedBrokerURL})
+}
+
+func (p *partitionProducer) grabCnxTarget(assignedBroker assignedBrokerTarget) error {
 	if !p.casProducerState(producerReady, producerConnecting) && p.isClosingOrClosed() {
 		// closing or closed
 		return ErrProducerClosed
 	}
-	lr, err := p.lookupTopic(assignedBrokerURL)
+	lr, err := p.lookupTopicTarget(assignedBroker)
 	if err != nil {
 		return err
 	}
@@ -457,6 +468,21 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 	return nil
 }
 
+type assignedBrokerTarget struct {
+	url       string
+	hasProxy  bool
+	isProxied bool
+}
+
+func newAssignedBrokerTarget(url string, cnx internal.Connection) assignedBrokerTarget {
+	target := assignedBrokerTarget{url: url}
+	if url != "" && cnx != nil {
+		target.hasProxy = true
+		target.isProxied = cnx.IsProxied()
+	}
+	return target
+}
+
 type connectionClosed struct {
 	cnx               internal.Connection
 	assignedBrokerURL string
@@ -467,7 +493,7 @@ func (cc *connectionClosed) HasURL() bool {
 }
 
 type brokerClosedDuringConnectError struct {
-	assignedBrokerURL string
+	assignedBroker assignedBrokerTarget
 }
 
 func (e *brokerClosedDuringConnectError) Error() string {
@@ -479,8 +505,8 @@ func (e *brokerClosedDuringConnectError) Unwrap() error {
 }
 
 type assignedBrokerError struct {
-	err               error
-	assignedBrokerURL string
+	err            error
+	assignedBroker assignedBrokerTarget
 }
 
 func (e *assignedBrokerError) Error() string {
@@ -491,16 +517,16 @@ func (e *assignedBrokerError) Unwrap() error {
 	return e.err
 }
 
-func extractAssignedBrokerURL(err error) string {
+func extractAssignedBrokerTarget(err error) assignedBrokerTarget {
 	var closedErr *brokerClosedDuringConnectError
 	if errors.As(err, &closedErr) {
-		return closedErr.assignedBrokerURL
+		return closedErr.assignedBroker
 	}
 	var assignedErr *assignedBrokerError
 	if errors.As(err, &assignedErr) {
-		return assignedErr.assignedBrokerURL
+		return assignedErr.assignedBroker
 	}
-	return ""
+	return assignedBrokerTarget{}
 }
 
 func mergeConnectCancelError(err error, cancelCause *brokerClosedDuringConnectError) error {
@@ -510,8 +536,8 @@ func mergeConnectCancelError(err error, cancelCause *brokerClosedDuringConnectEr
 	if err == nil {
 		return cancelCause
 	}
-	if cancelCause.assignedBrokerURL != "" && extractAssignedBrokerURL(err) == "" {
-		return &assignedBrokerError{err: err, assignedBrokerURL: cancelCause.assignedBrokerURL}
+	if cancelCause.assignedBroker.url != "" && extractAssignedBrokerTarget(err).url == "" {
+		return &assignedBrokerError{err: err, assignedBroker: cancelCause.assignedBroker}
 	}
 	return err
 }
@@ -644,7 +670,7 @@ func (p *partitionProducer) ConnectionClosed(cnx internal.Connection, closeProdu
 	// stall until OperationTimeout. Ignore closes from stale connections.
 	if closeProducer != nil {
 		switch p.connectCanceler.cancelInFlight(cnx, &brokerClosedDuringConnectError{
-			assignedBrokerURL: assignedBrokerURL,
+			assignedBroker: newAssignedBrokerTarget(assignedBrokerURL, cnx),
 		}) {
 		case connectCancelMatched, connectCancelOtherConn:
 			return
@@ -723,9 +749,9 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 
 	bo := p.backOffPolicyFunc()
 
-	var assignedBrokerURL string
+	var assignedBroker assignedBrokerTarget
 	if connectionClosed != nil && connectionClosed.HasURL() {
-		assignedBrokerURL = connectionClosed.assignedBrokerURL
+		assignedBroker = newAssignedBrokerTarget(connectionClosed.assignedBrokerURL, connectionClosed.cnx)
 	}
 
 	if maxRetry == 0 || p.isClosingOrClosed() {
@@ -736,10 +762,10 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 	// when the broker did not assign a target broker URL (e.g. generic disconnect
 	// or cluster migration), wait one initial backoff before the first reconnect
 	// attempt instead of immediately hammering the closing broker.
-	if assignedBrokerURL == "" {
+	if assignedBroker.url == "" {
 		initialDelay := bo.Next()
 		p.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": initialDelay,
 		}).Info("Reconnecting to broker")
 		timer := time.NewTimer(initialDelay)
@@ -771,14 +797,14 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 		}
 
 		redirectedBeforeAttempt := p.getRedirectedClusterURI()
-		if assignedBrokerURL != "" {
-			seenAssigned[assignedBrokerURL] = struct{}{}
+		if assignedBroker.url != "" {
+			seenAssigned[assignedBroker.url] = struct{}{}
 		}
 		atomic.AddUint64(&p.epoch, 1)
-		err := p.grabCnx(assignedBrokerURL)
-		if assignedBrokerURL != "" {
+		err := p.grabCnxTarget(assignedBroker)
+		if assignedBroker.url != "" {
 			// Only attempt once
-			assignedBrokerURL = ""
+			assignedBroker = assignedBrokerTarget{}
 		}
 		if err == nil {
 			// Successfully reconnected
@@ -845,9 +871,9 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 		p.log.WithError(err).Warn("Failed to reconnect to broker, will retry later.")
 
 		if !redirectedThisAttempt {
-			if nextAssigned := extractAssignedBrokerURL(err); nextAssigned != "" {
-				assignedBrokerURL = nextAssigned
-				if _, seen := seenAssigned[nextAssigned]; !seen {
+			if nextAssigned := extractAssignedBrokerTarget(err); nextAssigned.url != "" {
+				assignedBroker = nextAssigned
+				if _, seen := seenAssigned[nextAssigned.url]; !seen {
 					immediateRetry = true
 				}
 			}
@@ -872,7 +898,7 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 		}
 		delayReconnectTime := bo.Next()
 		p.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": delayReconnectTime,
 		}).Info("Reconnecting to broker")
 		return delayReconnectTime

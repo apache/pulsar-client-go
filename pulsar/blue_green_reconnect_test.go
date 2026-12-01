@@ -2021,6 +2021,148 @@ func TestLookupTopicFallsBackToLookupWhenConnIsNil(t *testing.T) {
 		"should fall back to Lookup instead of guessing proxy=false when conn is nil")
 }
 
+type dialRecord struct {
+	logicalHost  string
+	physicalHost string
+}
+
+type recordingDialPool struct {
+	internal.ConnectionPool
+	byKey map[dialRecord]internal.Connection
+	mu    sync.Mutex
+	dials []dialRecord
+}
+
+func (p *recordingDialPool) GetConnection(
+	logicalAddr *url.URL, physicalAddr *url.URL, _ int32,
+) (internal.Connection, error) {
+	rec := dialRecord{
+		logicalHost:  logicalAddr.Host,
+		physicalHost: physicalAddr.Host,
+	}
+	p.mu.Lock()
+	p.dials = append(p.dials, rec)
+	p.mu.Unlock()
+	if cnx, ok := p.byKey[rec]; ok {
+		return cnx, nil
+	}
+	return nil, errors.New("unexpected dial: logical=" + rec.logicalHost + " physical=" + rec.physicalHost)
+}
+
+func (p *recordingDialPool) getDials() []dialRecord {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]dialRecord, len(p.dials))
+	copy(out, p.dials)
+	return out
+}
+
+func TestConsumerDirectToProxyMigrationHandoffUsesAssigningConnProxyMode(t *testing.T) {
+	greenProxyURL, _ := url.Parse("pulsar://green-proxy:6650")
+	greenBrokerAURL, _ := url.Parse("pulsar://green-broker-a:6650")
+
+	// Start on a direct (non-proxied) blue connection, then migrate to a proxied green cluster.
+	blueDirectCnx := newMigrationMockConn("blue-direct")
+	blueDirectCnx.proxied = false
+	greenProxiedA := newMigrationMockConn("green-proxied-a")
+	greenProxiedB := newMigrationMockConn("green-proxied-b")
+
+	greenLookup := &trackingAssignedLookup{
+		proxyURL:   greenProxyURL,
+		lookupAddr: greenBrokerAURL,
+	}
+	var calls atomic.Int32
+	rpc := &migrationMockRPCClient{
+		lookups: map[string]internal.LookupService{
+			"pulsar://green-proxy:6650": greenLookup,
+		},
+		onRequest: func(
+			ctx context.Context, cnx internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+		) (*internal.RPCResult, error) {
+			require.Equal(t, pb.BaseCommand_SUBSCRIBE, cmdType)
+			if calls.Add(1) == 1 {
+				// While subscribe to green-broker-a (via green-proxy) is in flight,
+				// green-broker-a closes and assigns green-broker-b. grabConn rolls
+				// pc.conn back to blueDirectCnx (proxied=false) on error; the retry
+				// must still dial green-broker-b via green-proxy using greenProxiedA's
+				// proxy mode.
+				mc := cnx.(*migrationMockConn)
+				go func() {
+					mc.mu.Lock()
+					h := mc.consumer
+					mc.mu.Unlock()
+					h.ConnectionClosed(mc, &pb.CommandCloseConsumer{
+						ConsumerId:               proto.Uint64(1),
+						AssignedBrokerServiceUrl: proto.String("pulsar://green-broker-b:6650"),
+					})
+				}()
+				<-ctx.Done()
+				return nil, context.Cause(ctx)
+			}
+			return &internal.RPCResult{
+				Cnx: cnx,
+				Response: &pb.BaseCommand{
+					Type: pb.BaseCommand_SUCCESS.Enum(),
+				},
+			}, nil
+		},
+	}
+
+	pool := &recordingDialPool{
+		byKey: map[dialRecord]internal.Connection{
+			{logicalHost: "green-broker-a:6650", physicalHost: "green-proxy:6650"}: greenProxiedA,
+			{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"}: greenProxiedB,
+		},
+	}
+
+	bo := &fixedBackoffPolicy{delay: 5 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pc := &partitionConsumer{
+		client: &client{
+			cnxPool:   pool,
+			rpcClient: rpc,
+			log:       log.DefaultNopLogger(),
+		},
+		topic:                "persistent://public/default/direct-to-proxy",
+		consumerID:           1,
+		options:              &partitionConsumerOpts{subscription: "sub", subscriptionMode: Durable},
+		log:                  log.DefaultNopLogger(),
+		compressionProviders: sync.Map{},
+		connectedCh:          make(chan struct{}, 2),
+		connectClosedCh:      make(chan *connectionClosed, 1),
+		queueCh:              make(chan []*message, 1),
+		clearQueueCh:         make(chan func(id *trackingMessageID)),
+		metrics:              newTestMetrics(),
+		ctx:                  ctx,
+		cancelFunc:           cancel,
+		backoffPolicyFunc:    func() backoff.Policy { return bo },
+	}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case cb := <-pc.clearQueueCh:
+				cb(nil)
+			}
+		}
+	}()
+	pc.setConsumerState(consumerReady)
+	pc._setConn(blueDirectCnx)
+	pc.SetRedirectedClusterURI("pulsar://green-proxy:6650")
+
+	pc.reconnectToBroker(&connectionClosed{cnx: blueDirectCnx})
+
+	assert.Equal(t, []dialRecord{
+		{logicalHost: "green-broker-a:6650", physicalHost: "green-proxy:6650"},
+		{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"},
+	}, pool.getDials(),
+		"handoff retry must dial green-broker-b via green-proxy rather than using restored direct blue conn")
+	assert.Equal(t, greenProxiedB, pc._getConn())
+}
+
 type logicalHostMockPool struct {
 	internal.ConnectionPool
 	byLogicalHost map[string]internal.Connection
