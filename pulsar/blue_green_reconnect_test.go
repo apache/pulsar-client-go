@@ -218,7 +218,7 @@ func TestConsumerLookupTopicUsesRedirectedClusterURIForAssignedBroker(t *testing
 	pc._setConn(newMigrationMockConn("green-cnx"))
 	pc.SetRedirectedClusterURI("pulsar://green-proxy:6650")
 
-	lr, err := pc.lookupTopic("pulsar://green-broker-2:6650")
+	lr, err := pc.lookupTopic(assignedBrokerTarget{url: "pulsar://green-broker-2:6650"})
 	require.NoError(t, err)
 	assert.Equal(t, "green-broker-2:6650", lr.LogicalAddr.Host)
 	assert.Equal(t, "green-proxy:6650", lr.PhysicalAddr.Host,
@@ -1991,7 +1991,7 @@ func TestLookupTopicFallsBackToLookupWhenConnIsNil(t *testing.T) {
 		topic:  "persistent://public/default/nil-conn",
 		log:    log.DefaultNopLogger(),
 	}
-	lr, err := p.lookupTopic("pulsar://broker-2:6650")
+	lr, err := p.lookupTopic(assignedBrokerTarget{url: "pulsar://broker-2:6650"})
 	require.NoError(t, err)
 	assert.Equal(t, "broker-1:6650", lr.LogicalAddr.Host)
 	assert.Equal(t, "proxy:6650", lr.PhysicalAddr.Host)
@@ -2001,7 +2001,7 @@ func TestLookupTopicFallsBackToLookupWhenConnIsNil(t *testing.T) {
 		topic:  "persistent://public/default/nil-conn",
 		log:    log.DefaultNopLogger(),
 	}
-	lr, err = pc.lookupTopic("pulsar://broker-2:6650")
+	lr, err = pc.lookupTopic(assignedBrokerTarget{url: "pulsar://broker-2:6650"})
 	require.NoError(t, err)
 	assert.Equal(t, "broker-1:6650", lr.LogicalAddr.Host)
 	assert.Equal(t, "proxy:6650", lr.PhysicalAddr.Host)

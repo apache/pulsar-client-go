@@ -6235,7 +6235,7 @@ func TestSelectConnectionForSameConsumer(t *testing.T) {
 	conn := partitionConsumerImpl._getConn()
 
 	for i := 0; i < 5; i++ {
-		assert.NoError(t, partitionConsumerImpl.grabConn(""))
+		assert.NoError(t, partitionConsumerImpl.grabConn(assignedBrokerTarget{}))
 		assert.Equal(t, conn.ID(), partitionConsumerImpl._getConn().ID(),
 			"The consumer uses a different connection when reconnecting")
 	}

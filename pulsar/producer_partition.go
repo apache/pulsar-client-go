@@ -224,11 +224,11 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 		p.userProvidedProducerName = false
 	}
 	p.setProducerState(producerConnecting)
-	err := p.grabCnx("")
+	err := p.grabCnx(assignedBrokerTarget{})
 	if errors.Is(err, errBrokerClosedDuringConnect) && p.getRedirectedClusterURI() != "" {
 		// The broker redirected this producer to a migrated cluster while handling
 		// the initial CommandProducer request; retry once against the migrated cluster.
-		err = p.grabCnx("")
+		err = p.grabCnx(assignedBrokerTarget{})
 	}
 	if err != nil {
 		p.batchFlushTicker.Stop()
@@ -253,11 +253,7 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 	return p, nil
 }
 
-func (p *partitionProducer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
-	return p.lookupTopicTarget(assignedBrokerTarget{url: brokerServiceURL})
-}
-
-func (p *partitionProducer) lookupTopicTarget(target assignedBrokerTarget) (*internal.LookupResult, error) {
+func (p *partitionProducer) lookupTopic(target assignedBrokerTarget) (*internal.LookupResult, error) {
 	redirectedURI := p.getRedirectedClusterURI()
 	if len(target.url) == 0 {
 		lookupService, err := p.client.rpcClient.LookupService(redirectedURI)
@@ -288,16 +284,12 @@ func (p *partitionProducer) lookupTopicTarget(target assignedBrokerTarget) (*int
 	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
-func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
-	return p.grabCnxTarget(assignedBrokerTarget{url: assignedBrokerURL})
-}
-
-func (p *partitionProducer) grabCnxTarget(assignedBroker assignedBrokerTarget) error {
+func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 	if !p.casProducerState(producerReady, producerConnecting) && p.isClosingOrClosed() {
 		// closing or closed
 		return ErrProducerClosed
 	}
-	lr, err := p.lookupTopicTarget(assignedBroker)
+	lr, err := p.lookupTopic(assignedBroker)
 	if err != nil {
 		return err
 	}
@@ -773,7 +765,7 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 			seenAssigned[assignedBroker.url] = struct{}{}
 		}
 		atomic.AddUint64(&p.epoch, 1)
-		err := p.grabCnxTarget(assignedBroker)
+		err := p.grabCnx(assignedBroker)
 		if assignedBroker.url != "" {
 			// Only attempt once
 			assignedBroker = assignedBrokerTarget{}

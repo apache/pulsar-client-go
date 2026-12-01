@@ -533,11 +533,11 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	pc.nackTracker = newNegativeAcksTracker(pc, options.nackRedeliveryDelay, options.nackBackoffPolicy, pc.log,
 		options.nackPrecisionBit)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	if errors.Is(err, errBrokerClosedDuringConnect) && pc.getRedirectedClusterURI() != "" {
 		// The broker redirected this consumer to a migrated cluster while handling
 		// the initial CommandSubscribe request; retry once against the migrated cluster.
-		err = pc.grabConn("")
+		err = pc.grabConn(assignedBrokerTarget{})
 	}
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to create consumer")
@@ -2410,7 +2410,7 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		if assignedBroker.url != "" {
 			seenAssigned[assignedBroker.url] = struct{}{}
 		}
-		err := pc.grabConnTarget(assignedBroker)
+		err := pc.grabConn(assignedBroker)
 		if assignedBroker.url != "" {
 			// Attempt connecting to the assigned broker just once
 			assignedBroker = assignedBrokerTarget{}
@@ -2496,11 +2496,7 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 	})
 }
 
-func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
-	return pc.lookupTopicTarget(assignedBrokerTarget{url: brokerServiceURL})
-}
-
-func (pc *partitionConsumer) lookupTopicTarget(target assignedBrokerTarget) (*internal.LookupResult, error) {
+func (pc *partitionConsumer) lookupTopic(target assignedBrokerTarget) (*internal.LookupResult, error) {
 	redirectedURI := pc.getRedirectedClusterURI()
 	if len(target.url) == 0 {
 		lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
@@ -2531,12 +2527,8 @@ func (pc *partitionConsumer) lookupTopicTarget(target assignedBrokerTarget) (*in
 	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
-func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
-	return pc.grabConnTarget(assignedBrokerTarget{url: assignedBrokerURL})
-}
-
-func (pc *partitionConsumer) grabConnTarget(assignedBroker assignedBrokerTarget) error {
-	lr, err := pc.lookupTopicTarget(assignedBroker)
+func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error {
+	lr, err := pc.lookupTopic(assignedBroker)
 	if err != nil {
 		return err
 	}
