@@ -62,7 +62,14 @@ func GetConnectionWithContext(ctx context.Context, pool ConnectionPool,
 	if ctx == nil {
 		return pool.GetConnection(logical, physical, key)
 	}
-	return awaitStartup(ctx, func() (Connection, error) { return pool.GetConnection(logical, physical, key) })
+	return awaitStartup(ctx, func() (Connection, error) {
+		if pool, ok := pool.(interface {
+			GetConnectionWithContext(context.Context, *url.URL, *url.URL, int32) (Connection, error)
+		}); ok {
+			return pool.GetConnectionWithContext(ctx, logical, physical, key)
+		}
+		return pool.GetConnection(logical, physical, key)
+	})
 }
 
 // RPCClientWithContext applies one startup budget to lookup and subscription

@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -165,4 +166,119 @@ func (c *startupTestConnection) CloseRequest(id uint64, err error) {
 		callback(nil, err)
 	}
 	c.cancelled <- id
+}
+
+// Delay the startup worker until its caller has returned, including when the
+// pool has shut down. An abandoned worker must not create a connection.
+func TestConnectionPoolRejectsAbandonedStartup(t *testing.T) {
+	for _, closePool := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%t", closePool), func(t *testing.T) {
+			pool := newStartupConnectionPool(t)
+			gate := &delayedStartupPool{
+				connectionPool: pool,
+				entered:        make(chan struct{}),
+				resume:         make(chan struct{}),
+				finished:       make(chan error, 1),
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			address, err := url.Parse("pulsar://127.0.0.1:1")
+			require.NoError(t, err)
+			result := make(chan error, 1)
+			go func() {
+				_, err := GetConnectionWithContext(ctx, gate, address, address, 0)
+				result <- err
+			}()
+			select {
+			case <-gate.entered:
+			case <-time.After(time.Second):
+				t.Fatal("startup did not enter the context-aware pool")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatal("startup did not return on cancellation")
+			}
+			if closePool {
+				pool.Close()
+			}
+			close(gate.resume)
+			select {
+			case err := <-gate.finished:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatal("abandoned acquisition did not finish")
+			}
+			require.Empty(t, pool.GetConnections(), "an abandoned acquisition must not create a connection")
+		})
+	}
+}
+
+func TestConnectionPoolRejectsAcquisitionAfterClose(t *testing.T) {
+	pool := newStartupConnectionPool(t)
+	pool.Close()
+	address, err := url.Parse("pulsar://127.0.0.1:1")
+	require.NoError(t, err)
+	cnx, err := pool.GetConnection(address, address, 0)
+	require.ErrorIs(t, err, ErrConnectionClosed)
+	require.Nil(t, cnx)
+	require.Empty(t, pool.GetConnections())
+}
+
+func TestConnectionPoolReadinessCancellationLeavesSharedConnectionOpen(t *testing.T) {
+	pool := newStartupConnectionPool(t)
+	cnx := newTestConnection()
+	pool.connections["test:6650-test:6650-0"] = cnx
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := pool.GetConnectionWithContext(ctx, cnx.logicalAddr, cnx.physicalAddr, 0)
+		result <- err
+	}()
+	require.Eventually(t, func() bool {
+		cnx.mu.RLock()
+		defer cnx.mu.RUnlock()
+		return !cnx.lastActive.IsZero()
+	}, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("connection readiness ignored cancellation")
+	}
+	require.False(t, cnx.closed())
+	require.Len(t, pool.GetConnections(), 1)
+	cnx.setStateReady()
+	close(cnx.readyCh)
+	reused, err := pool.GetConnection(cnx.logicalAddr, cnx.physicalAddr, 0)
+	require.NoError(t, err)
+	require.Same(t, cnx, reused)
+}
+
+func newStartupConnectionPool(t *testing.T) *connectionPool {
+	t.Helper()
+	pool := NewConnectionPool(nil, auth.NewAuthDisabled(), time.Second, time.Second,
+		1, log.DefaultNopLogger(), NewMetricsProvider(1, nil, prometheus.NewRegistry()), "", -1).(*connectionPool)
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+type delayedStartupPool struct {
+	*connectionPool
+	entered  chan struct{}
+	resume   chan struct{}
+	finished chan error
+}
+
+func (p *delayedStartupPool) GetConnectionWithContext(ctx context.Context,
+	logical, physical *url.URL, key int32) (Connection, error) {
+	close(p.entered)
+	<-p.resume
+	cnx, err := p.connectionPool.GetConnectionWithContext(ctx, logical, physical, key)
+	p.finished <- err
+	return cnx, err
 }

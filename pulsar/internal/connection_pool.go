@@ -18,6 +18,7 @@
 package internal
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"sync"
@@ -54,6 +55,7 @@ type connectionPool struct {
 	roundRobinCnt         uint32
 	keepAliveInterval     time.Duration
 	closeCh               chan struct{}
+	closed                bool
 
 	metrics     *Metrics
 	log         log.Logger
@@ -89,12 +91,26 @@ func NewConnectionPool(
 
 func (p *connectionPool) GetConnection(logicalAddr *url.URL, physicalAddr *url.URL,
 	keySuffix int32) (Connection, error) {
+	return p.GetConnectionWithContext(context.Background(), logicalAddr, physicalAddr, keySuffix)
+}
+
+// GetConnectionWithContext cancels acquisition without closing a shared connection.
+func (p *connectionPool) GetConnectionWithContext(ctx context.Context, logicalAddr *url.URL,
+	physicalAddr *url.URL, keySuffix int32) (Connection, error) {
 	p.log.WithField("logicalAddr", logicalAddr).
 		WithField("physicalAddr", physicalAddr).
 		WithField("keySuffix", keySuffix).Debug("Getting pooled connection")
 	key := fmt.Sprint(logicalAddr.Host, "-", physicalAddr.Host, "-", keySuffix)
 
 	p.Lock()
+	if err := ctx.Err(); err != nil {
+		p.Unlock()
+		return nil, err
+	}
+	if p.closed {
+		p.Unlock()
+		return nil, ErrConnectionClosed
+	}
 	conn, ok := p.connections[key]
 	if ok {
 		p.log.Debugf("Found connection in pool key=%s logical_addr=%+v physical_addr=%+v",
@@ -125,15 +141,16 @@ func (p *connectionPool) GetConnection(logicalAddr *url.URL, physicalAddr *url.U
 			description:       p.description,
 		})
 		p.connections[key] = conn
-		p.Unlock()
+		// Publish and start before Close can finish visiting the pool.
 		conn.start()
+		p.Unlock()
 	} else {
 		conn.ResetLastActive()
 		// we already have a connection
 		p.Unlock()
 	}
 
-	err := conn.waitUntilReady()
+	err := conn.waitUntilReady(ctx)
 	return conn, err
 }
 
@@ -153,12 +170,16 @@ func (p *connectionPool) GenerateRoundRobinIndex() int32 {
 
 func (p *connectionPool) Close() {
 	p.Lock()
+	defer p.Unlock()
+	if p.closed {
+		return
+	}
+	p.closed = true
 	close(p.closeCh)
 	for k, c := range p.connections {
 		delete(p.connections, k)
 		c.Close()
 	}
-	p.Unlock()
 }
 
 func (p *connectionPool) checkAndCleanIdleConnections(maxIdleTime time.Duration) {
