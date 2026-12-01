@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,7 +126,9 @@ type partitionProducer struct {
 	loopDone chan struct{}
 	// sendMu guards dataChan against late senders. Senders add to dataChan under the read lock, and
 	// takeQueuedSendRequests takes the write lock after closingCh is closed.
-	sendMu               sync.RWMutex
+	sendMu sync.RWMutex
+	// sendErrorCallbacks runs the callbacks of the sends that the event loop failed, off the loop.
+	sendErrorCallbacks   callbackGoroutines
 	connectClosedCh      chan *connectionClosed
 	publishSemaphore     internal.Semaphore
 	pendingQueue         internal.BlockingQueue
@@ -1753,13 +1756,72 @@ func failRequests(requests []*sendRequest, err error) {
 
 // failRequestsOffLoop fails send requests that the event loop could not send. It releases their permits and memory
 // right away, and runs their callbacks on another goroutine, because a callback may call Close or Flush, which wait
-// for the event loop.
+// for the event loop. Close still waits for these callbacks, as it did when they ran on the event loop, unless one of
+// them calls it.
 func (p *partitionProducer) failRequestsOffLoop(err error, callbacks []interface{}) {
 	requests := takeSendRequests(callbacks)
 	if len(requests) == 0 {
 		return
 	}
-	go failRequests(requests, err)
+	p.sendErrorCallbacks.run(func() { failRequests(requests, err) })
+}
+
+// callbackGoroutines runs callbacks on their own goroutines, and lets Close wait for them unless a callback calls it.
+// A plain WaitGroup cannot tell a Close called from a callback, which must not wait for that callback, from a Close
+// called anywhere else, so it also records the ids of the goroutines running the callbacks.
+type callbackGoroutines struct {
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	running map[uint64]struct{}
+}
+
+// run runs f on a new goroutine. The caller must not call run once wait may have started: the event loop calls it,
+// and Close waits only after the event loop has stopped sending.
+func (c *callbackGoroutines) run(f func()) {
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		id := goroutineID()
+		c.mu.Lock()
+		if c.running == nil {
+			c.running = make(map[uint64]struct{})
+		}
+		c.running[id] = struct{}{}
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			delete(c.running, id)
+			c.mu.Unlock()
+		}()
+		f()
+	}()
+}
+
+// wait waits for the callbacks started by run to return. Called from one of them, it returns right away, because
+// that callback cannot return before this call does.
+func (c *callbackGoroutines) wait() {
+	c.mu.Lock()
+	_, inCallback := c.running[goroutineID()]
+	c.mu.Unlock()
+	if !inCallback {
+		c.wg.Wait()
+	}
+}
+
+// goroutineID returns the id of the calling goroutine, read from the first line of its stack trace,
+// "goroutine 18 [running]:". It returns 0 if that line cannot be parsed. Then every goroutine gets the same id, so
+// callbackGoroutines.wait returns right away while a callback runs, and never waits for its own caller.
+func goroutineID() uint64 {
+	var buf [64]byte
+	fields := strings.Fields(string(buf[:runtime.Stack(buf[:], false)]))
+	if len(fields) < 2 || fields[0] != "goroutine" {
+		return 0
+	}
+	id, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 func (p *partitionProducer) LastSequenceID() int64 {
@@ -1829,13 +1891,14 @@ func (p *partitionProducer) Close() {
 
 // startClose closes the producer and returns once its internal cleanup is done, that is, once closedCh is closed.
 // It returns a function that waits until the close it requested has finished, including the callbacks of the
-// messages it failed. producer.Close calls that function after it leaves closeOnce, so a callback that calls the
-// public Close does not wait for itself.
+// messages it failed, and the callbacks of the sends that the event loop failed before. producer.Close calls that
+// function after it leaves closeOnce, so a callback that calls the public Close does not wait for itself.
 func (p *partitionProducer) startClose() (wait func()) {
-	noWait := func() {}
 	if p.isClosingOrClosed() {
+		// Another close has started, and this may be a callback of its teardown. Do not wait for the send error
+		// callbacks: one of them may be in a Close that waits for that teardown.
 		<-p.closedCh
-		return noWait
+		return func() {}
 	}
 	p.cancelFunc()
 
@@ -1845,7 +1908,7 @@ func (p *partitionProducer) startClose() (wait func()) {
 	select {
 	case p.cmdChan <- cp:
 	case <-p.closedCh:
-		return noWait
+		return p.sendErrorCallbacks.wait
 	}
 
 	// The event loop runs no callbacks before it takes the request, and the self-close does not wait for them
@@ -1858,6 +1921,9 @@ func (p *partitionProducer) startClose() (wait func()) {
 		case <-cp.doneCh:
 		case <-p.loopDone:
 		}
+		// The event loop ran the callbacks of the sends it failed on other goroutines, so that they can call Close.
+		// Wait for them as well, as when they ran on the loop before it took the request.
+		p.sendErrorCallbacks.wait()
 	}
 }
 

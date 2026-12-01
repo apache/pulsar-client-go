@@ -1023,31 +1023,92 @@ type countingWriteConnection struct {
 func (c *countingWriteConnection) WriteData(_ context.Context, _ internal.Buffer) { c.writes.Add(1) }
 
 // A batch fails to serialize on the event loop, and the failed message's callback calls Close. Close needs the event
-// loop, so the callback must not run on it.
+// loop, so the callback must not run on it, and Close must not wait for the callback that calls it.
 func TestBatchErrorCallbackClosesProducer(t *testing.T) {
+	for _, public := range []bool{false, true} {
+		t.Run(fmt.Sprintf("public=%v", public), func(t *testing.T) {
+			p := newClosableTestProducer(t, 1)
+			closeProducer := p.Close
+			if public {
+				closeProducer = newTestTopLevelProducer(p).Close
+			}
+			enc := &countingEncryptor{}
+			setTestBatchBuilder(t, p, DefaultBatchBuilder, enc)
+			startEventLoop(p)
+
+			cbErr := make(chan error, 1)
+			p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("batched")},
+				func(_ MessageID, _ *ProducerMessage, err error) {
+					closeProducer()
+					cbErr <- err
+				})
+			// Flush makes the event loop serialize the batch, which fails in the encryptor.
+			flushDone := runAsync(func() { _ = p.Flush() })
+
+			select {
+			case err := <-cbErr:
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrProducerClosed)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close called from the batch error callback did not return")
+			}
+			awaitSignal(t, flushDone, "Flush to return")
+			require.EqualValues(t, 1, enc.calls.Load())
+		})
+	}
+}
+
+// A batch fails to serialize on the event loop, and another goroutine calls the public Close while the failed
+// message's callback is still running. Close must not return before the callback, as when the callback ran on the
+// event loop, because the caller may then release what the callback uses. The callback then calls Close itself.
+func TestCloseWaitsForBatchErrorCallback(t *testing.T) {
 	p := newClosableTestProducer(t, 1)
+	pp := newTestTopLevelProducer(p)
 	enc := &countingEncryptor{}
 	setTestBatchBuilder(t, p, DefaultBatchBuilder, enc)
 	startEventLoop(p)
 
-	cbErr := make(chan error, 1)
+	cbEntered, cbRelease, cbErr := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("batched")},
 		func(_ MessageID, _ *ProducerMessage, err error) {
-			p.Close()
+			close(cbEntered)
+			<-cbRelease
+			pp.Close()
 			cbErr <- err
 		})
 	// Flush makes the event loop serialize the batch, which fails in the encryptor.
 	flushDone := runAsync(func() { _ = p.Flush() })
+	awaitSignal(t, cbEntered, "the batch error callback to run")
 
+	closeDone := runAsync(pp.Close)
+	// Close must not return while the callback runs. The bound only limits how long that is checked.
+	returnedEarly := false
 	select {
-	case err := <-cbErr:
-		require.Error(t, err)
-		require.NotErrorIs(t, err, ErrProducerClosed)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close called from the batch error callback did not return")
+	case <-closeDone:
+		returnedEarly = true
+	case <-time.After(200 * time.Millisecond):
 	}
+	close(cbRelease)
+	require.False(t, returnedEarly, "Close returned before the batch error callback finished")
+
+	awaitSignal(t, closeDone, "Close to return after the callback")
+	err := <-cbErr
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrProducerClosed)
 	awaitSignal(t, flushDone, "Flush to return")
 	require.EqualValues(t, 1, enc.calls.Load())
+}
+
+// goroutineID must tell goroutines apart. Otherwise Close stops waiting for the send error callbacks.
+func TestGoroutineID(t *testing.T) {
+	id := goroutineID()
+	require.NotZero(t, id)
+	require.Equal(t, id, goroutineID())
+	other := make(chan uint64)
+	go func() { other <- goroutineID() }()
+	otherID := <-other
+	require.NotZero(t, otherID)
+	require.NotEqual(t, id, otherID)
 }
 
 // Regression for #1582: a chunked send still queued in dataChan holds one permit per chunk. Failing it on close must
