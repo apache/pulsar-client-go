@@ -69,6 +69,7 @@ type consumer struct {
 	closeCh       chan struct{}
 	errorCh       chan error
 	stopDiscovery func()
+	discoveryCtx  context.Context
 
 	log     log.Logger
 	metrics *internal.LeveledMetrics
@@ -345,7 +346,8 @@ func (c *consumer) Paused() bool {
 
 func (c *consumer) runBackgroundPartitionDiscovery(period time.Duration) (cancel func()) {
 	var wg sync.WaitGroup
-	stopDiscoveryCh := make(chan struct{})
+	ctx, stop := context.WithCancel(context.Background())
+	c.discoveryCtx = ctx
 	ticker := time.NewTicker(period)
 
 	wg.Add(1)
@@ -353,7 +355,7 @@ func (c *consumer) runBackgroundPartitionDiscovery(period time.Duration) (cancel
 		defer wg.Done()
 		for {
 			select {
-			case <-stopDiscoveryCh:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				c.log.Debug("Auto discovering new partitions")
@@ -364,7 +366,7 @@ func (c *consumer) runBackgroundPartitionDiscovery(period time.Duration) (cancel
 
 	return func() {
 		ticker.Stop()
-		close(stopDiscoveryCh)
+		stop()
 		wg.Wait()
 	}
 }
@@ -426,6 +428,7 @@ func (c *consumer) internalTopicSubscribeToPartitions() error {
 		go func(partitionIdx int, partitionTopic string) {
 			defer wg.Done()
 			opts := newPartitionConsumerOpts(partitionTopic, c.consumerName, partitionIdx, c.options)
+			opts.startupContext = c.discoveryCtx
 			cons, err := newPartitionConsumer(c, c.client, opts, c.messageCh, c.dlq, c.metrics, false)
 			ch <- ConsumerError{
 				err:       err,

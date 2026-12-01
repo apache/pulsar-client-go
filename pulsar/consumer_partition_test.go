@@ -33,6 +33,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -834,6 +835,125 @@ func TestNewPartitionConsumerRetriesServiceNotReady(t *testing.T) {
 	}
 }
 
+// A retry can enter lookup, connection acquisition or SUBSCRIBE just before
+// its deadline. None of those calls may extend the startup budget.
+func TestNewPartitionConsumerBoundsInflightRetry(t *testing.T) {
+	for _, phase := range []string{"lookup", "connection", "subscribe"} {
+		t.Run(phase, func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			seed := newGrabConnTestConsumerNoConn(cnx, rpc)
+			seed.client.operationTimeout = 100 * time.Millisecond
+			opts := startupTestOptions(seed.topic)
+			blocked := make(chan struct{})
+			release := make(chan struct{})
+			finished := make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			block := func() {
+				close(blocked)
+				<-release
+				close(finished)
+			}
+			var lookups, connections, attempts atomic.Int32
+			rpc.duringLookup = func() error {
+				if lookups.Add(1) == 2 && phase == "lookup" {
+					block()
+				}
+				return nil
+			}
+			seed.client.cnxPool.(*grabConnMockPool).beforeGet = func() {
+				if connections.Add(1) == 2 && phase == "connection" {
+					block()
+				}
+			}
+			rpc.duringSubscribe = func() {
+				if attempts.Add(1) == 1 {
+					rpc.subscribeErr = fmt.Errorf("server error: ServiceNotReady: Subscription is fenced")
+					return
+				}
+				rpc.subscribeErr = nil
+				if phase == "subscribe" {
+					block()
+				}
+			}
+			// Waiting for CLOSE_CONSUMER's response would consume another RPC
+			// timeout. Cleanup must enqueue it on this connection without waiting.
+			rpc.beforeClose = func() { <-release }
+			done := make(chan struct{})
+			var pc *partitionConsumer
+			var err error
+			go func() {
+				pc, err = newPartitionConsumer(nil, seed.client, opts, make(chan ConsumerMessage), nil, seed.metrics, false)
+				close(done)
+			}()
+			select {
+			case <-blocked:
+			case <-time.After(time.Second):
+				t.Fatal("retry did not reach the blocked phase")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("startup waited for an in-flight call past its deadline")
+			}
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Nil(t, pc)
+			require.Nil(t, cnx.handler.Load())
+			if phase == "subscribe" {
+				require.Eventually(t, rpc.closeSentOnCnx.Load, time.Second, time.Millisecond)
+				require.EqualValues(t, 2, attempts.Load())
+			} else {
+				require.EqualValues(t, 1, attempts.Load())
+			}
+			// The blocked call now returns successfully. It must not publish a
+			// consumer, restore its handler or start another subscription.
+			releaseOnce.Do(func() { close(release) })
+			<-finished
+			require.Nil(t, cnx.handler.Load())
+		})
+	}
+}
+
+func TestNewPartitionConsumerRetriesBareLookupServiceNotReady(t *testing.T) {
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{cnx: cnx}
+	seed := newGrabConnTestConsumerNoConn(cnx, rpc)
+	seed.client.operationTimeout = time.Second
+	var lookups, attempts int
+	rpc.duringLookup = func() error {
+		lookups++
+		if lookups == 2 {
+			return fmt.Errorf("ServiceNotReady")
+		}
+		return nil
+	}
+	rpc.duringSubscribe = func() {
+		attempts++
+		rpc.subscribeErr = nil
+		if attempts == 1 {
+			rpc.subscribeErr = fmt.Errorf("server error: ServiceNotReady: Subscription is fenced")
+		}
+	}
+	pc, err := newPartitionConsumer(nil, seed.client, startupTestOptions(seed.topic),
+		make(chan ConsumerMessage), nil, seed.metrics, false)
+	require.NoError(t, err)
+	defer pc.Close()
+	require.Equal(t, 3, lookups)
+	require.Equal(t, 2, attempts)
+}
+
+func startupTestOptions(topic string) *partitionConsumerOpts {
+	return &partitionConsumerOpts{
+		topic:               topic,
+		subscription:        "sub",
+		receiverQueueSize:   1,
+		nackRedeliveryDelay: time.Second,
+		ackGroupingOptions:  &AckGroupingOptions{MaxSize: 0},
+		backOffPolicyFunc:   func() backoff.Policy { return &testBackoffPolicy{} },
+	}
+}
+
 // --- Helpers
 
 // newGrabConnTestConsumer builds a minimal partitionConsumer wired to the
@@ -954,6 +1074,8 @@ type grabConnSpyRPCClient struct {
 	// duringSubscribe, when set, is called inside the subscribe RPC to
 	// simulate broker frames arriving while the RPC is in flight.
 	duringSubscribe func()
+	duringLookup    func() error
+	beforeClose     func()
 
 	// closeSentOnCnx is true if a CLOSE_CONSUMER was sent via RequestOnCnx
 	// (as opposed to RequestWithCnxKeySuffix which could pick a different connection).
@@ -964,8 +1086,11 @@ func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 
 func (r *grabConnSpyRPCClient) NewConsumerID() uint64 { return 1 }
 
-func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ internal.Connection, _ pb.BaseCommand_Type,
+func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(cnx internal.Connection, kind pb.BaseCommand_Type,
 	_ proto.Message) error {
+	if kind == pb.BaseCommand_CLOSE_CONSUMER && cnx == r.cnx {
+		r.closeSentOnCnx.Store(true)
+	}
 	return nil
 }
 
@@ -974,6 +1099,9 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,
 
 	switch cmdType {
 	case pb.BaseCommand_CLOSE_CONSUMER:
+		if r.beforeClose != nil {
+			r.beforeClose()
+		}
 		r.closeSentOnCnx.Store(true)
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
@@ -1002,27 +1130,37 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,
 }
 
 func (r *grabConnSpyRPCClient) LookupService(_ string) (internal.LookupService, error) {
-	return &grabConnMockLookup{result: r.lookupResult}, nil
+	return &grabConnMockLookup{result: r.lookupResult, beforeLookup: r.duringLookup}, nil
 }
 
 type grabConnMockLookup struct {
 	internal.LookupService
-	result *internal.LookupResult
+	result       *internal.LookupResult
+	beforeLookup func() error
 }
 
 func (m *grabConnMockLookup) Lookup(_ string) (*internal.LookupResult, error) {
+	if m.beforeLookup != nil {
+		if err := m.beforeLookup(); err != nil {
+			return nil, err
+		}
+	}
 	return m.result, nil
 }
 
 type grabConnMockPool struct {
 	internal.ConnectionPool
-	cnx internal.Connection
-	err error
+	cnx       internal.Connection
+	err       error
+	beforeGet func()
 }
 
 func (m *grabConnMockPool) GenerateRoundRobinIndex() int32 { return 0 }
 
 func (m *grabConnMockPool) GetConnection(_ *url.URL, _ *url.URL, _ int32) (internal.Connection, error) {
+	if m.beforeGet != nil {
+		m.beforeGet()
+	}
 	if m.err != nil {
 		return nil, m.err
 	}
