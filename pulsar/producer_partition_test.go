@@ -1277,3 +1277,91 @@ func TestSendAfterCloseCancelIsNotResentOnReconnect(t *testing.T) {
 	require.Zero(t, conn.writes.Load(), "a message was written after Close")
 	require.True(t, p.publishSemaphore.TryAcquire(), "the permit was not released")
 }
+
+// The producer closes itself with a pending message, a message in the open batch and a send request still in
+// dataChan, and the pending message's callback is held. The teardown returns the publish permits right away, but the
+// batched and the queued sends keep their share of the client memory limit until each of them fails.
+func TestSelfCloseKeepsMemoryOfBatchedAndQueuedSendsUntilTheyFail(t *testing.T) {
+	p := newClosableTestProducer(t, 3)
+	setTestBatchBuilder(t, p, DefaultBatchBuilder, internalcrypto.NewNoopEncryptor())
+	// No event loop runs. The test feeds the batch the way the loop does. Mark the loop as already exited.
+	close(p.loopDone)
+	memory := p.client.memLimit
+	cbEntered, cbRelease := make(chan struct{}), make(chan struct{})
+	addPendingSendWithMemory(t, p, 100, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(cbEntered)
+		<-cbRelease
+	})
+
+	// The batched and the queued callbacks record the memory usage they see.
+	usage := make(chan int64, 2)
+	record := func(_ MessageID, _ *ProducerMessage, _ error) { usage <- memory.CurrentUsage() }
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: make([]byte, 1000)}, record)
+	p.internalSend(<-p.dataChan)
+	batchedMem := memory.CurrentUsage() - 100
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: make([]byte, 2000)}, record)
+	queuedMem := memory.CurrentUsage() - 100 - batchedMem
+	require.Positive(t, batchedMem)
+	require.Positive(t, queuedMem)
+	require.Equal(t, 1, p.pendingQueue.Size(), "the batched message must stay in the open batch")
+	require.Len(t, p.dataChan, 1)
+
+	selfCloseDone := runAsync(func() { p.doClose(ErrTopicTerminated) })
+	awaitSignal(t, cbEntered, "the pending callback to run")
+
+	require.Equal(t, batchedMem+queuedMem, memory.CurrentUsage(),
+		"the memory of sends that have not failed yet was released")
+	for i := 0; i < 3; i++ {
+		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released before the callbacks", i)
+	}
+
+	close(cbRelease)
+	awaitSignal(t, selfCloseDone, "the self-close to finish")
+	// The batched send fails first, then the queued one. Each returns its own memory right before its callback.
+	require.Equal(t, queuedMem, <-usage)
+	require.Zero(t, <-usage)
+	require.Zero(t, memory.CurrentUsage())
+}
+
+// A batch of two messages fails to serialize on the event loop, and the first message's callback is held. The
+// callbacks run off the loop and the publish permits are returned right away, but the second message keeps its share
+// of the client memory limit until its own callback, as when the callbacks ran on the loop one after another.
+func TestBatchErrorKeepsMemoryOfLaterSendsUntilTheirCallbacks(t *testing.T) {
+	p := newClosableTestProducer(t, 2)
+	setTestBatchBuilder(t, p, DefaultBatchBuilder, &countingEncryptor{})
+	memory := p.client.memLimit
+	cbEntered, cbRelease := make(chan struct{}), make(chan struct{})
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: make([]byte, 1000)},
+		func(_ MessageID, _ *ProducerMessage, _ error) {
+			close(cbEntered)
+			<-cbRelease
+		})
+	firstMem := memory.CurrentUsage()
+	secondUsage := make(chan int64, 1)
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: make([]byte, 2000)},
+		func(_ MessageID, _ *ProducerMessage, _ error) { secondUsage <- memory.CurrentUsage() })
+	secondMem := memory.CurrentUsage() - firstMem
+	require.Positive(t, firstMem)
+	require.Positive(t, secondMem)
+
+	// No event loop runs. Play the loop: add both messages to the batch, then flush it, which fails in the encryptor.
+	p.internalSend(<-p.dataChan)
+	p.internalSend(<-p.dataChan)
+	p.internalFlushCurrentBatch()
+	awaitSignal(t, cbEntered, "the first batch error callback to run")
+
+	require.Equal(t, secondMem, memory.CurrentUsage(), "the memory of a send that has not failed yet was released")
+	for i := 0; i < 2; i++ {
+		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released before the callbacks", i)
+	}
+
+	close(cbRelease)
+	select {
+	case u := <-secondUsage:
+		require.Zero(t, u)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second batch error callback did not run")
+	}
+	p.sendErrorCallbacks.wait()
+	require.Zero(t, memory.CurrentUsage())
+}

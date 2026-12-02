@@ -1654,8 +1654,7 @@ func (p *partitionProducer) failPendingMessages(err error) {
 // requests, so that senders blocked on this producer's permits do not wait for the callbacks. Each send request
 // keeps its memory reservation until failPendingItems fails it: it still holds its payload, and the client memory
 // limit is shared with the other producers. The caller owns the items and must complete them with failPendingItems.
-// Only the teardown uses it: the queue is empty before the callbacks run, so a Flush can no longer wait for them,
-// and internalFlush fails it instead.
+// Only the teardown uses it, once the event loop no longer handles flushes.
 func (p *partitionProducer) takePendingItems() []*pendingItem {
 	curViewItems := p.pendingQueue.ReadableSlice()
 	viewSize := len(curViewItems)
@@ -1709,8 +1708,9 @@ func (p *partitionProducer) failPendingItems(items []*pendingItem, err error) {
 	}
 }
 
-// takeBatchedRequests discards the open batch without encoding it, and releases the permits and memory of its send
-// requests. They were never sent, so no receipt will complete them. The caller must fail them with failRequests.
+// takeBatchedRequests discards the open batch without encoding it, and releases the publish permits of its send
+// requests. They were never sent, so no receipt will complete them. The caller must fail them with failRequests,
+// which releases the memory of each one.
 func (p *partitionProducer) takeBatchedRequests() []*sendRequest {
 	if p.batchBuilder == nil {
 		return nil
@@ -1718,8 +1718,9 @@ func (p *partitionProducer) takeBatchedRequests() []*sendRequest {
 	return takeSendRequests(p.batchBuilder.Discard())
 }
 
-// takeQueuedSendRequests removes the send requests still buffered in dataChan, and releases their permits and
-// memory. The event loop no longer reads dataChan. The caller must fail them with failRequests.
+// takeQueuedSendRequests removes the send requests still buffered in dataChan, and releases their publish permits.
+// The event loop no longer reads dataChan. The caller must fail them with failRequests, which releases the memory of
+// each one.
 func (p *partitionProducer) takeQueuedSendRequests() []*sendRequest {
 	var queued []*sendRequest
 
@@ -1727,7 +1728,7 @@ func (p *partitionProducer) takeQueuedSendRequests() []*sendRequest {
 	// No sender can add to dataChan while the write lock is held, so len is stable and only this goroutine receives.
 	for len(p.dataChan) > 0 {
 		sr := <-p.dataChan
-		sr.releaseResources()
+		sr.releasePermits()
 		queued = append(queued, sr)
 	}
 	p.sendMu.Unlock()
@@ -1735,12 +1736,13 @@ func (p *partitionProducer) takeQueuedSendRequests() []*sendRequest {
 	return queued
 }
 
-// takeSendRequests returns the send requests among callbacks, after releasing their permits and memory.
+// takeSendRequests returns the send requests among callbacks, after releasing their publish permits. Each request
+// keeps its memory reservation until it is failed, like the pending messages in takePendingItems.
 func takeSendRequests(callbacks []interface{}) []*sendRequest {
 	requests := make([]*sendRequest, 0, len(callbacks))
 	for _, cb := range callbacks {
 		if sr, ok := cb.(*sendRequest); ok {
-			sr.releaseResources()
+			sr.releasePermits()
 			requests = append(requests, sr)
 		}
 	}
@@ -1754,10 +1756,11 @@ func failRequests(requests []*sendRequest, err error) {
 	}
 }
 
-// failRequestsOffLoop fails send requests that the event loop could not send. It releases their permits and memory
-// right away, and runs their callbacks on another goroutine, because a callback may call Close or Flush, which wait
-// for the event loop. Close still waits for these callbacks, as it did when they ran on the event loop, unless one of
-// them calls it.
+// failRequestsOffLoop fails send requests that the event loop could not send. It releases their publish permits right
+// away, and runs their callbacks on another goroutine, because a callback may call Close or Flush, which wait for the
+// event loop. Each request keeps its memory until it is failed there, as when the callbacks ran on the loop one after
+// another. Close still waits for these callbacks, as it did when they ran on the event loop, unless one of them calls
+// it.
 func (p *partitionProducer) failRequestsOffLoop(err error, callbacks []interface{}) {
 	requests := takeSendRequests(callbacks)
 	if len(requests) == 0 {
