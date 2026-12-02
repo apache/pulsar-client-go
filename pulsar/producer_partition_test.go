@@ -20,6 +20,7 @@ package pulsar
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,6 +297,23 @@ type doneSignalCtx struct {
 
 func (c *doneSignalCtx) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+// gatedFlushCtx holds FlushWithCtx after it has queued its request, before it waits for the result. FlushWithCtx
+// calls Done a second time when it starts that wait: Done then signals waiting and blocks until release is closed.
+type gatedFlushCtx struct {
+	context.Context
+	calls   atomic.Int32
+	waiting chan struct{}
+	release chan struct{}
+}
+
+func (c *gatedFlushCtx) Done() <-chan struct{} {
+	if c.calls.Add(1) == 2 {
+		close(c.waiting)
+		<-c.release
+	}
 	return c.Context.Done()
 }
 
@@ -669,4 +687,49 @@ func TestFlushWhilePendingMessagesFailReturnsError(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released", i)
 	}
+}
+
+// The producer closes itself with two pending messages, and the first callback is held. A Flush queued before that
+// can still be handled by the event loop after the teardown took the pending messages out of pendingQueue. It must
+// not report success for messages that are being failed.
+func TestQueuedFlushDuringSelfCloseReturnsError(t *testing.T) {
+	p := newClosableTestProducer(t, 2)
+	p.options = &ProducerOptions{DisableBatching: true}
+	cbEntered, cbRelease := make(chan struct{}), make(chan struct{})
+	addPendingSend(t, p, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(cbEntered)
+		<-cbRelease
+	})
+	cbErr := make(chan error, 1)
+	addPendingSend(t, p, func(_ MessageID, _ *ProducerMessage, err error) { cbErr <- err })
+
+	// No event loop runs. Flush queues its request and is held before it waits for the result.
+	ctx := &gatedFlushCtx{Context: context.Background(), waiting: make(chan struct{}), release: make(chan struct{})}
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- p.FlushWithCtx(ctx) }()
+	var fr *flushRequest
+	select {
+	case cmd := <-p.cmdChan:
+		fr = cmd.(*flushRequest)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush did not queue its request")
+	}
+	awaitSignal(t, ctx.waiting, "Flush to wait for its request")
+
+	selfCloseDone := runAsync(func() { p.doClose(ErrTopicTerminated) })
+	awaitSignal(t, cbEntered, "the first pending callback to run")
+
+	// Play the event loop, which may pick the flush request after closedCh is closed, then let Flush see both.
+	p.internalFlush(fr)
+	close(ctx.release)
+	select {
+	case err := <-flushErr:
+		require.ErrorIs(t, err, ErrProducerClosed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush did not return")
+	}
+
+	close(cbRelease)
+	awaitSignal(t, selfCloseDone, "the self-close to finish")
+	require.ErrorIs(t, <-cbErr, ErrTopicTerminated)
 }

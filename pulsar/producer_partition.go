@@ -1101,6 +1101,7 @@ func (p *partitionProducer) internalFlush(fr *flushRequest) {
 
 	pi, ok := p.pendingQueue.PeekLast().(*pendingItem)
 	if !ok {
+		fr.err = p.errIfClosing()
 		close(fr.doneCh)
 		return
 	}
@@ -1113,7 +1114,9 @@ func (p *partitionProducer) internalFlush(fr *flushRequest) {
 	if pi.isDone {
 		// The last item in the queue has been completed while we were
 		// looking at it. It's safe at this point to assume that every
-		// message enqueued before Flush() was called are now persisted
+		// message enqueued before Flush() was called are now persisted,
+		// unless the producer is closing.
+		fr.err = p.errIfClosing()
 		close(fr.doneCh)
 		return
 	}
@@ -1122,6 +1125,17 @@ func (p *partitionProducer) internalFlush(fr *flushRequest) {
 		fr.err = err
 		close(fr.doneCh)
 	})
+}
+
+// errIfClosing returns ErrProducerClosed once the producer is closing, and nil otherwise. internalFlush uses it when it
+// finds no pending message left to wait for. When the producer closes itself, the event loop may still handle a
+// flush after the teardown took the pending messages out of pendingQueue, and before or while it fails them, so an
+// empty queue does not mean that they were persisted.
+func (p *partitionProducer) errIfClosing() error {
+	if p.isClosingOrClosed() {
+		return ErrProducerClosed
+	}
+	return nil
 }
 
 // clearPendingSendRequests makes sure to push forward previous sending requests
@@ -1611,7 +1625,7 @@ func (p *partitionProducer) failPendingMessages(err error) {
 
 // takePendingItems removes the items currently in pendingQueue and releases the permits and memory of their send
 // requests. The caller owns the items and must complete them with failPendingItems. Only the teardown uses it: the
-// queue is empty before the callbacks run, so a Flush could no longer wait for them.
+// queue is empty before the callbacks run, so a Flush can no longer wait for them, and internalFlush fails it instead.
 func (p *partitionProducer) takePendingItems() []*pendingItem {
 	curViewItems := p.pendingQueue.ReadableSlice()
 	viewSize := len(curViewItems)
