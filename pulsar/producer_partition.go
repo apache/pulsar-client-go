@@ -1623,9 +1623,12 @@ func (p *partitionProducer) failPendingMessages(err error) {
 	}
 }
 
-// takePendingItems removes the items currently in pendingQueue and releases the permits and memory of their send
-// requests. The caller owns the items and must complete them with failPendingItems. Only the teardown uses it: the
-// queue is empty before the callbacks run, so a Flush can no longer wait for them, and internalFlush fails it instead.
+// takePendingItems removes the items currently in pendingQueue and releases the publish permits of their send
+// requests, so that senders blocked on this producer's permits do not wait for the callbacks. Each send request
+// keeps its memory reservation until failPendingItems fails it: it still holds its payload, and the client memory
+// limit is shared with the other producers. The caller owns the items and must complete them with failPendingItems.
+// Only the teardown uses it: the queue is empty before the callbacks run, so a Flush can no longer wait for them,
+// and internalFlush fails it instead.
 func (p *partitionProducer) takePendingItems() []*pendingItem {
 	curViewItems := p.pendingQueue.ReadableSlice()
 	viewSize := len(curViewItems)
@@ -1649,7 +1652,7 @@ func (p *partitionProducer) takePendingItems() []*pendingItem {
 		pi := item.(*pendingItem)
 		pi.Lock()
 		for _, i := range pi.sendRequests {
-			i.(*sendRequest).releaseResources()
+			i.(*sendRequest).releasePermits()
 		}
 		pi.Unlock()
 		items = append(items, pi)
@@ -1853,15 +1856,24 @@ func (sr *sendRequest) done(msgID MessageID, err error) {
 	}
 }
 
-// releaseResources returns the publish permit and the memory reserved by sr. It does nothing if they were already
+// releaseResources returns the publish permit and the memory reserved by sr. It does nothing for what was already
 // returned, so done can call it again.
 func (sr *sendRequest) releaseResources() {
+	sr.releasePermits()
+	sr.releaseMemory()
+}
+
+// releasePermits returns the publish permit held by sr, if it still holds it.
+func (sr *sendRequest) releasePermits() {
 	if sr.semaphore != nil {
 		sr.semaphore.Release()
 		sr.producer.metrics.MessagesPending.Dec()
 		sr.semaphore = nil
 	}
+}
 
+// releaseMemory returns the client memory reserved by sr, if it still holds it.
+func (sr *sendRequest) releaseMemory() {
 	if sr.memLimit != nil {
 		sr.memLimit.ReleaseMemory(sr.reservedMem)
 		sr.producer.metrics.BytesPending.Sub(float64(sr.reservedMem))

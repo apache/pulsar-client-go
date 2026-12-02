@@ -374,11 +374,23 @@ func holdCloseAfterStateCheck(p *partitionProducer) (<-chan struct{}, func()) {
 // addPendingSend puts a sent but unacknowledged message in the pending queue, holding one publish permit.
 func addPendingSend(t *testing.T, p *partitionProducer, cb func(MessageID, *ProducerMessage, error)) {
 	t.Helper()
+	addPendingSendWithMemory(t, p, 0, cb)
+}
+
+// addPendingSendWithMemory is addPendingSend for a message that also holds mem bytes of the client memory limit.
+func addPendingSendWithMemory(t *testing.T, p *partitionProducer, mem int64,
+	cb func(MessageID, *ProducerMessage, error)) {
+	t.Helper()
 	require.True(t, p.publishSemaphore.TryAcquire())
 	p.metrics.MessagesPending.Inc()
 	sr := &sendRequest{
 		producer: p, msg: &ProducerMessage{}, callbackOnce: &sync.Once{}, publishTime: time.Now(),
 		semaphore: p.publishSemaphore, reservedSemaphore: 1, callback: cb,
+	}
+	if mem > 0 {
+		require.True(t, p.client.memLimit.TryReserveMemory(mem))
+		p.metrics.BytesPending.Add(float64(mem))
+		sr.memLimit, sr.reservedMem = p.client.memLimit, mem
 	}
 	buf := internal.NewBuffer(1)
 	buf.Retain()
@@ -732,4 +744,35 @@ func TestQueuedFlushDuringSelfCloseReturnsError(t *testing.T) {
 	close(cbRelease)
 	awaitSignal(t, selfCloseDone, "the self-close to finish")
 	require.ErrorIs(t, <-cbErr, ErrTopicTerminated)
+}
+
+// The producer closes itself with two pending messages, and the first callback is held. The teardown returns the
+// publish permits right away, but the second message keeps its share of the client memory limit until it fails. It
+// still holds its payload, and other producers of the client share that limit.
+func TestSelfCloseKeepsMemoryOfPendingMessagesUntilTheyFail(t *testing.T) {
+	p := newClosableTestProducer(t, 2)
+	memory := p.client.memLimit
+	cbEntered, cbRelease := make(chan struct{}), make(chan struct{})
+	addPendingSendWithMemory(t, p, 100, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(cbEntered)
+		<-cbRelease
+	})
+	usageInSecondCallback := make(chan int64, 1)
+	addPendingSendWithMemory(t, p, 200, func(_ MessageID, _ *ProducerMessage, _ error) {
+		usageInSecondCallback <- memory.CurrentUsage()
+	})
+	require.EqualValues(t, 300, memory.CurrentUsage())
+
+	selfCloseDone := runAsync(func() { p.doClose(ErrTopicTerminated) })
+	awaitSignal(t, cbEntered, "the first pending callback to run")
+
+	require.EqualValues(t, 200, memory.CurrentUsage(), "the memory of a message that has not failed yet was released")
+	for i := 0; i < 2; i++ {
+		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released before the callbacks", i)
+	}
+
+	close(cbRelease)
+	awaitSignal(t, selfCloseDone, "the self-close to finish")
+	require.Zero(t, <-usageInSecondCallback)
+	require.Zero(t, memory.CurrentUsage())
 }
