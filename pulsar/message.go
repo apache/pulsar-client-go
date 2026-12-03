@@ -52,9 +52,11 @@ type ProducerMessage struct {
 	DisableReplication bool
 
 	// SequenceID sets the sequence id to assign to the current message. Unless the producer has
-	// chunking enabled, messages sent after it without a SequenceID get automatic sequence ids
-	// greater than this one. A chunking producer takes sequence ids before the message is queued,
-	// so a SequenceID does not change its automatic sequence ids.
+	// chunking enabled, later messages without a SequenceID that go to the same partition get
+	// automatic sequence ids greater than this one. Each partition has its own sequence id
+	// generator, so a SequenceID does not affect the automatic sequence ids of other partitions.
+	// A chunking producer takes sequence ids before the message is queued, so a SequenceID does
+	// not change its automatic sequence ids.
 	SequenceID *int64
 
 	// DeliverAfter requests to deliver the message only after the specified relative delay.
