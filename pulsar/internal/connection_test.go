@@ -287,7 +287,7 @@ func (h *recordingConsumerHandler) MessageReceived(_ *pb.CommandMessage, _ Buffe
 
 func (h *recordingConsumerHandler) ActiveConsumerChanged(_ bool) {}
 
-func (h *recordingConsumerHandler) ConnectionClosed(_ *pb.CommandCloseConsumer) {}
+func (h *recordingConsumerHandler) ConnectionClosed(_ Connection, _ *pb.CommandCloseConsumer) {}
 
 func (h *recordingConsumerHandler) SetRedirectedClusterURI(_ string) {}
 
