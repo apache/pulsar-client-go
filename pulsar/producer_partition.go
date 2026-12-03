@@ -784,24 +784,39 @@ func (p *partitionProducer) genMetadata(msg *ProducerMessage,
 	return
 }
 
+// updateMetadataSeqID sets the sequence id of a message sent outside a batch. It runs on the event
+// loop, so it takes the id in write order.
 func (p *partitionProducer) updateMetadataSeqID(mm *pb.MessageMetadata, msg *ProducerMessage) {
-	mm.SequenceId = proto.Uint64(p.takeSequenceID(msg))
+	mm.SequenceId = proto.Uint64(p.takeSequenceIDInWriteOrder(msg))
 }
 
+// updateSingleMessageMetadataSeqID sets the sequence id of a message added to the batch. It runs on
+// the event loop, so it takes the id in write order.
 func (p *partitionProducer) updateSingleMessageMetadataSeqID(smm *pb.SingleMessageMetadata, msg *ProducerMessage) {
-	smm.SequenceId = proto.Uint64(p.takeSequenceID(msg))
+	smm.SequenceId = proto.Uint64(p.takeSequenceIDInWriteOrder(msg))
 }
 
 // takeSequenceID returns the sequence id msg is sent with: the one the application set, or else the
-// next automatic one. With deduplication the broker drops a message whose id is not above the highest
-// id it persisted for the producer, application-provided ids included, so an application-provided id
-// moves the automatic ids above it.
+// next automatic one.
 func (p *partitionProducer) takeSequenceID(msg *ProducerMessage) uint64 {
 	if msg.SequenceID == nil {
 		return internal.GetAndAdd(p.sequenceIDGenerator, 1)
 	}
-	p.raiseSequenceIDGenerator(*msg.SequenceID)
 	return uint64(*msg.SequenceID)
+}
+
+// takeSequenceIDInWriteOrder is takeSequenceID for a message that takes its id on the event loop,
+// where messages take their ids in the order they are written. With deduplication the broker drops a
+// message whose id is not above the highest id it persisted for the producer, application-provided
+// ids included, so an application-provided id moves the automatic ids taken after it above it. Only
+// an id taken in write order may raise them: if a send that is not enqueued yet raised them, a send
+// written before it could take an automatic id above its own, and the broker would then drop the
+// raising send as a duplicate.
+func (p *partitionProducer) takeSequenceIDInWriteOrder(msg *ProducerMessage) uint64 {
+	if msg.SequenceID != nil {
+		p.raiseSequenceIDGenerator(*msg.SequenceID)
+	}
+	return p.takeSequenceID(msg)
 }
 
 // raiseSequenceIDGenerator makes the next automatic sequence id at least sequenceID+1; it never
@@ -1319,8 +1334,11 @@ func (p *partitionProducer) updateMetaData(sr *sendRequest) {
 		// Chunking requires batching to be disabled, so there is no batch to keep the sequence ids
 		// in order with. Take the id now so that the chunks are sized, and the queue permits charged,
 		// for the exact metadata that is sent. Other unbatched sends take their id on the event
-		// loop, in internalSend, after the batch buffered before them is written.
-		p.updateMetadataSeqID(sr.mm, sr.msg)
+		// loop, in internalSend, after the batch buffered before them is written. The request is not
+		// enqueued yet, so an application-provided id leaves the automatic ids as they are: raising
+		// them here could give a send written before this one an id above its own, and the broker
+		// would then drop this one as a duplicate.
+		sr.mm.SequenceId = proto.Uint64(p.takeSequenceID(sr.msg))
 	}
 
 	sr.deliverAt = deliverAt

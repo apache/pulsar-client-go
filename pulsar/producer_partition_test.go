@@ -778,17 +778,20 @@ func TestAutomaticSequenceIDAfterApplicationProvidedIDInBatch(t *testing.T) {
 		"the broker would drop an automatic id up to 100 as a duplicate")
 }
 
-// An automatic id taken after an application-provided one is above it, whichever path either
-// message takes.
+// An automatic id taken on the event loop after an application-provided one is above it, whether
+// the message with the application-provided id is batched or not. A chunking producer takes its ids
+// before the request is enqueued, where an application-provided id leaves the automatic ids as they
+// are (see TestChunkingProducerExplicitSequenceIDHeldBeforeEnqueue).
 func TestAutomaticSequenceIDFollowsApplicationProvidedID(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		chunking     bool
 		deliverAfter time.Duration // of the message with the application-provided id
+		autoID       uint64        // of the message sent after it
 	}{
-		{name: "batched"},
-		{name: "unbatched", deliverAfter: time.Minute},
-		{name: "chunking", chunking: true},
+		{name: "batched", autoID: 101},
+		{name: "unbatched", deliverAfter: time.Minute, autoID: 101},
+		{name: "chunking", chunking: true, autoID: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cnx := &frameRecordingConnection{}
@@ -805,7 +808,7 @@ func TestAutomaticSequenceIDFollowsApplicationProvidedID(t *testing.T) {
 
 			require.Len(t, cnx.sends, 2)
 			require.Equal(t, uint64(100), cnx.sends[0].GetSequenceId())
-			require.Equal(t, uint64(101), cnx.sends[1].GetSequenceId())
+			require.Equal(t, tc.autoID, cnx.sends[1].GetSequenceId())
 		})
 	}
 }
@@ -897,6 +900,34 @@ func TestChunkSizingIsExactForExplicitSequenceID(t *testing.T) {
 	require.Len(t, cnx.sends, 1)
 	require.Equal(t, uint64(id), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+}
+
+// A chunking producer takes sequence ids before the request is enqueued, so a send with an
+// application-provided id can pause there while an automatic send prepared after it is written
+// first. If the application-provided id 100 raised the automatic ids, the automatic send would go
+// out with 101 before 100, and with deduplication the broker would drop the fresh 100 as a
+// duplicate. The automatic send keeps the id it has without the application-provided one.
+func TestChunkingProducerExplicitSequenceIDHeldBeforeEnqueue(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+
+	// The send with id 100 has its metadata prepared, then pauses before it is enqueued.
+	id := int64(100)
+	held := prepareSend(t, p, &ProducerMessage{Payload: []byte("explicit"), SequenceID: &id}, false)
+
+	// An automatic send is prepared and written meanwhile.
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto")}, false))
+
+	// The held send is enqueued and written.
+	p.internalSend(held)
+
+	ids := make([]uint64, 0, len(cnx.sends))
+	for _, send := range cnx.sends {
+		ids = append(ids, send.GetSequenceId())
+	}
+	require.Equal(t, []uint64{0, 100}, ids)
 }
 
 // A chunking producer with a single queue slot must send a message that fits exactly in one frame:
