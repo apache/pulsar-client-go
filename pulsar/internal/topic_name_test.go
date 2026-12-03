@@ -157,6 +157,15 @@ func TestIsV2TopicName(t *testing.T) {
 	assert.False(t, IsV2TopicName(topic))
 }
 
+func TestIsNonPersistentTopic(t *testing.T) {
+	assert.True(t, IsNonPersistentTopic("non-persistent://my-tenant/my-ns/my-topic"))
+	assert.True(t, IsNonPersistentTopic("non-persistent://my-tenant/my-ns/my-topic-partition-0"))
+	assert.False(t, IsNonPersistentTopic("persistent://my-tenant/my-ns/my-topic"))
+	assert.False(t, IsNonPersistentTopic("my-tenant/my-ns/my-topic"))
+	assert.False(t, IsNonPersistentTopic("my-topic"))
+	assert.False(t, IsNonPersistentTopic(""))
+}
+
 func TestGetTopicRestPath(t *testing.T) {
 	topic, err := ParseTopicName("persistent://my-tenant/my-ns/my-topic")
 
