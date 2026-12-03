@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -119,12 +120,15 @@ type partitionProducer struct {
 	// loop that the producer is closed. The callbacks of the messages failed by doClose run after it is closed.
 	// dataChan and cmdChan are never closed, so a send on them cannot panic.
 	closedCh chan struct{}
-	// selfClosedCh is closed right after closedCh when the producer closes itself, that is, when doClose runs
-	// outside the event loop. An explicit Close that lost that race waits for it instead of the event loop, which
-	// may be running a callback that waits for that Close.
-	selfClosedCh chan struct{}
+	// closingCh is closed once, when the producer starts closing, to stop senders and the event loop.
+	closingCh chan struct{}
 	// loopDone is closed when the event loop exits.
-	loopDone             chan struct{}
+	loopDone chan struct{}
+	// sendMu guards dataChan against late senders. Senders add to dataChan under the read lock, and
+	// takeQueuedSendRequests takes the write lock after closingCh is closed.
+	sendMu sync.RWMutex
+	// sendErrorCallbacks runs the callbacks of the sends that the event loop failed, off the loop.
+	sendErrorCallbacks   callbackGoroutines
 	connectClosedCh      chan *connectionClosed
 	publishSemaphore     internal.Semaphore
 	pendingQueue         internal.BlockingQueue
@@ -199,7 +203,7 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 		dataChan:         make(chan *sendRequest, maxPendingMessages),
 		cmdChan:          make(chan interface{}, 10),
 		closedCh:         make(chan struct{}),
-		selfClosedCh:     make(chan struct{}),
+		closingCh:        make(chan struct{}),
 		loopDone:         make(chan struct{}),
 		connectClosedCh:  make(chan *connectionClosed, 1),
 		batchFlushTicker: time.NewTicker(batchingMaxPublishDelay),
@@ -413,6 +417,9 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 	defer p.pendingQueue.Unlock()
 	p.pendingQueue.IterateUnsafe(func(item any) {
 		pi := item.(*pendingItem)
+		if pi.teardownOnly {
+			return
+		}
 		// when resending pending batches, we update the sendAt timestamp to record the metric.
 		pi.Lock()
 		pi.sentAt = time.Now()
@@ -609,8 +616,8 @@ func (p *partitionProducer) runEventsLoop() {
 	}()
 	for {
 		select {
-		case <-p.closedCh:
-			// Exit only once doClose has finished, as the loop did when doClose closed dataChan and cmdChan.
+		case <-p.closingCh:
+			// The producer is closing itself. doClose waits for the loop to exit before it fails what is left.
 			return
 		case data := <-p.dataChan:
 			p.internalSend(data)
@@ -664,7 +671,7 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 				p.log.WithField("size", sr.uncompressedSize).
 					WithField("properties", sr.msg.Properties).
 					Error("unable to add message to batch")
-				sr.done(nil, ErrFailAddToBatch)
+				p.failRequestsOffLoop(ErrFailAddToBatch, []interface{}{sr})
 				return
 			}
 		}
@@ -710,6 +717,7 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 			transaction:         sr.transaction,
 			memLimit:            sr.memLimit,
 			semaphore:           sr.semaphore,
+			reservedSemaphore:   1,
 			reservedMem:         int64(rhs - lhs),
 			sendAsBatch:         sr.sendAsBatch,
 			schema:              sr.schema,
@@ -875,8 +883,8 @@ func (p *partitionProducer) internalSingleSend(
 	)
 
 	if err != nil {
-		sr.done(nil, err)
 		p.log.WithError(err).Errorf("Single message serialize failed %s", msg.Value)
+		p.failRequestsOffLoop(err, []interface{}{sr})
 		return
 	}
 
@@ -894,6 +902,9 @@ type pendingItem struct {
 	sendRequests   []interface{}
 	isDone         bool
 	flushCallbacks []func(err error)
+	// teardownOnly marks an item that was never written because Close had already cancelled the producer context.
+	// The teardown of that Close fails it, so a reconnect must not write it.
+	teardownOnly bool
 }
 
 func (p *partitionProducer) internalFlushCurrentBatch() {
@@ -918,11 +929,7 @@ func (p *partitionProducer) internalFlushCurrentBatch() {
 	// error occurred in batch flush
 	// report it using callback
 	if err != nil {
-		for _, cb := range callbacks {
-			if sr, ok := cb.(*sendRequest); ok {
-				sr.done(nil, err)
-			}
-		}
+		p.failRequestsOffLoop(err, callbacks)
 
 		if errors.Is(err, internal.ErrExceedMaxMessageSize) {
 			p.log.WithError(ErrMessageTooLarge).Errorf("internal err: %s", err)
@@ -935,39 +942,37 @@ func (p *partitionProducer) internalFlushCurrentBatch() {
 }
 
 func (p *partitionProducer) writeData(buffer internal.Buffer, sequenceID uint64, callbacks []interface{}) {
-	select {
-	case <-p.ctx.Done():
-		buffer.Release()
-		for _, cb := range callbacks {
-			if sr, ok := cb.(*sendRequest); ok {
-				sr.done(nil, ErrProducerClosed)
-			}
-		}
-		return
-	default:
-		now := time.Now()
-		ctx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	p.pendingQueue.Lock()
+	defer p.pendingQueue.Unlock()
+	conn := p._getConn()
+	teardownOnly := false
+	switch {
+	case p.ctx.Err() != nil:
+		// Close was called, so do not send, now or on a reconnect. Close queues a close request after cancelling the
+		// context, and the teardown fails this item before Close returns.
+		teardownOnly = true
+		p.log.Debug("Skipping write to connection, producer is closing")
+	case p.getProducerState() == producerReady:
 		buffer.Retain()
-		p.pendingQueue.Lock()
-		defer p.pendingQueue.Unlock()
-		conn := p._getConn()
-		if p.getProducerState() == producerReady {
-			// If the producer is reconnecting, we should not write to the connection.
-			// We just need to push the buffer to the pending queue, it will be sent during the reconnecting.
-			conn.WriteData(ctx, buffer)
-		} else {
-			p.log.Debug("Skipping write to connection, producer state: ", p.getProducerState())
-		}
-		p.pendingQueue.PutUnsafe(&pendingItem{
-			ctx:          ctx,
-			cancel:       cancel,
-			createdAt:    now,
-			sentAt:       now,
-			buffer:       buffer,
-			sequenceID:   sequenceID,
-			sendRequests: callbacks,
-		})
+		conn.WriteData(ctx, buffer)
+	default:
+		// If the producer is reconnecting, we should not write to the connection.
+		// We just need to push the buffer to the pending queue, it will be sent during the reconnecting.
+		buffer.Retain()
+		p.log.Debug("Skipping write to connection, producer state: ", p.getProducerState())
 	}
+	p.pendingQueue.PutUnsafe(&pendingItem{
+		ctx:          ctx,
+		cancel:       cancel,
+		createdAt:    now,
+		sentAt:       now,
+		buffer:       buffer,
+		sequenceID:   sequenceID,
+		sendRequests: callbacks,
+		teardownOnly: teardownOnly,
+	})
 }
 
 func (p *partitionProducer) failTimeoutMessages() {
@@ -1071,11 +1076,7 @@ func (p *partitionProducer) internalFlushCurrentBatches() {
 		// error occurred in processing batch
 		// report it using callback
 		if b.Error != nil {
-			for _, cb := range b.Callbacks {
-				if sr, ok := cb.(*sendRequest); ok {
-					sr.done(nil, b.Error)
-				}
-			}
+			p.failRequestsOffLoop(b.Error, b.Callbacks)
 
 			if errors.Is(b.Error, internal.ErrExceedMaxMessageSize) {
 				p.log.WithError(ErrMessageTooLarge).Errorf("internal err: %s", b.Error)
@@ -1128,9 +1129,9 @@ func (p *partitionProducer) internalFlush(fr *flushRequest) {
 }
 
 // errIfClosing returns ErrProducerClosed once the producer is closing, and nil otherwise. internalFlush uses it when it
-// finds no pending message left to wait for. When the producer closes itself, the event loop may still handle a
-// flush after the teardown took the pending messages out of pendingQueue, and before or while it fails them, so an
-// empty queue does not mean that they were persisted.
+// finds no pending message left to wait for. The teardown waits for the event loop to exit before it takes the
+// pending messages out of pendingQueue, so the loop never finds them taken. A flush that the loop handles once the
+// producer is closing still reports the close rather than success, as FlushWithCtx does once closedCh is closed.
 func (p *partitionProducer) errIfClosing() error {
 	if p.isClosingOrClosed() {
 		return ErrProducerClosed
@@ -1429,21 +1430,31 @@ func (p *partitionProducer) internalSendAsync(
 		return
 	}
 
-	// Check closedCh before the send: once the producer is closed, select could pick dataChan
-	// even though nothing will consume it.
+	if err := p.enqueueSendRequest(ctx, sr); err != nil {
+		sr.done(nil, err)
+	}
+}
+
+// enqueueSendRequest adds sr to dataChan for the event loop. It fails once the producer is closing.
+func (p *partitionProducer) enqueueSendRequest(ctx context.Context, sr *sendRequest) error {
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+
+	// closingCh is closed before takeQueuedSendRequests takes the write lock, so a sender that gets the read lock
+	// after that sees closingCh and fails here instead of adding a request nobody will drain.
 	select {
-	case <-p.closedCh:
-		sr.done(nil, ErrProducerClosed)
-		return
+	case <-p.closingCh:
+		return ErrProducerClosed
 	default:
 	}
 
 	select {
 	case <-ctx.Done():
-		sr.done(nil, ctx.Err())
-	case <-p.closedCh:
-		sr.done(nil, ErrProducerClosed)
+		return ctx.Err()
+	case <-p.closingCh:
+		return ErrProducerClosed
 	case p.dataChan <- sr:
+		return nil
 	}
 }
 
@@ -1530,25 +1541,40 @@ func (p *partitionProducer) ReceivedSendReceipt(response *pb.CommandSendReceipt)
 	pi.done(nil)
 }
 
+// internalClose closes the producer on the event loop, for Close.
 func (p *partitionProducer) internalClose(req *closeProducer) {
 	defer close(req.doneCh)
 
-	p.closeProducer(ErrProducerClosed, false)
-}
-
-// doClose closes the producer when it closes itself, outside the event loop.
-func (p *partitionProducer) doClose(reason error) {
-	p.closeProducer(reason, true)
-}
-
-// closeProducer closes the producer. selfClose is true when it runs outside the event loop.
-func (p *partitionProducer) closeProducer(reason error, selfClose bool) {
-	if !p.casProducerState(producerReady, producerClosing) && !p.casProducerState(producerConnecting, producerClosing) {
+	if !p.startClosing() {
 		return
 	}
+	p.finishClose(ErrProducerClosed)
+}
 
+// doClose closes the producer from outside the event loop, when it closes itself. The event loop exits once
+// closingCh is closed. Wait for it, so that from here on this goroutine is the only one touching the batch builder
+// and dataChan.
+func (p *partitionProducer) doClose(reason error) {
+	if !p.startClosing() {
+		return
+	}
+	<-p.loopDone
+	p.finishClose(reason)
+}
+
+// startClosing moves the producer to closing and closes closingCh. It reports false if the producer was already
+// closing or closed.
+func (p *partitionProducer) startClosing() bool {
+	if !p.casProducerState(producerReady, producerClosing) && !p.casProducerState(producerConnecting, producerClosing) {
+		return false
+	}
 	p.log.Info("Closing producer")
+	close(p.closingCh)
+	return true
+}
 
+// finishClose runs once the event loop no longer touches the producer state.
+func (p *partitionProducer) finishClose(reason error) {
 	id := p.client.rpcClient.NewRequestID()
 	_, err := p.client.rpcClient.RequestOnCnx(p._getConn(), id, pb.BaseCommand_CLOSE_PRODUCER, &pb.CommandCloseProducer{
 		ProducerId: &p.producerID,
@@ -1561,6 +1587,8 @@ func (p *partitionProducer) closeProducer(reason error, selfClose bool) {
 		p.log.Info("Closed producer")
 	}
 	pending := p.takePendingItems()
+	batched := p.takeBatchedRequests()
+	queued := p.takeQueuedSendRequests()
 
 	if p.batchBuilder != nil {
 		if err = p.batchBuilder.Close(); err != nil {
@@ -1572,13 +1600,12 @@ func (p *partitionProducer) closeProducer(reason error, selfClose bool) {
 	p._getConn().UnregisterListener(p.producerID)
 	p.batchFlushTicker.Stop()
 	close(p.closedCh)
-	if selfClose {
-		close(p.selfClosedCh)
-	}
 
 	// Run the callbacks only now. A callback may call Close, which waits for closedCh, or a public Close that
 	// waits for another Close to leave closeOnce.
 	p.failPendingItems(pending, reason)
+	failRequests(batched, reason)
+	failRequests(queued, reason)
 }
 
 // failPendingMessages fails the messages in pendingQueue while the producer keeps running. Each item stays in
@@ -1627,8 +1654,7 @@ func (p *partitionProducer) failPendingMessages(err error) {
 // requests, so that senders blocked on this producer's permits do not wait for the callbacks. Each send request
 // keeps its memory reservation until failPendingItems fails it: it still holds its payload, and the client memory
 // limit is shared with the other producers. The caller owns the items and must complete them with failPendingItems.
-// Only the teardown uses it: the queue is empty before the callbacks run, so a Flush can no longer wait for them,
-// and internalFlush fails it instead.
+// Only the teardown uses it, once the event loop no longer handles flushes.
 func (p *partitionProducer) takePendingItems() []*pendingItem {
 	curViewItems := p.pendingQueue.ReadableSlice()
 	viewSize := len(curViewItems)
@@ -1680,6 +1706,125 @@ func (p *partitionProducer) failPendingItems(items []*pendingItem, err error) {
 		pi.done(err)
 		pi.Unlock()
 	}
+}
+
+// takeBatchedRequests discards the open batch without encoding it, and releases the publish permits of its send
+// requests. They were never sent, so no receipt will complete them. The caller must fail them with failRequests,
+// which releases the memory of each one.
+func (p *partitionProducer) takeBatchedRequests() []*sendRequest {
+	if p.batchBuilder == nil {
+		return nil
+	}
+	return takeSendRequests(p.batchBuilder.Discard())
+}
+
+// takeQueuedSendRequests removes the send requests still buffered in dataChan, and releases their publish permits.
+// The event loop no longer reads dataChan. The caller must fail them with failRequests, which releases the memory of
+// each one.
+func (p *partitionProducer) takeQueuedSendRequests() []*sendRequest {
+	var queued []*sendRequest
+
+	p.sendMu.Lock()
+	// No sender can add to dataChan while the write lock is held, so len is stable and only this goroutine receives.
+	for len(p.dataChan) > 0 {
+		sr := <-p.dataChan
+		sr.releasePermits()
+		queued = append(queued, sr)
+	}
+	p.sendMu.Unlock()
+
+	return queued
+}
+
+// takeSendRequests returns the send requests among callbacks, after releasing their publish permits. Each request
+// keeps its memory reservation until it is failed, like the pending messages in takePendingItems.
+func takeSendRequests(callbacks []interface{}) []*sendRequest {
+	requests := make([]*sendRequest, 0, len(callbacks))
+	for _, cb := range callbacks {
+		if sr, ok := cb.(*sendRequest); ok {
+			sr.releasePermits()
+			requests = append(requests, sr)
+		}
+	}
+	return requests
+}
+
+// failRequests completes requests with err.
+func failRequests(requests []*sendRequest, err error) {
+	for _, sr := range requests {
+		sr.done(nil, err)
+	}
+}
+
+// failRequestsOffLoop fails send requests that the event loop could not send. It releases their publish permits right
+// away, and runs their callbacks on another goroutine, because a callback may call Close or Flush, which wait for the
+// event loop. Each request keeps its memory until it is failed there, as when the callbacks ran on the loop one after
+// another. Close still waits for these callbacks, as it did when they ran on the event loop, unless one of them calls
+// it.
+func (p *partitionProducer) failRequestsOffLoop(err error, callbacks []interface{}) {
+	requests := takeSendRequests(callbacks)
+	if len(requests) == 0 {
+		return
+	}
+	p.sendErrorCallbacks.run(func() { failRequests(requests, err) })
+}
+
+// callbackGoroutines runs callbacks on their own goroutines, and lets Close wait for them unless a callback calls it.
+// A plain WaitGroup cannot tell a Close called from a callback, which must not wait for that callback, from a Close
+// called anywhere else, so it also records the ids of the goroutines running the callbacks.
+type callbackGoroutines struct {
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	running map[uint64]struct{}
+}
+
+// run runs f on a new goroutine. The caller must not call run once wait may have started: the event loop calls it,
+// and Close waits only after the event loop has stopped sending.
+func (c *callbackGoroutines) run(f func()) {
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		id := goroutineID()
+		c.mu.Lock()
+		if c.running == nil {
+			c.running = make(map[uint64]struct{})
+		}
+		c.running[id] = struct{}{}
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			delete(c.running, id)
+			c.mu.Unlock()
+		}()
+		f()
+	}()
+}
+
+// wait waits for the callbacks started by run to return. Called from one of them, it returns right away, because
+// that callback cannot return before this call does.
+func (c *callbackGoroutines) wait() {
+	c.mu.Lock()
+	_, inCallback := c.running[goroutineID()]
+	c.mu.Unlock()
+	if !inCallback {
+		c.wg.Wait()
+	}
+}
+
+// goroutineID returns the id of the calling goroutine, read from the first line of its stack trace,
+// "goroutine 18 [running]:". It returns 0 if that line cannot be parsed. Then every goroutine gets the same id, so
+// callbackGoroutines.wait returns right away while a callback runs, and never waits for its own caller.
+func goroutineID() uint64 {
+	var buf [64]byte
+	fields := strings.Fields(string(buf[:runtime.Stack(buf[:], false)]))
+	if len(fields) < 2 || fields[0] != "goroutine" {
+		return 0
+	}
+	id, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 func (p *partitionProducer) LastSequenceID() int64 {
@@ -1744,31 +1889,45 @@ func (p *partitionProducer) casProducerState(oldState, newState producerState) b
 }
 
 func (p *partitionProducer) Close() {
-	if !p.isClosingOrClosed() {
-		p.cancelFunc()
+	p.startClose()()
+}
 
-		// The event loop closes the producer. If the producer closes itself instead, the loop may exit without
-		// taking the request, so stop waiting to queue it once the producer is closed.
-		cp := &closeProducer{doneCh: make(chan struct{})}
-		select {
-		case p.cmdChan <- cp:
-			// When the loop takes the request, wait for it to finish, including the callbacks of the failed
-			// messages. If the producer closed itself instead, the loop may exit without taking it, or may be
-			// running a callback that waits for this Close, so stop waiting once that teardown has finished its
-			// cleanup.
-			select {
-			case <-cp.doneCh:
-			case <-p.loopDone:
-			case <-p.selfClosedCh:
-			}
-		case <-p.closedCh:
-		}
+// startClose closes the producer and returns once its internal cleanup is done, that is, once closedCh is closed.
+// It returns a function that waits until the close it requested has finished, including the callbacks of the
+// messages it failed, and the callbacks of the sends that the event loop failed before. producer.Close calls that
+// function after it leaves closeOnce, so a callback that calls the public Close does not wait for itself.
+func (p *partitionProducer) startClose() (wait func()) {
+	if p.isClosingOrClosed() {
+		// Another close has started, and this may be a callback of its teardown. Do not wait for the send error
+		// callbacks: one of them may be in a Close that waits for that teardown.
+		<-p.closedCh
+		return func() {}
+	}
+	p.cancelFunc()
+
+	// The event loop closes the producer. If the producer closes itself instead, the loop may exit without taking
+	// the request, so stop waiting to queue it once the producer is closed.
+	cp := &closeProducer{doneCh: make(chan struct{})}
+	select {
+	case p.cmdChan <- cp:
+	case <-p.closedCh:
+		return p.sendErrorCallbacks.wait
 	}
 
-	// Return once the producer is closed, by this request or by the producer closing itself. When the producer
-	// closes itself, its callbacks run after closedCh is closed, so a callback that calls Close does not wait for
-	// itself.
+	// The event loop runs no callbacks before it takes the request, and the self-close does not wait for them
+	// either, so closedCh is closed in both cases.
 	<-p.closedCh
+	return func() {
+		// When the loop takes the request, wait for it to finish. When the producer closed itself instead, the loop
+		// exits without it, and the callbacks of that teardown run after closedCh, as they did before.
+		select {
+		case <-cp.doneCh:
+		case <-p.loopDone:
+		}
+		// The event loop ran the callbacks of the sends it failed on other goroutines, so that they can call Close.
+		// Wait for them as well, as when they ran on the loop before it took the request.
+		p.sendErrorCallbacks.wait()
+	}
 }
 
 type sendRequest struct {
@@ -1856,18 +2015,21 @@ func (sr *sendRequest) done(msgID MessageID, err error) {
 	}
 }
 
-// releaseResources returns the publish permit and the memory reserved by sr. It does nothing for what was already
+// releaseResources returns the publish permits and the memory reserved by sr. It does nothing for what was already
 // returned, so done can call it again.
 func (sr *sendRequest) releaseResources() {
 	sr.releasePermits()
 	sr.releaseMemory()
 }
 
-// releasePermits returns the publish permit held by sr, if it still holds it.
+// releasePermits returns the publish permits held by sr, if it still holds them. A chunked request that has not been
+// split yet holds one permit per chunk. Once split, each chunk's request holds one.
 func (sr *sendRequest) releasePermits() {
 	if sr.semaphore != nil {
-		sr.semaphore.Release()
-		sr.producer.metrics.MessagesPending.Dec()
+		for i := 0; i < sr.reservedSemaphore; i++ {
+			sr.semaphore.Release()
+			sr.producer.metrics.MessagesPending.Dec()
+		}
 		sr.semaphore = nil
 	}
 }
