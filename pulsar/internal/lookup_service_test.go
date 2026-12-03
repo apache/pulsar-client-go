@@ -19,6 +19,7 @@ package internal
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/url"
@@ -115,13 +116,13 @@ func (c *mockedLookupRPCClient) RequestWithCnxKeySuffix(_ *url.URL, _ *url.URL,
 	return nil, nil
 }
 
-func (c *mockedLookupRPCClient) RequestOnCnx(_ Connection, _ uint64, _ pb.BaseCommand_Type,
+func (c *mockedLookupRPCClient) RequestOnCnx(_ context.Context, _ Connection, _ uint64, _ pb.BaseCommand_Type,
 	_ proto.Message) (*RPCResult, error) {
 	assert.Fail(c.t, "Shouldn't be called")
 	return nil, nil
 }
 
-func (c *mockedLookupRPCClient) RequestOnCnxNoWait(_ Connection, _ pb.BaseCommand_Type,
+func (c *mockedLookupRPCClient) RequestOnCnxNoWait(_ context.Context, _ Connection, _ pb.BaseCommand_Type,
 	_ proto.Message) error {
 	assert.Fail(c.t, "Shouldn't be called")
 	return nil
@@ -497,13 +498,13 @@ func (m *mockedPartitionedTopicMetadataRPCClient) RequestWithCnxKeySuffix(_ *url
 	return nil, nil
 }
 
-func (m mockedPartitionedTopicMetadataRPCClient) RequestOnCnxNoWait(_ Connection, _ pb.BaseCommand_Type,
-	_ proto.Message) error {
+func (m mockedPartitionedTopicMetadataRPCClient) RequestOnCnxNoWait(_ context.Context, _ Connection,
+	_ pb.BaseCommand_Type, _ proto.Message) error {
 	assert.Fail(m.t, "Shouldn't be called")
 	return nil
 }
 
-func (m mockedPartitionedTopicMetadataRPCClient) RequestOnCnx(_ Connection, _ uint64,
+func (m mockedPartitionedTopicMetadataRPCClient) RequestOnCnx(_ context.Context, _ Connection, _ uint64,
 	_ pb.BaseCommand_Type, _ proto.Message) (*RPCResult, error) {
 	assert.Fail(m.t, "Shouldn't be called")
 	return nil, nil

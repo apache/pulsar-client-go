@@ -209,7 +209,8 @@ func (t *transactionHandler) newTransaction(op *newTxnOp) {
 		TcId:          &t.partition,
 		TxnTtlSeconds: proto.Uint64(uint64(op.timeout.Milliseconds())),
 	}
-	res, err := t.tc.client.rpcClient.RequestOnCnx(t.getConn(), requestID, pb.BaseCommand_NEW_TXN, cmdNewTxn)
+	res, err := t.tc.client.rpcClient.RequestOnCnx(
+		context.Background(), t.getConn(), requestID, pb.BaseCommand_NEW_TXN, cmdNewTxn)
 	if t.checkRetriableError(err, op) {
 		return
 	}
@@ -241,7 +242,7 @@ func (t *transactionHandler) addPublishPartitionToTxn(op *addPublishPartitionOp)
 		TxnidLeastBits: proto.Uint64(op.id.LeastSigBits),
 		Partitions:     op.partitions,
 	}
-	res, err := t.tc.client.rpcClient.RequestOnCnx(t.getConn(), requestID,
+	res, err := t.tc.client.rpcClient.RequestOnCnx(context.Background(), t.getConn(), requestID,
 		pb.BaseCommand_ADD_PARTITION_TO_TXN, cmdAddPartitions)
 	if t.checkRetriableError(err, op) {
 		return
@@ -276,7 +277,7 @@ func (t *transactionHandler) addSubscriptionToTxn(op *addSubscriptionOp) {
 		TxnidLeastBits: proto.Uint64(op.id.LeastSigBits),
 		Subscription:   []*pb.Subscription{sub},
 	}
-	res, err := t.tc.client.rpcClient.RequestOnCnx(t.getConn(), requestID,
+	res, err := t.tc.client.rpcClient.RequestOnCnx(context.Background(), t.getConn(), requestID,
 		pb.BaseCommand_ADD_SUBSCRIPTION_TO_TXN, cmdAddSubscription)
 	if t.checkRetriableError(err, op) {
 		return
@@ -306,7 +307,8 @@ func (t *transactionHandler) endTxn(op *endTxnOp) {
 		TxnidMostBits:  proto.Uint64(op.id.MostSigBits),
 		TxnidLeastBits: proto.Uint64(op.id.LeastSigBits),
 	}
-	res, err := t.tc.client.rpcClient.RequestOnCnx(t.getConn(), requestID, pb.BaseCommand_END_TXN, cmdEndTxn)
+	res, err := t.tc.client.rpcClient.RequestOnCnx(
+		context.Background(), t.getConn(), requestID, pb.BaseCommand_END_TXN, cmdEndTxn)
 	if t.checkRetriableError(err, op) {
 		return
 	}
