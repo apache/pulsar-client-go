@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/compression"
 	internalcrypto "github.com/apache/pulsar-client-go/pulsar/internal/crypto"
@@ -352,6 +353,19 @@ func newClosableTestProducer(t *testing.T, maxPending int) *partitionProducer {
 	return p
 }
 
+// newNonBatchingTestProducer is newClosableTestProducer with batching disabled, and with what internalSingleSend
+// needs to serialize a message.
+func newNonBatchingTestProducer(t *testing.T, maxPending int) *partitionProducer {
+	t.Helper()
+	p := newClosableTestProducer(t, maxPending)
+	p.options = &ProducerOptions{DisableBatching: true}
+	p.compressionProvider = internal.GetCompressionProvider(pb.CompressionType_NONE, compression.Level(0))
+	p.sequenceIDGenerator = new(uint64)
+	p.encryptor = internalcrypto.NewNoopEncryptor()
+	p.client.metrics = internal.NewMetricsProvider(4, nil, prometheus.NewRegistry())
+	return p
+}
+
 // startEventLoop runs the producer event loop and returns a channel that is closed when the loop exits.
 func startEventLoop(p *partitionProducer) <-chan struct{} {
 	exited := make(chan struct{})
@@ -373,6 +387,19 @@ func holdCloseAfterStateCheck(p *partitionProducer) (<-chan struct{}, func()) {
 		cancel()
 	}
 	return entered, func() { close(release) }
+}
+
+// holdCloseAfterCancel makes Close stop right after it cancelled the producer context, before it queues its close
+// request. It returns a channel that is closed when Close gets there, and a function that lets Close continue.
+func holdCloseAfterCancel(p *partitionProducer) (<-chan struct{}, func()) {
+	cancelled, release := make(chan struct{}), make(chan struct{})
+	cancel := p.cancelFunc
+	p.cancelFunc = func() {
+		cancel()
+		close(cancelled)
+		<-release
+	}
+	return cancelled, func() { close(release) }
 }
 
 // addPendingSend puts a sent but unacknowledged message in the pending queue, holding one publish permit.
@@ -1213,10 +1240,12 @@ func TestShutdownCallbacksCallPublicCloseDuringExplicitClose(t *testing.T) {
 	}
 }
 
-// reconnectTestRPC lets grabCnx reconnect the producer without a broker.
+// reconnectTestRPC lets grabCnx reconnect the producer without a broker. If producerErr is set, the broker rejects
+// the PRODUCER command with it.
 type reconnectTestRPC struct {
 	closeTestRPC
-	cnx internal.Connection
+	cnx         internal.Connection
+	producerErr error
 }
 
 func (r *reconnectTestRPC) LookupService(_ string) (internal.LookupService, error) {
@@ -1227,6 +1256,9 @@ func (r *reconnectTestRPC) LookupService(_ string) (internal.LookupService, erro
 func (r *reconnectTestRPC) RequestOnCnx(cnx internal.Connection, id uint64, cmd pb.BaseCommand_Type,
 	msg proto.Message) (*internal.RPCResult, error) {
 	if cmd == pb.BaseCommand_PRODUCER {
+		if r.producerErr != nil {
+			return nil, r.producerErr
+		}
 		return &internal.RPCResult{Cnx: r.cnx, Response: &pb.BaseCommand{
 			ProducerSuccess: &pb.CommandProducerSuccess{ProducerName: proto.String("test")},
 		}}, nil
@@ -1234,48 +1266,141 @@ func (r *reconnectTestRPC) RequestOnCnx(cnx internal.Connection, id uint64, cmd 
 	return r.closeTestRPC.RequestOnCnx(cnx, id, cmd, msg)
 }
 
-// A send reaches the event loop after Close cancelled the producer context, and a reconnect that was already
-// running finishes before the loop takes the close request. The reconnect must not write that message: Close fails
-// it with ErrProducerClosed, and a caller that retries could otherwise duplicate it.
-func TestSendAfterCloseCancelIsNotResentOnReconnect(t *testing.T) {
-	p := newClosableTestProducer(t, 1)
-	p.options = &ProducerOptions{DisableBatching: true}
-	p.compressionProvider = internal.GetCompressionProvider(pb.CompressionType_NONE, compression.Level(0))
-	p.sequenceIDGenerator = new(uint64)
-	p.encryptor = internalcrypto.NewNoopEncryptor()
-	p.client.metrics = internal.NewMetricsProvider(4, nil, prometheus.NewRegistry())
+// peekSignalQueue signals peeked on each Peek until stop is closed, so a test can follow the polls of the send
+// timeout.
+type peekSignalQueue struct {
+	internal.BlockingQueue
+	peeked chan struct{}
+	stop   chan struct{}
+}
+
+func (q *peekSignalQueue) Peek() interface{} {
+	select {
+	case q.peeked <- struct{}{}:
+	case <-q.stop:
+	}
+	return q.BlockingQueue.Peek()
+}
+
+// A send reaches the event loop after Close cancelled the producer context, so it is not written, and the close
+// request is still queued. Meanwhile, a reconnect that was already running resends the pending messages, or fails
+// them because the broker rejects the producer on its backlog quota, and the send timeout polls them. None of them may
+// write or complete that send: Close fails it with ErrProducerClosed before it returns. A caller that retries could
+// otherwise duplicate a message the reconnect wrote, and the callback would run on another goroutine, after Close.
+func TestSendAfterCloseCancelIsLeftToClose(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		race func(t *testing.T, p *partitionProducer, rpc *reconnectTestRPC)
+	}{
+		{"reconnect", func(_ *testing.T, p *partitionProducer, _ *reconnectTestRPC) {
+			p.reconnectToBroker(nil)
+		}},
+		{"backlog quota rejection", func(_ *testing.T, p *partitionProducer, rpc *reconnectTestRPC) {
+			rpc.producerErr = errors.New(errMsgProducerBlockedQuotaExceededException + ": backlog quota exceeded")
+			p.reconnectToBroker(nil)
+		}},
+		{"send timeout", func(t *testing.T, p *partitionProducer, _ *reconnectTestRPC) {
+			q := &peekSignalQueue{BlockingQueue: p.pendingQueue, peeked: make(chan struct{}), stop: make(chan struct{})}
+			defer close(q.stop)
+			p.pendingQueue = q
+			p.options.SendTimeout = time.Millisecond
+			skippedAt := time.Now()
+			// The worker exits at its next poll once the producer is closing.
+			go p.failTimeoutMessages()
+			// Wait for a poll that starts when the send is older than SendTimeout, then for the next one, which starts
+			// only after the first has handled every timed out message.
+			for {
+				awaitSignal(t, q.peeked, "the send timeout to poll")
+				if time.Since(skippedAt) > 2*time.Millisecond {
+					break
+				}
+			}
+			awaitSignal(t, q.peeked, "the send timeout to poll again")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newNonBatchingTestProducer(t, 1)
+			p.backOffPolicyFunc = backoff.NewDefaultBackoff
+			conn := &countingWriteConnection{}
+			p._setConn(conn)
+			rpc := &reconnectTestRPC{cnx: conn}
+			p.client.rpcClient = rpc
+			p.client.cnxPool = &grabConnMockPool{cnx: conn}
+			cbErr := make(chan error, 1)
+			p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("late")},
+				func(_ MessageID, _ *ProducerMessage, err error) { cbErr <- err })
+			require.Len(t, p.dataChan, 1)
+
+			cancelled, releaseClose := holdCloseAfterCancel(p)
+			closeDone := runAsync(p.Close)
+			awaitSignal(t, cancelled, "Close to cancel the context")
+
+			// Play the event loop: the send reaches it after the context was cancelled.
+			p.internalSend(<-p.dataChan)
+			tc.race(t, p, rpc)
+			select {
+			case err := <-cbErr:
+				t.Fatalf("the send skipped because of Close was completed with %v", err)
+			default:
+			}
+			require.Zero(t, conn.writes.Load(), "a message sent after Close was written")
+
+			releaseClose()
+			playEventLoopClose(t, p)
+			awaitSignal(t, closeDone, "Close to return")
+			require.ErrorIs(t, <-cbErr, ErrProducerClosed)
+			require.Zero(t, conn.writes.Load(), "a message was written after Close")
+			require.True(t, p.publishSemaphore.TryAcquire(), "the permit was not released")
+		})
+	}
+}
+
+// A send with an application-provided sequence ID times out, and a later send with the same ID reaches the event loop
+// after Close cancelled the producer context, so it is not written. The broker then acknowledges the first send. That
+// late receipt must not complete the second send, which Close fails with ErrProducerClosed.
+func TestLateReceiptDoesNotCompleteSendSkippedByClose(t *testing.T) {
+	p := newNonBatchingTestProducer(t, 2)
 	conn := &countingWriteConnection{}
 	p._setConn(conn)
-	p.client.rpcClient = &reconnectTestRPC{cnx: conn}
-	p.client.cnxPool = &grabConnMockPool{cnx: conn}
-	cbErr := make(chan error, 1)
-	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("late")},
-		func(_ MessageID, _ *ProducerMessage, err error) { cbErr <- err })
-	require.Len(t, p.dataChan, 1)
+	sequenceID := int64(7)
 
-	// Hold Close after it cancelled the context, before it queues its request.
-	cancelled, release := make(chan struct{}), make(chan struct{})
-	cancel := p.cancelFunc
-	p.cancelFunc = func() {
-		cancel()
-		close(cancelled)
-		<-release
+	firstErr := make(chan error, 1)
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("first"), SequenceID: &sequenceID},
+		func(_ MessageID, _ *ProducerMessage, err error) { firstErr <- err })
+	p.internalSend(<-p.dataChan)
+	require.EqualValues(t, 1, conn.writes.Load())
+	// Time the first send out the way failTimeoutMessages does: take it out of pendingQueue and fail it.
+	timedOut := p.pendingQueue.Poll().(*pendingItem)
+	for _, sr := range timedOut.sendRequests {
+		sr.(*sendRequest).done(nil, ErrSendTimeout)
 	}
+	timedOut.done(ErrSendTimeout)
+	require.ErrorIs(t, <-firstErr, ErrSendTimeout)
+
+	secondErr := make(chan error, 1)
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("second"), SequenceID: &sequenceID},
+		func(_ MessageID, _ *ProducerMessage, err error) { secondErr <- err })
+	cancelled, releaseClose := holdCloseAfterCancel(p)
 	closeDone := runAsync(p.Close)
 	awaitSignal(t, cancelled, "Close to cancel the context")
-
-	// Play the event loop: the send reaches it after the context was cancelled. Then the reconnect finishes and
-	// resends what is in pendingQueue.
+	// Play the event loop: the second send reaches it after the context was cancelled.
 	p.internalSend(<-p.dataChan)
-	require.NoError(t, p.grabCnx(""))
-	require.Zero(t, conn.writes.Load(), "the reconnect wrote a message sent after Close")
 
-	close(release)
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(uint64(sequenceID)),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+	})
+	select {
+	case err := <-secondErr:
+		t.Fatalf("the late receipt of the first send completed the second one with %v", err)
+	default:
+	}
+
+	releaseClose()
 	playEventLoopClose(t, p)
 	awaitSignal(t, closeDone, "Close to return")
-	require.ErrorIs(t, <-cbErr, ErrProducerClosed)
-	require.Zero(t, conn.writes.Load(), "a message was written after Close")
-	require.True(t, p.publishSemaphore.TryAcquire(), "the permit was not released")
+	require.ErrorIs(t, <-secondErr, ErrProducerClosed)
+	require.EqualValues(t, 1, conn.writes.Load(), "the second send was written")
 }
 
 // The producer closes itself with a pending message, a message in the open batch and a send request still in
@@ -1324,8 +1449,9 @@ func TestSelfCloseKeepsMemoryOfBatchedAndQueuedSendsUntilTheyFail(t *testing.T) 
 }
 
 // A batch of two messages fails to serialize on the event loop, and the first message's callback is held. The
-// callbacks run off the loop and the publish permits are returned right away, but the second message keeps its share
-// of the client memory limit until its own callback, as when the callbacks ran on the loop one after another.
+// callbacks run off the loop, and the publish permits of the batch are returned before the first callback, but the
+// second message keeps its share of the client memory limit until its own callback, as when the callbacks ran on the
+// loop one after another.
 func TestBatchErrorKeepsMemoryOfLaterSendsUntilTheirCallbacks(t *testing.T) {
 	p := newClosableTestProducer(t, 2)
 	setTestBatchBuilder(t, p, DefaultBatchBuilder, &countingEncryptor{})
@@ -1364,4 +1490,191 @@ func TestBatchErrorKeepsMemoryOfLaterSendsUntilTheirCallbacks(t *testing.T) {
 	}
 	p.sendErrorCallbacks.wait()
 	require.Zero(t, memory.CurrentUsage())
+}
+
+// peekLastHookQueue runs afterPeekLast once, right after PeekLast, so a test can act between internalFlush finding the
+// last pending message and taking its lock.
+type peekLastHookQueue struct {
+	internal.BlockingQueue
+	afterPeekLast func()
+}
+
+func (q *peekLastHookQueue) PeekLast() interface{} {
+	item := q.BlockingQueue.PeekLast()
+	if hook := q.afterPeekLast; hook != nil {
+		q.afterPeekLast = nil
+		hook()
+	}
+	return item
+}
+
+// The event loop handles a Flush and finds a pending message as the last one, just before a receipt, the send timeout
+// or a backlog-quota rejection completes that message. The message's callback calls the public Close. The loop must
+// not wait for the callback to take the message's lock: that Close needs the event loop or, when the producer closes
+// itself at the same time, waits for the teardown, which waits for the event loop to exit.
+func TestCallbackClosesProducerWhileLoopFlushesItsMessage(t *testing.T) {
+	owners := []struct {
+		name     string
+		complete func(p *partitionProducer)
+	}{
+		{"receipt", func(p *partitionProducer) {
+			p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+				SequenceId: proto.Uint64(1),
+				MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+			})
+		}},
+		{"send timeout", func(p *partitionProducer) { p.failTimeoutMessages() }},
+		{"backlog quota", func(p *partitionProducer) { p.failPendingMessages(ErrProducerBlockedQuotaExceeded) }},
+	}
+	for _, owner := range owners {
+		for _, selfClose := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/selfClose=%v", owner.name, selfClose), func(t *testing.T) {
+				p := newClosableTestProducer(t, 1)
+				p.options = &ProducerOptions{DisableBatching: true, SendTimeout: time.Millisecond}
+				pp := newTestTopLevelProducer(p)
+				cbEntered, cbRelease, cbDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				addPendingSend(t, p, func(_ MessageID, _ *ProducerMessage, _ error) {
+					close(cbEntered)
+					<-cbRelease
+					pp.Close()
+					close(cbDone)
+				})
+				// Once the loop's Flush has found the message, let the owner complete it, and wait until the callback
+				// runs before the loop goes on to take the message's lock.
+				ownerDone, hookDone := make(chan struct{}), make(chan struct{})
+				p.pendingQueue = &peekLastHookQueue{BlockingQueue: p.pendingQueue, afterPeekLast: func() {
+					defer close(hookDone)
+					go func() {
+						defer close(ownerDone)
+						owner.complete(p)
+					}()
+					select {
+					case <-cbEntered:
+					case <-time.After(5 * time.Second):
+						t.Error("the callback did not run")
+					}
+				}}
+				startEventLoop(p)
+				flushDone := runAsync(func() { _ = p.Flush() })
+				awaitSignal(t, hookDone, "the loop's Flush to find the message while its callback runs")
+
+				var selfCloseDone <-chan struct{}
+				if selfClose {
+					selfCloseDone = runAsync(func() { p.doClose(ErrTopicTerminated) })
+					awaitSignal(t, p.closingCh, "the producer to start closing")
+				}
+				close(cbRelease)
+				awaitSignal(t, cbDone, "the Close called from the callback to return")
+				if selfCloseDone != nil {
+					awaitSignal(t, selfCloseDone, "the self-close to finish")
+				}
+				awaitSignal(t, ownerDone, "the owner to complete the message")
+				awaitSignal(t, flushDone, "Flush to return")
+			})
+		}
+	}
+}
+
+// A batch fails to serialize on the event loop, and its callback is held. Then another send fails the same way. Its
+// callback must not start before the first one returns, and it keeps its publish permit until it starts. So with
+// MaxPendingMessages=1, a third send is rejected instead of starting one more callback, as when the callbacks ran on
+// the loop, but the event loop is not blocked.
+func TestSendErrorCallbacksKeepPermitsUntilTheyStart(t *testing.T) {
+	p := newClosableTestProducer(t, 1)
+	p.options.DisableBlockIfQueueFull = true
+	setTestBatchBuilder(t, p, DefaultBatchBuilder, &countingEncryptor{})
+	// No event loop runs. Play it: add the send to the batch, then flush the batch, which fails in the encryptor.
+	playFailedSend := func() {
+		p.internalSend(<-p.dataChan)
+		p.internalFlushCurrentBatch()
+	}
+
+	firstEntered, firstRelease := make(chan struct{}), make(chan struct{})
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("first")},
+		func(_ MessageID, _ *ProducerMessage, _ error) {
+			close(firstEntered)
+			<-firstRelease
+		})
+	playFailedSend()
+	awaitSignal(t, firstEntered, "the first send error callback to run")
+
+	// The first callback has started, so its permit is free again.
+	secondErr := make(chan error, 1)
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("second")},
+		func(_ MessageID, _ *ProducerMessage, err error) { secondErr <- err })
+	require.Len(t, p.dataChan, 1, "the second send did not get the permit back")
+	playFailedSend()
+
+	thirdErr := make(chan error, 1)
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("third")},
+		func(_ MessageID, _ *ProducerMessage, err error) { thirdErr <- err })
+	select {
+	case err := <-thirdErr:
+		require.ErrorIs(t, err, ErrSendQueueIsFull)
+	default:
+		t.Fatal("a send was accepted while a failed send was still waiting for its callback")
+	}
+	select {
+	case err := <-secondErr:
+		t.Fatalf("the second callback ran with %v before the first one returned", err)
+	default:
+	}
+
+	close(firstRelease)
+	select {
+	case err := <-secondErr:
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrSendQueueIsFull)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second send error callback did not run")
+	}
+	p.sendErrorCallbacks.wait()
+	require.True(t, p.publishSemaphore.TryAcquire(), "the permit was not released")
+	require.Zero(t, p.client.memLimit.CurrentUsage())
+}
+
+// A send fails to serialize on the event loop while its callback is held: the batch that a Flush makes the loop
+// serialize, or a single send that the loop failed just before it handles the Flush. The callbacks run off the loop,
+// so the Flush must report the failure instead of success, without waiting for the held callback.
+func TestFlushReportsSerializationFailureWithoutWaitingForCallback(t *testing.T) {
+	for _, batching := range []bool{true, false} {
+		t.Run(fmt.Sprintf("batching=%v", batching), func(t *testing.T) {
+			var p *partitionProducer
+			enc := &countingEncryptor{}
+			if batching {
+				p = newClosableTestProducer(t, 1)
+				setTestBatchBuilder(t, p, DefaultBatchBuilder, enc)
+			} else {
+				p = newNonBatchingTestProducer(t, 1)
+				p.encryptor = enc
+			}
+			startEventLoop(p)
+
+			cbErr, cbEntered, cbRelease := make(chan error, 1), make(chan struct{}), make(chan struct{})
+			p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("unsent")},
+				func(_ MessageID, _ *ProducerMessage, err error) {
+					cbErr <- err
+					close(cbEntered)
+					<-cbRelease
+				})
+			if !batching {
+				// The loop serializes a single send as soon as it takes it.
+				awaitSignal(t, cbEntered, "the send error callback to run")
+			}
+
+			flushErr := make(chan error, 1)
+			go func() { flushErr <- p.Flush() }()
+			var err error
+			select {
+			case err = <-flushErr:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Flush waited for the send error callback")
+			}
+			close(cbRelease)
+			require.Error(t, err, "Flush reported success for a send that failed")
+			require.Equal(t, <-cbErr, err)
+			require.EqualValues(t, 1, enc.calls.Load())
+			p.Close()
+		})
+	}
 }
