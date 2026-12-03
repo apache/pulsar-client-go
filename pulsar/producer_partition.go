@@ -785,18 +785,37 @@ func (p *partitionProducer) genMetadata(msg *ProducerMessage,
 }
 
 func (p *partitionProducer) updateMetadataSeqID(mm *pb.MessageMetadata, msg *ProducerMessage) {
-	if msg.SequenceID != nil {
-		mm.SequenceId = proto.Uint64(uint64(*msg.SequenceID))
-	} else {
-		mm.SequenceId = proto.Uint64(internal.GetAndAdd(p.sequenceIDGenerator, 1))
-	}
+	mm.SequenceId = proto.Uint64(p.takeSequenceID(msg))
 }
 
 func (p *partitionProducer) updateSingleMessageMetadataSeqID(smm *pb.SingleMessageMetadata, msg *ProducerMessage) {
-	if msg.SequenceID != nil {
-		smm.SequenceId = proto.Uint64(uint64(*msg.SequenceID))
-	} else {
-		smm.SequenceId = proto.Uint64(internal.GetAndAdd(p.sequenceIDGenerator, 1))
+	smm.SequenceId = proto.Uint64(p.takeSequenceID(msg))
+}
+
+// takeSequenceID returns the sequence id msg is sent with: the one the application set, or else the
+// next automatic one. With deduplication the broker drops a message whose id is not above the highest
+// id it persisted for the producer, application-provided ids included, so an application-provided id
+// moves the automatic ids above it.
+func (p *partitionProducer) takeSequenceID(msg *ProducerMessage) uint64 {
+	if msg.SequenceID == nil {
+		return internal.GetAndAdd(p.sequenceIDGenerator, 1)
+	}
+	p.raiseSequenceIDGenerator(*msg.SequenceID)
+	return uint64(*msg.SequenceID)
+}
+
+// raiseSequenceIDGenerator makes the next automatic sequence id at least sequenceID+1; it never
+// lowers it. A negative id is not a valid sequence id and is ignored.
+func (p *partitionProducer) raiseSequenceIDGenerator(sequenceID int64) {
+	if sequenceID < 0 {
+		return
+	}
+	next := uint64(sequenceID) + 1
+	for {
+		current := atomic.LoadUint64(p.sequenceIDGenerator)
+		if next <= current || atomic.CompareAndSwapUint64(p.sequenceIDGenerator, current, next) {
+			return
+		}
 	}
 }
 

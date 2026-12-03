@@ -51,7 +51,8 @@ type ProducerMessage struct {
 	// DisableReplication disables the replication for this message
 	DisableReplication bool
 
-	// SequenceID sets the sequence id to assign to the current message
+	// SequenceID sets the sequence id to assign to the current message. Messages sent after it
+	// without a SequenceID get automatic sequence ids greater than this one.
 	SequenceID *int64
 
 	// DeliverAfter requests to deliver the message only after the specified relative delay.

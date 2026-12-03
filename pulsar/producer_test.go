@@ -416,33 +416,56 @@ func TestProducerLastSequenceIDAfterBatchedSend(t *testing.T) {
 	require.Equal(t, int64(numMessages-1), producer.LastSequenceID())
 }
 
+// enableDeduplication creates topic with deduplication enabled through the admin API and waits until
+// the broker applies the policy, which it does asynchronously. It waits by sending a repeated sequence
+// id from a probe producer until the broker rejects it, so subscribe afterwards from the latest
+// position to skip the probe messages.
+func enableDeduplication(t *testing.T, client Client, topic string) {
+	t.Helper()
+	ctx := context.Background()
+
+	tn, err := utils.GetTopicName(topic)
+	require.NoError(t, err)
+	admin, err := pulsaradmin.NewClient(&config.Config{WebServiceURL: adminURL})
+	require.NoError(t, err)
+	require.NoError(t, admin.Topics().Create(*tn, 0))
+	require.NoError(t, admin.Topics().SetDeduplicationStatus(*tn, true))
+
+	// The probe has its own producer name, so its sequence ids do not affect the producers under test.
+	probe, err := client.CreateProducer(ProducerOptions{Topic: topic, DisableBatching: true})
+	require.NoError(t, err)
+	defer probe.Close()
+	probeSeq := int64(0)
+	require.Eventually(t, func() bool {
+		probeSeq++
+		msg := &ProducerMessage{Payload: []byte("probe"), SequenceID: proto.Int64(probeSeq)}
+		if _, err := probe.Send(ctx, msg); err != nil {
+			return false
+		}
+		id, err := probe.Send(ctx, msg)
+		return err == nil && id.LedgerID() == -1
+	}, 30*time.Second, 500*time.Millisecond, "deduplication policy was not applied to %s", topic)
+}
+
 // TestProducerDedupAfterBatchedSend checks that the broker records the last sequence id of a batch,
-// so deduplication rejects a re-sent id from inside that batch. It needs deduplication enabled on the
-// broker, and is skipped otherwise.
+// so deduplication rejects a re-sent id from inside that batch.
 func TestProducerDedupAfterBatchedSend(t *testing.T) {
 	const numMessages = 10
-	topic := fmt.Sprintf("public/default/dedup-batched-%d", time.Now().UnixNano())
 	const producerName = "dedup-batched-producer"
 	ctx := context.Background()
+	topic := newTopicName()
 
 	client, err := NewClient(ClientOptions{URL: serviceURL})
 	require.NoError(t, err)
 	defer client.Close()
+	enableDeduplication(t, client, topic)
 
-	// Probe: a repeated sequence id is rejected only when the broker deduplicates this topic.
-	probe, err := client.CreateProducer(ProducerOptions{
-		Topic:           fmt.Sprintf("public/default/dedup-probe-%d", time.Now().UnixNano()),
-		DisableBatching: true,
+	consumer, err := client.Subscribe(ConsumerOptions{
+		Topic:            topic,
+		SubscriptionName: "sub",
 	})
 	require.NoError(t, err)
-	defer probe.Close()
-	_, err = probe.Send(ctx, &ProducerMessage{Payload: []byte("probe"), SequenceID: proto.Int64(0)})
-	require.NoError(t, err)
-	probeID, err := probe.Send(ctx, &ProducerMessage{Payload: []byte("probe"), SequenceID: proto.Int64(0)})
-	require.NoError(t, err)
-	if probeID.LedgerID() != -1 {
-		t.Skip("broker deduplication is not enabled; enable it to run this check")
-	}
+	defer consumer.Close()
 
 	newProducer := func(batchDelay time.Duration) Producer {
 		p, err := client.CreateProducer(ProducerOptions{
@@ -469,13 +492,6 @@ func TestProducerDedupAfterBatchedSend(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(-1), id.LedgerID(), "the duplicate was persisted")
 
-	consumer, err := client.Subscribe(ConsumerOptions{
-		Topic:                       topic,
-		SubscriptionName:            "sub",
-		SubscriptionInitialPosition: SubscriptionPositionEarliest,
-	})
-	require.NoError(t, err)
-	defer consumer.Close()
 	for i := 0; i < numMessages; i++ {
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, err := consumer.Receive(rctx)
@@ -493,38 +509,12 @@ func TestProducerDedupAfterBatchedSend(t *testing.T) {
 // make the broker drop any of them as duplicates. The sequence ids must reach the broker in order.
 func TestProducerDedupKeepsUnbatchedSendBetweenBatchedSends(t *testing.T) {
 	ctx := context.Background()
-
 	topic := newTopicName()
-	tn, err := utils.GetTopicName(topic)
-	require.NoError(t, err)
-	admin, err := pulsaradmin.NewClient(&config.Config{WebServiceURL: adminURL})
-	require.NoError(t, err)
-	require.NoError(t, admin.Topics().Create(*tn, 0))
-	require.NoError(t, admin.Topics().SetDeduplicationStatus(*tn, true))
 
 	client, err := NewClient(ClientOptions{URL: serviceURL})
 	require.NoError(t, err)
 	defer client.Close()
-
-	// Topic policies are applied asynchronously. Wait until the broker rejects a repeated sequence id from
-	// a separate producer name, which shows deduplication is in effect for the topic.
-	probe, err := client.CreateProducer(ProducerOptions{
-		Topic:           topic,
-		Name:            "dedup-unbatched-probe",
-		DisableBatching: true,
-	})
-	require.NoError(t, err)
-	probeSeq := int64(0)
-	require.Eventually(t, func() bool {
-		probeSeq++
-		msg := &ProducerMessage{Payload: []byte("probe"), SequenceID: proto.Int64(probeSeq)}
-		if _, err := probe.Send(ctx, msg); err != nil {
-			return false
-		}
-		id, err := probe.Send(ctx, msg)
-		return err == nil && id.LedgerID() == -1
-	}, 30*time.Second, 500*time.Millisecond, "deduplication policy was not applied to %s", topic)
-	probe.Close()
+	enableDeduplication(t, client, topic)
 
 	consumer, err := client.Subscribe(ConsumerOptions{
 		Topic:            topic,
@@ -580,6 +570,80 @@ func TestProducerDedupKeepsUnbatchedSendBetweenBatchedSends(t *testing.T) {
 		require.NoError(t, consumer.Ack(msg))
 	}
 	require.Equal(t, map[string]bool{"batched-1": true, "delayed": true, "batched-2": true}, received)
+}
+
+// TestProducerDedupKeepsAutomaticIDAfterApplicationProvidedID checks that, with deduplication enabled,
+// a message with an automatic sequence id is not dropped as a duplicate after a batch whose
+// highest_sequence_id is an application-provided id. Here a batch with automatic id 0 and
+// application-provided id 100 is followed by a delayed message, which is sent on its own and takes the
+// next automatic id; that id must be above 100.
+func TestProducerDedupKeepsAutomaticIDAfterApplicationProvidedID(t *testing.T) {
+	ctx := context.Background()
+	topic := newTopicName()
+
+	client, err := NewClient(ClientOptions{URL: serviceURL})
+	require.NoError(t, err)
+	defer client.Close()
+	enableDeduplication(t, client, topic)
+
+	consumer, err := client.Subscribe(ConsumerOptions{
+		Topic:            topic,
+		SubscriptionName: "sub",
+		Type:             Shared,
+	})
+	require.NoError(t, err)
+	defer consumer.Close()
+
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic:                   topic,
+		Name:                    "dedup-explicit-id-producer",
+		BatchingMaxPublishDelay: time.Minute,
+	})
+	require.NoError(t, err)
+	defer producer.Close()
+
+	// Both messages are buffered in the same batch, which goes out with sequence id 0 and
+	// highest_sequence_id 100 when the delayed message is sent.
+	var mu sync.Mutex
+	ids := map[string]MessageID{}
+	var wg sync.WaitGroup
+	for _, msg := range []*ProducerMessage{
+		{Payload: []byte("auto")},
+		{Payload: []byte("explicit"), SequenceID: proto.Int64(100)},
+	} {
+		wg.Add(1)
+		producer.SendAsync(ctx, msg, func(id MessageID, msg *ProducerMessage, err error) {
+			defer wg.Done()
+			assert.NoError(t, err)
+			mu.Lock()
+			ids[string(msg.Payload)] = id
+			mu.Unlock()
+		})
+	}
+	delayedID, err := producer.Send(ctx, &ProducerMessage{
+		Payload:      []byte("delayed"),
+		DeliverAfter: time.Second,
+	})
+	require.NoError(t, err)
+	wg.Wait()
+	ids["delayed"] = delayedID
+
+	// A message dropped as a duplicate is acknowledged with ledger id -1.
+	require.Len(t, ids, 3)
+	for name, id := range ids {
+		require.NotEqual(t, int64(-1), id.LedgerID(), "%s was dropped as a duplicate", name)
+	}
+
+	received := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		msg, err := consumer.Receive(rctx)
+		cancel()
+		require.NoError(t, err)
+		received[string(msg.Payload())] = true
+		require.NoError(t, consumer.Ack(msg))
+	}
+	require.Equal(t, map[string]bool{"auto": true, "explicit": true, "delayed": true}, received)
 }
 
 func TestEventTime(t *testing.T) {

@@ -755,7 +755,77 @@ func TestExplicitSequenceIDIsKeptForUnbatchedSend(t *testing.T) {
 
 	require.Len(t, cnx.sends, 2)
 	require.Equal(t, uint64(42), cnx.sends[0].GetSequenceId())
-	require.Equal(t, uint64(0), cnx.sends[1].GetSequenceId())
+	require.Equal(t, uint64(43), cnx.sends[1].GetSequenceId())
+}
+
+// An automatic id and an application-provided id 100 share a batch, which goes out with sequence id 0
+// and highest_sequence_id 100. With deduplication the broker then drops any id up to 100 from the
+// producer as a duplicate, so the automatic id of the next message must be above 100.
+func TestAutomaticSequenceIDAfterApplicationProvidedIDInBatch(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+
+	id := int64(100)
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto")}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("explicit"), SequenceID: &id}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("delayed"), DeliverAfter: time.Minute}, false))
+
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, int32(2), cnx.sends[0].GetNumMessages())
+	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
+	require.Equal(t, uint64(100), cnx.sends[0].GetHighestSequenceId())
+	require.Equal(t, uint64(101), cnx.sends[1].GetSequenceId(),
+		"the broker would drop an automatic id up to 100 as a duplicate")
+}
+
+// An automatic id taken after an application-provided one is above it, whichever path either
+// message takes.
+func TestAutomaticSequenceIDFollowsApplicationProvidedID(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		chunking     bool
+		deliverAfter time.Duration // of the message with the application-provided id
+	}{
+		{name: "batched"},
+		{name: "unbatched", deliverAfter: time.Minute},
+		{name: "chunking", chunking: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cnx := &frameRecordingConnection{}
+			p := newSequenceTestProducer(t, cnx)
+			if tc.chunking {
+				p.options.EnableChunking = true
+				p.options.DisableBatching = true
+			}
+
+			id := int64(100)
+			p.internalSend(prepareSend(t, p,
+				&ProducerMessage{Payload: []byte("explicit"), SequenceID: &id, DeliverAfter: tc.deliverAfter}, false))
+			p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto"), DeliverAfter: time.Minute}, false))
+
+			require.Len(t, cnx.sends, 2)
+			require.Equal(t, uint64(100), cnx.sends[0].GetSequenceId())
+			require.Equal(t, uint64(101), cnx.sends[1].GetSequenceId())
+		})
+	}
+}
+
+// An application-provided id at or below the next automatic id, or a negative one, leaves the
+// automatic ids as they are.
+func TestApplicationProvidedSequenceIDDoesNotLowerAutomaticIDs(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	*p.sequenceIDGenerator = 10
+
+	for _, id := range []int64{3, 9, -2} {
+		id := id
+		p.internalSend(prepareSend(t, p,
+			&ProducerMessage{Payload: []byte("explicit"), SequenceID: &id, DeliverAfter: time.Minute}, false))
+	}
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto"), DeliverAfter: time.Minute}, false))
+
+	require.Len(t, cnx.sends, 4)
+	require.Equal(t, uint64(10), cnx.sends[3].GetSequenceId())
 }
 
 // exactFitPayloadSize returns the payload size that, with the metadata of msg carrying sequence id
