@@ -70,6 +70,8 @@ var (
 	ErrProducerBlockedQuotaExceeded = newError(ProducerBlockedQuotaExceededException, "producer blocked")
 	ErrProducerFenced               = newError(ProducerFenced, "producer fenced")
 
+	errBrokerClosedDuringConnect = errors.New("broker closed resource during connection")
+
 	buffersPool     internal.BuffersPool
 	sendRequestPool *sync.Pool
 )
@@ -127,7 +129,8 @@ type partitionProducer struct {
 	epoch                uint64
 	schemaCache          *schemaCache
 	topicEpoch           *uint64
-	redirectedClusterURI string
+	redirectedClusterURI atomic.Pointer[string]
+	connectCanceler      connectCanceler
 	ctx                  context.Context
 	cancelFunc           context.CancelFunc
 	backOffPolicyFunc    func() backoff.Policy
@@ -225,7 +228,12 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 		p.userProvidedProducerName = false
 	}
 	p.setProducerState(producerConnecting)
-	err := p.grabCnx("")
+	err := p.grabCnx(assignedBrokerTarget{})
+	if errors.Is(err, errBrokerClosedDuringConnect) && p.getRedirectedClusterURI() != "" {
+		// The broker redirected this producer to a migrated cluster while handling
+		// the initial CommandProducer request; retry once against the migrated cluster.
+		err = p.grabCnx(assignedBrokerTarget{})
+	}
 	if err != nil {
 		p.batchFlushTicker.Stop()
 		logger.WithError(err).Error("Failed to create producer at newPartitionProducer")
@@ -249,9 +257,10 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 	return p, nil
 }
 
-func (p *partitionProducer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
-	if len(brokerServiceURL) == 0 {
-		lookupService, err := p.client.rpcClient.LookupService(p.redirectedClusterURI)
+func (p *partitionProducer) lookupTopic(target assignedBrokerTarget) (*internal.LookupResult, error) {
+	redirectedURI := p.getRedirectedClusterURI()
+	if len(target.url) == 0 {
+		lookupService, err := p.client.rpcClient.LookupService(redirectedURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get lookup service: %w", err)
 		}
@@ -264,19 +273,27 @@ func (p *partitionProducer) lookupTopic(brokerServiceURL string) (*internal.Look
 		p.log.Debug("Lookup result: ", lr)
 		return lr, err
 	}
-	lookupService, err := p.client.rpcClient.LookupService(p.redirectedClusterURI)
+	lookupService, err := p.client.rpcClient.LookupService(redirectedURI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lookup service: %w", err)
 	}
-	return lookupService.GetBrokerAddress(brokerServiceURL, p._getConn().IsProxied())
+	if target.hasProxy {
+		return lookupService.GetBrokerAddress(target.url, target.isProxied)
+	}
+	cnx := p.loadConn()
+	if cnx == nil {
+		// Proxy mode cannot be inferred without an existing connection; fall back to fresh lookup.
+		return lookupService.Lookup(p.topic)
+	}
+	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
-func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
+func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 	if !p.casProducerState(producerReady, producerConnecting) && p.isClosingOrClosed() {
 		// closing or closed
 		return ErrProducerClosed
 	}
-	lr, err := p.lookupTopic(assignedBrokerURL)
+	lr, err := p.lookupTopic(assignedBroker)
 	if err != nil {
 		return err
 	}
@@ -330,12 +347,14 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 	}
 
 	p._setConn(cnx)
+	connectCtx, finishConnect := p.connectCanceler.start(p.ctx, cnx)
 	err = p._getConn().RegisterListener(p.producerID, p)
 	if err != nil {
 		p.log.WithError(err).Errorf("Failed to register listener: {%d}", p.producerID)
 	}
 
-	res, err := p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
+	res, err := p.client.rpcClient.RequestOnCnxWithContext(connectCtx, cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
+	err = mergeConnectCancelError(err, finishConnect())
 	if err != nil {
 		p._getConn().UnregisterListener(p.producerID)
 		p.log.WithError(err).Error("Failed to create producer at send PRODUCER request")
@@ -419,7 +438,23 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 	return nil
 }
 
+type assignedBrokerTarget struct {
+	url       string
+	hasProxy  bool
+	isProxied bool
+}
+
+func newAssignedBrokerTarget(url string, cnx internal.Connection) assignedBrokerTarget {
+	target := assignedBrokerTarget{url: url}
+	if url != "" && cnx != nil {
+		target.hasProxy = true
+		target.isProxied = cnx.IsProxied()
+	}
+	return target
+}
+
 type connectionClosed struct {
+	cnx               internal.Connection
 	assignedBrokerURL string
 }
 
@@ -427,25 +462,211 @@ func (cc *connectionClosed) HasURL() bool {
 	return len(cc.assignedBrokerURL) > 0
 }
 
-func (p *partitionProducer) ConnectionClosed(closeProducer *pb.CommandCloseProducer) {
+type brokerClosedDuringConnectError struct {
+	assignedBroker assignedBrokerTarget
+}
+
+func (e *brokerClosedDuringConnectError) Error() string {
+	return errBrokerClosedDuringConnect.Error()
+}
+
+func (e *brokerClosedDuringConnectError) Unwrap() error {
+	return errBrokerClosedDuringConnect
+}
+
+type assignedBrokerError struct {
+	err            error
+	assignedBroker assignedBrokerTarget
+}
+
+func (e *assignedBrokerError) Error() string {
+	return e.err.Error()
+}
+
+func (e *assignedBrokerError) Unwrap() error {
+	return e.err
+}
+
+func extractAssignedBrokerTarget(err error) assignedBrokerTarget {
+	var closedErr *brokerClosedDuringConnectError
+	if errors.As(err, &closedErr) {
+		return closedErr.assignedBroker
+	}
+	var assignedErr *assignedBrokerError
+	if errors.As(err, &assignedErr) {
+		return assignedErr.assignedBroker
+	}
+	return assignedBrokerTarget{}
+}
+
+func mergeConnectCancelError(err error, cancelCause *brokerClosedDuringConnectError) error {
+	if cancelCause == nil {
+		return err
+	}
+	if err == nil {
+		return cancelCause
+	}
+	if cancelCause.assignedBroker.url != "" && extractAssignedBrokerTarget(err).url == "" {
+		return &assignedBrokerError{err: err, assignedBroker: cancelCause.assignedBroker}
+	}
+	return err
+}
+
+type connectCancelResult int
+
+const (
+	connectCancelNone connectCancelResult = iota
+	connectCancelMatched
+	connectCancelOtherConn
+)
+
+type connectCanceler struct {
+	mu          sync.Mutex
+	seq         uint64
+	cnx         internal.Connection
+	cancel      context.CancelCauseFunc
+	cancelCause *brokerClosedDuringConnectError
+}
+
+func (c *connectCanceler) start(
+	parent context.Context, cnx internal.Connection,
+) (context.Context, func() *brokerClosedDuringConnectError) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	c.mu.Lock()
+	c.seq++
+	seq := c.seq
+	c.cnx = cnx
+	c.cancel = cancel
+	c.cancelCause = nil
+	c.mu.Unlock()
+
+	return ctx, func() *brokerClosedDuringConnectError {
+		c.mu.Lock()
+		var cause *brokerClosedDuringConnectError
+		if c.seq == seq {
+			cause = c.cancelCause
+			c.cnx = nil
+			c.cancel = nil
+			c.cancelCause = nil
+		}
+		c.mu.Unlock()
+		cancel(nil)
+		return cause
+	}
+}
+
+func (c *connectCanceler) cancelInFlight(
+	cnx internal.Connection, cause *brokerClosedDuringConnectError,
+) connectCancelResult {
+	c.mu.Lock()
+	if c.cancel == nil {
+		c.mu.Unlock()
+		return connectCancelNone
+	}
+	if c.cnx != cnx {
+		c.mu.Unlock()
+		return connectCancelOtherConn
+	}
+	fn := c.cancel
+	c.cnx = nil
+	c.cancel = nil
+	c.cancelCause = cause
+	c.mu.Unlock()
+
+	fn(cause)
+	return connectCancelMatched
+}
+
+func enqueueConnectionClosed(
+	ch chan *connectionClosed,
+	ev *connectionClosed,
+	loadConn func() internal.Connection,
+) {
+	if cap(ch) == 0 {
+		select {
+		case ch <- ev:
+		default:
+		}
+		return
+	}
+
+	for {
+		cur := loadConn()
+		if ev.cnx != nil && cur != nil && ev.cnx != cur {
+			return
+		}
+		select {
+		case ch <- ev:
+			return
+		default:
+		}
+		select {
+		case existing := <-ch:
+			cur = loadConn()
+			if existing != nil && existing.cnx != nil && cur != nil && existing.cnx != cur {
+				// Evict stale notification from a superseded connection so a newer
+				// connection's close event is never dropped.
+				continue
+			}
+			evIsStale := ev.cnx != nil && cur != nil && ev.cnx != cur
+			if existing != nil && (evIsStale || (existing.HasURL() && !ev.HasURL())) {
+				ev = existing
+			}
+		default:
+		}
+	}
+}
+
+func (p *partitionProducer) ConnectionClosed(cnx internal.Connection, closeProducer *pb.CommandCloseProducer) {
 	// Trigger reconnection in the produce goroutine
-	p.log.WithField("cnx", p._getConn().ID()).Warn("Connection was closed")
+	if cur := p.loadConn(); cur != nil {
+		p.log.WithField("cnx", cur.ID()).Warn("Connection was closed")
+	} else {
+		p.log.Warn("Connection was closed")
+	}
+
 	var assignedBrokerURL string
 	if closeProducer != nil {
 		assignedBrokerURL = p.client.selectServiceURL(
 			closeProducer.GetAssignedBrokerServiceUrl(), closeProducer.GetAssignedBrokerServiceUrlTls())
 	}
 
-	select {
-	case p.connectClosedCh <- &connectionClosed{assignedBrokerURL: assignedBrokerURL}:
-	default:
-		// Reconnect has already been requested so we do not block the
-		// connection callback.
+	// If a CommandProducer RPC is currently in flight on this connection (for example,
+	// the broker sent CommandTopicMigrated + CommandCloseProducer instead of a
+	// CommandProducer response), cancel its context immediately so grabCnx does not
+	// stall until OperationTimeout. Ignore closes from stale connections.
+	if closeProducer != nil {
+		switch p.connectCanceler.cancelInFlight(cnx, &brokerClosedDuringConnectError{
+			assignedBroker: newAssignedBrokerTarget(assignedBrokerURL, cnx),
+		}) {
+		case connectCancelMatched, connectCancelOtherConn:
+			return
+		}
 	}
+
+	if cur := p.loadConn(); cnx != nil && cur != nil && cur != cnx {
+		return
+	}
+
+	enqueueConnectionClosed(p.connectClosedCh, &connectionClosed{
+		cnx:               cnx,
+		assignedBrokerURL: assignedBrokerURL,
+	}, p.loadConn)
 }
 
 func (p *partitionProducer) SetRedirectedClusterURI(redirectedClusterURI string) {
-	p.redirectedClusterURI = redirectedClusterURI
+	uri := redirectedClusterURI
+	p.redirectedClusterURI.Store(&uri)
+}
+
+func (p *partitionProducer) getRedirectedClusterURI() string {
+	if uri := p.redirectedClusterURI.Load(); uri != nil {
+		return *uri
+	}
+	return ""
 }
 
 func (p *partitionProducer) getOrCreateSchema(schemaInfo *SchemaInfo) (schemaVersion []byte, err error) {
@@ -479,6 +700,13 @@ func (p *partitionProducer) getOrCreateSchema(schemaInfo *SchemaInfo) (schemaVer
 }
 
 func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed) {
+	if connectionClosed != nil && connectionClosed.cnx != nil {
+		if cur := p.loadConn(); cur != nil && cur != connectionClosed.cnx {
+			p.log.Debug("Ignoring stale connectionClosed event for superseded connection")
+			return
+		}
+	}
+
 	var (
 		maxRetry int
 	)
@@ -490,12 +718,43 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 
 	bo := p.backOffPolicyFunc()
 
-	var assignedBrokerURL string
+	var assignedBroker assignedBrokerTarget
 	if connectionClosed != nil && connectionClosed.HasURL() {
-		assignedBrokerURL = connectionClosed.assignedBrokerURL
+		assignedBroker = newAssignedBrokerTarget(connectionClosed.assignedBrokerURL, connectionClosed.cnx)
 	}
 
+	if maxRetry == 0 || p.isClosingOrClosed() {
+		return
+	}
+
+	// Match Java client's ConnectionHandler.connectionClosed behavior:
+	// when the broker did not assign a target broker URL (e.g. generic disconnect
+	// or cluster migration), wait one initial backoff before the first reconnect
+	// attempt instead of immediately hammering the closing broker.
+	if assignedBroker.url == "" {
+		initialDelay := bo.Next()
+		p.log.WithFields(log.Fields{
+			"assignedBrokerURL":  assignedBroker.url,
+			"delayReconnectTime": initialDelay,
+		}).Info("Reconnecting to broker")
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-p.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	seenRedirects := map[string]struct{}{}
+	if initialRedirect := p.getRedirectedClusterURI(); initialRedirect != "" {
+		seenRedirects[initialRedirect] = struct{}{}
+	}
+	seenAssigned := map[string]struct{}{}
+
+	var immediateRetry bool
 	opFn := func() (struct{}, error) {
+		immediateRetry = false
 		if maxRetry == 0 {
 			return struct{}{}, nil
 		}
@@ -506,17 +765,34 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 			return struct{}{}, nil
 		}
 
+		redirectedBeforeAttempt := p.getRedirectedClusterURI()
+		if assignedBroker.url != "" {
+			seenAssigned[assignedBroker.url] = struct{}{}
+		}
 		atomic.AddUint64(&p.epoch, 1)
-		err := p.grabCnx(assignedBrokerURL)
-		if assignedBrokerURL != "" {
+		err := p.grabCnx(assignedBroker)
+		if assignedBroker.url != "" {
 			// Only attempt once
-			assignedBrokerURL = ""
+			assignedBroker = assignedBrokerTarget{}
 		}
 		if err == nil {
 			// Successfully reconnected
 			p.log.WithField("cnx", p._getConn().ID()).Info("Reconnected producer to broker")
 			bo.Reset()
 			return struct{}{}, nil
+		}
+		redirectedAfterAttempt := p.getRedirectedClusterURI()
+		redirectedThisAttempt := redirectedAfterAttempt != "" && redirectedAfterAttempt != redirectedBeforeAttempt
+		_, redirectAlreadySeen := seenRedirects[redirectedAfterAttempt]
+		isNewRedirect := redirectedThisAttempt && !redirectAlreadySeen
+		if isNewRedirect {
+			seenRedirects[redirectedAfterAttempt] = struct{}{}
+		}
+		if errors.Is(err, errBrokerClosedDuringConnect) && isNewRedirect {
+			immediateRetry = true
+			p.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+				Info("Producer redirected to migrated cluster during reconnect, retrying")
+			return struct{}{}, err
 		}
 		errMsg := err.Error()
 		if strings.Contains(errMsg, errMsgTopicNotFound) {
@@ -527,9 +803,20 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 		}
 
 		if strings.Contains(errMsg, errMsgTopicTerminated) {
-			p.log.Warn("Topic was terminated, failing pending messages, stop reconnecting, close the producer")
-			p.doClose(errors.Join(ErrTopicTerminated, err))
-			return struct{}{}, nil
+			if isNewRedirect {
+				immediateRetry = true
+				p.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+					Warn("Topic reported terminated on source cluster after redirect was received, retrying on migrated cluster")
+				return struct{}{}, err
+			}
+			if redirectedThisAttempt {
+				p.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+					Warn("Topic reported terminated on source cluster during repeated redirect, will retry with backoff")
+			} else {
+				p.log.Warn("Topic was terminated, failing pending messages, stop reconnecting, close the producer")
+				p.doClose(errors.Join(ErrTopicTerminated, err))
+				return struct{}{}, nil
+			}
 		}
 
 		if strings.Contains(errMsg, errMsgProducerBlockedQuotaExceededException) {
@@ -552,6 +839,15 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 		}
 		p.log.WithError(err).Warn("Failed to reconnect to broker, will retry later.")
 
+		if !redirectedThisAttempt {
+			if nextAssigned := extractAssignedBrokerTarget(err); nextAssigned.url != "" {
+				assignedBroker = nextAssigned
+				if _, seen := seenAssigned[nextAssigned.url]; !seen {
+					immediateRetry = true
+				}
+			}
+		}
+
 		if maxRetry > 0 {
 			maxRetry--
 		}
@@ -559,13 +855,19 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 		if maxRetry == 0 || bo.IsMaxBackoffReached() {
 			p.metrics.ProducersReconnectMaxRetry.Inc()
 		}
+		if maxRetry == 0 {
+			return struct{}{}, nil
+		}
 
 		return struct{}{}, err
 	}
 	_, _ = internal.Retry(p.ctx, opFn, func(_ error) time.Duration {
+		if immediateRetry {
+			return 0
+		}
 		delayReconnectTime := bo.Next()
 		p.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": delayReconnectTime,
 		}).Info("Reconnecting to broker")
 		return delayReconnectTime
@@ -1905,6 +2207,13 @@ func (p *partitionProducer) _getConn() internal.Connection {
 	//            For this reason we leave this cast unchecked and panic() if the
 	//            invariant is broken
 	return *p.conn.Load()
+}
+
+func (p *partitionProducer) loadConn() internal.Connection {
+	if v := p.conn.Load(); v != nil {
+		return *v
+	}
+	return nil
 }
 
 type chunkRecorder struct {

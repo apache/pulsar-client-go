@@ -535,7 +535,7 @@ func TestGrabConn_HandlerRegisteredBeforeSubscribe(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.NoError(t, err)
 
 	// Drain the connectedCh goroutine spawned on success to assert it fires
@@ -557,7 +557,7 @@ func TestGrabConn_HandlerRemovedOnSubscribeFailure(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.Error(t, err)
 
 	assert.True(t, cnx.handlerRemoved.Load(),
@@ -575,7 +575,7 @@ func TestGrabConn_HandlerRemovedOnSubscribeTimeout(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorIs(t, err, internal.ErrRequestTimeOut)
 
 	assert.True(t, cnx.handlerRemoved.Load(),
@@ -595,7 +595,7 @@ func TestGrabConn_ConnResetOnFirstCallFailure(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumerNoConn(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.Error(t, err)
 
 	assert.Nil(t, pc.conn.Load(),
@@ -623,7 +623,7 @@ func TestGrabConn_BrokerFrameDuringSubscribe(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.NoError(t, err)
 
 	// Drain the connectedCh goroutine spawned on success.
@@ -671,7 +671,7 @@ func TestGrabConn_MessageReceivedDuringSubscribe_NilConn(t *testing.T) {
 
 	// This must not panic.
 	assert.NotPanics(t, func() {
-		_ = pc.grabConn("")
+		_ = pc.grabConn(assignedBrokerTarget{})
 	})
 }
 
@@ -685,7 +685,7 @@ func TestGrabConn_GetConnectionFailure(t *testing.T) {
 	// Override the pool to return an error
 	pc.client.cnxPool = &grabConnMockPool{err: fmt.Errorf("connection refused")}
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection refused")
 
 	assert.False(t, cnx.handlerRegistered.Load(),
@@ -700,7 +700,7 @@ func TestGrabConn_AddConsumeHandlerFailure(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection closed")
 
 	assert.False(t, rpc.handlerRegisteredDuringRPC.Load(),
@@ -715,7 +715,7 @@ func TestGrabConn_ConnResetOnAddHandlerFailure(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumerNoConn(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection closed")
 
 	assert.Nil(t, pc.conn.Load(),
@@ -894,6 +894,11 @@ func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ internal.Connection, _ pb.BaseCommand_Type,
 	_ proto.Message) error {
 	return nil
+}
+
+func (r *grabConnSpyRPCClient) RequestOnCnxWithContext(_ context.Context, cnx internal.Connection,
+	reqID uint64, cmdType pb.BaseCommand_Type, msg proto.Message) (*internal.RPCResult, error) {
+	return r.RequestOnCnx(cnx, reqID, cmdType, msg)
 }
 
 func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,

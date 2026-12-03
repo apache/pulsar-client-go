@@ -6346,7 +6346,7 @@ func TestSelectConnectionForSameConsumer(t *testing.T) {
 	conn := partitionConsumerImpl._getConn()
 
 	for i := 0; i < 5; i++ {
-		assert.NoError(t, partitionConsumerImpl.grabConn(""))
+		assert.NoError(t, partitionConsumerImpl.grabConn(assignedBrokerTarget{}))
 		assert.Equal(t, conn.ID(), partitionConsumerImpl._getConn().ID(),
 			"The consumer uses a different connection when reconnecting")
 	}
@@ -6640,6 +6640,12 @@ func (r *partitionExpansionRaceRPCClient) RequestOnCnxNoWait(
 	return nil
 }
 
+func (r *partitionExpansionRaceRPCClient) RequestOnCnxWithContext(
+	_ context.Context, cnx internal.Connection, reqID uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
+) (*internal.RPCResult, error) {
+	return r.RequestOnCnx(cnx, reqID, cmdType, msg)
+}
+
 func (r *partitionExpansionRaceRPCClient) RequestOnCnx(
 	_ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
 ) (*internal.RPCResult, error) {
@@ -6707,6 +6713,12 @@ func (r *blockingSubscribeRPCClient) NewConsumerID() uint64 {
 func (r *blockingSubscribeRPCClient) RequestOnCnxNoWait(
 	_ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message) error {
 	return nil
+}
+
+func (r *blockingSubscribeRPCClient) RequestOnCnxWithContext(
+	_ context.Context, cnx internal.Connection, reqID uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
+) (*internal.RPCResult, error) {
+	return r.RequestOnCnx(cnx, reqID, cmdType, msg)
 }
 
 func (r *blockingSubscribeRPCClient) RequestOnCnx(

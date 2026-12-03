@@ -69,8 +69,8 @@ type ConnectionListener interface {
 	// ReceivedSendReceipt receive and process the return value of the send command.
 	ReceivedSendReceipt(response *pb.CommandSendReceipt)
 
-	// ConnectionClosed close the TCP connection.
-	ConnectionClosed(closeProducer *pb.CommandCloseProducer)
+	// ConnectionClosed is invoked when the broker closes the producer or connection.
+	ConnectionClosed(cnx Connection, closeProducer *pb.CommandCloseProducer)
 
 	// SetRedirectedClusterURI set the redirected cluster URI for lookups
 	SetRedirectedClusterURI(redirectedClusterURI string)
@@ -692,21 +692,30 @@ func (c *connection) registerIncomingRequest() bool {
 
 func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
 	callback func(command *pb.BaseCommand, err error)) {
+	_ = c.sendRequestWithContext(context.Background(), requestID, req, callback)
+}
+
+func (c *connection) sendRequestWithContext(ctx context.Context,
+	requestID uint64, req *pb.BaseCommand,
+	callback func(command *pb.BaseCommand, err error)) error {
 	if !c.registerIncomingRequest() {
 		callback(req, ErrConnectionClosed)
-		return
+		return nil
 	}
 	defer c.incomingRequestsWG.Done()
 
 	select {
 	case <-c.closeCh:
 		callback(req, ErrConnectionClosed)
-
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	case c.incomingRequestsCh <- &request{
 		id:       &requestID,
 		cmd:      req,
 		callback: callback,
 	}:
+		return nil
 	}
 }
 
@@ -1032,7 +1041,7 @@ func (c *connection) handleCloseProducer(closeProducer *pb.CommandCloseProducer)
 	producer, ok := c.deletePendingProducers(producerID)
 	// did we find a producer?
 	if ok {
-		producer.ConnectionClosed(closeProducer)
+		producer.ConnectionClosed(c, closeProducer)
 	} else {
 		c.log.WithField("producerID", producerID).Warn("Producer with ID not found while closing producer")
 	}
@@ -1151,7 +1160,7 @@ func (c *connection) Close() {
 
 		// notify producers connection closed
 		for _, listener := range listeners {
-			listener.ConnectionClosed(nil)
+			listener.ConnectionClosed(c, nil)
 		}
 
 		// notify consumers connection closed
