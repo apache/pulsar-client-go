@@ -88,8 +88,11 @@ type QueueConsumerOptions struct {
 	InitialPosition SubscriptionInitialPosition
 	// SubscriptionProperties are set on the subscription when it is created.
 	SubscriptionProperties map[string]string
-	// ReceiverQueueSize is the number of messages that the consumer, and the consumer of each
-	// segment, buffer ahead of Receive. 0 or less means the default of 1000.
+	// ReceiverQueueSize is the largest number of messages that the consumer, and the consumer of
+	// each segment, buffer ahead of Receive. 0 or less means the default of 1000. The consumer of a
+	// segment starts with a small queue, which grows up to this size while the application keeps
+	// up and shrinks while the client's memory usage is near ClientOptions.MemoryLimitBytes, which
+	// the buffered messages count against.
 	ReceiverQueueSize int
 	// AckGroupTime is the longest time an acknowledgment waits to be sent with others. 0 or less
 	// means the default of 100 ms.
@@ -130,8 +133,10 @@ var _ segmentReceiver = pulsar.Consumer(nil)
 // acknowledged with Ack, or negatively acknowledged with Nack to have it redelivered. The consumer
 // follows the layout of the topic: it subscribes to every active and sealed segment, keeps a
 // sealed segment until the segment leaves the layout, and subscribes again, with backoff, to a
-// segment whose subscribe fails or whose consumer closes. A QueueConsumer is safe for concurrent
-// use.
+// segment whose subscribe fails or whose consumer closes. The messages it buffers ahead of the
+// application count against the client's memory limit (see ClientOptions.MemoryLimitBytes) until
+// Receive, ReceiveBatch or Messages returns them, or Close drops them. A QueueConsumer is safe for
+// concurrent use.
 type QueueConsumer[T any] struct {
 	client    *Client
 	schema    *Schema[T]
@@ -226,7 +231,7 @@ func newQueueConsumer[T any](c *Client, s *Schema[T], o QueueConsumerOptions,
 		client:      c,
 		schema:      s,
 		opts:        o,
-		queue:       newReceiveQueue[T](o.ReceiverQueueSize),
+		queue:       newReceiveQueue[T](o.ReceiverQueueSize, c.internals.MemLimit),
 		subscribe:   subscribe,
 		log:         c.internals.Logger.SubLogger(log.Fields{"topic": o.Topic, "subscription": o.Subscription}),
 		wake:        make(chan struct{}, 1),
@@ -583,8 +588,11 @@ func segmentConsumerOptions(o QueueConsumerOptions, s pulsar.Schema, seg segment
 		SubscriptionInitialPosition: o.InitialPosition.toV4(),
 		SubscriptionProperties:      maps.Clone(o.SubscriptionProperties),
 		Properties:                  segmentProperties(nil, seg.legacy),
-		ReceiverQueueSize:           o.ReceiverQueueSize,
-		AckGroupingOptions:          &pulsar.AckGroupingOptions{MaxTime: o.AckGroupTime, MaxSize: o.MaxAckGroupSize},
+		// The consumer prefetches up to ReceiverQueueSize messages, and charges them to the client's
+		// memory limit until it hands them on, shrinking its queue while the usage is near the limit.
+		ReceiverQueueSize:                 o.ReceiverQueueSize,
+		EnableAutoScaledReceiverQueueSize: true,
+		AckGroupingOptions:                &pulsar.AckGroupingOptions{MaxTime: o.AckGroupTime, MaxSize: o.MaxAckGroupSize},
 		// Ack acknowledges only the message it names, also in a batch (see batchIndexAckID).
 		EnableBatchIndexAcknowledgment: true,
 		NackRedeliveryDelay:            o.NackRedeliveryDelay,

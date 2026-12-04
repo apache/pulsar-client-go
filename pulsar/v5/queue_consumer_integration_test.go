@@ -264,6 +264,77 @@ func TestQueueConsumerAcksRestoredBatchIndex(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+// TestQueueConsumerChargesClientMemory checks that the messages that a queue consumer buffers
+// ahead of the application count against the client's memory limit until the application
+// receives them.
+func TestQueueConsumerChargesClientMemory(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "queue-memory")
+	createScalableTopic(t, topic, 2)
+	q := subscribeStringQueue(ctx, t, c, QueueConsumerOptions{Topic: topic, Subscription: "memory"})
+	lim := c.internals.MemLimit
+	require.Zero(t, lim.CurrentUsage())
+
+	// Another client publishes, so that the consumer's messages are all that use this client's
+	// memory.
+	const k = 20
+	vs := values(strings.Repeat("v", 100), k)
+	var want int64
+	for _, v := range vs {
+		want += int64(len(v))
+	}
+	p := newStringProducer(ctx, t, newTestClient(t), topic)
+	sendValues(ctx, t, p, true, vs...)
+	usage := lim.CurrentUsage()
+	for deadline := time.Now().Add(10 * time.Second); usage != want && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		usage = lim.CurrentUsage()
+	}
+	require.Equal(t, want, usage, "the %d messages buffered ahead of Receive are charged", k)
+
+	receiveValues(ctx, t, q, k)
+	for deadline := time.Now().Add(10 * time.Second); usage != 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		usage = lim.CurrentUsage()
+	}
+	assert.Zero(t, usage, "the messages received released their memory")
+}
+
+// TestQueueConsumerCloseReleasesClientMemory checks that closing a queue consumer releases the
+// memory of the messages it buffered, also of those that the consumers of its segments prefetched
+// behind its full queue.
+func TestQueueConsumerCloseReleasesClientMemory(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "queue-memory-close")
+	createScalableTopic(t, topic, 1)
+	q := subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+		Topic: topic, Subscription: "memory-close", ReceiverQueueSize: 4,
+	})
+	lim := c.internals.MemLimit
+
+	p := newStringProducer(ctx, t, newTestClient(t), topic)
+	sendValues(ctx, t, p, false, values(strings.Repeat("v", 100), 100)...)
+	// The queue holds 4 messages; the consumer of the segment prefetches more behind it.
+	var usage, prev int64
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); prev = usage {
+		time.Sleep(200 * time.Millisecond)
+		if usage = lim.CurrentUsage(); usage > 4*100 && usage == prev {
+			break
+		}
+	}
+	require.Greater(t, usage, int64(4*100), "the consumer of the segment prefetched messages")
+
+	require.NoError(t, q.Close())
+	usage = lim.CurrentUsage()
+	for deadline := time.Now().Add(10 * time.Second); usage != 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		usage = lim.CurrentUsage()
+	}
+	assert.Zero(t, usage, "closing released the memory of the buffered messages")
+}
+
 func TestQueueConsumerSharesAcrossConsumers(t *testing.T) {
 	ctx := testContext(t)
 	c := newTestClient(t)

@@ -19,11 +19,14 @@ package pulsarv5
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 )
 
 func qmsg(b byte) *Message[[]byte] {
@@ -31,7 +34,7 @@ func qmsg(b byte) *Message[[]byte] {
 }
 
 func TestReceiveQueueFIFOAndBackpressure(t *testing.T) {
-	q := newReceiveQueue[[]byte](2)
+	q := newReceiveQueue[[]byte](2, nil)
 	ctx := context.Background()
 	require.NoError(t, q.push(ctx, qmsg(1)))
 	require.NoError(t, q.push(ctx, qmsg(2)))
@@ -56,7 +59,7 @@ func TestReceiveQueueFIFOAndBackpressure(t *testing.T) {
 }
 
 func TestReceiveQueuePopBatch(t *testing.T) {
-	q := newReceiveQueue[[]byte](10)
+	q := newReceiveQueue[[]byte](10, nil)
 	ctx := context.Background()
 	for i := byte(0); i < 5; i++ {
 		require.NoError(t, q.push(ctx, qmsg(i)))
@@ -91,8 +94,52 @@ func TestReceiveQueuePopBatch(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidConfiguration)
 }
 
+// sizedMsg returns a message whose payload is n bytes.
+func sizedMsg(n int) *Message[[]byte] {
+	return newMessage[[]byte](&fakeV4Message{payload: make([]byte, n)}, MessageID{}, "t", BytesSchema())
+}
+
+// TestReceiveQueueChargesClientMemory covers the memory of the queued messages: each message
+// that enters the queue charges its payload size to the client's memory limit, until it is taken
+// or the queue closes. A push that fails charges nothing.
+func TestReceiveQueueChargesClientMemory(t *testing.T) {
+	for _, limit := range []int64{1 << 20, 100, -1} { // a limit, one that the messages exceed, none
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			lim := internal.NewMemoryLimitController(limit, 0.95)
+			q := newReceiveQueue[[]byte](3, lim)
+			ctx := context.Background()
+			for _, n := range []int{100, 200, 300} {
+				require.NoError(t, q.push(ctx, sizedMsg(n)), "a push never waits for memory")
+			}
+			assert.EqualValues(t, 600, lim.CurrentUsage())
+
+			// A push that its ctx ends, while the queue is full, charges nothing.
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			assert.ErrorIs(t, q.push(cancelled, sizedMsg(1000)), context.Canceled)
+			assert.EqualValues(t, 600, lim.CurrentUsage())
+
+			_, err := q.pop(ctx)
+			require.NoError(t, err)
+			assert.EqualValues(t, 500, lim.CurrentUsage(), "a message taken releases its memory")
+			require.NoError(t, q.push(ctx, sizedMsg(400)))
+			b, err := q.popBatch(ctx, 2)
+			require.NoError(t, err)
+			require.Len(t, b, 2)
+			assert.EqualValues(t, 400, lim.CurrentUsage(), "the messages taken in a batch release theirs")
+
+			q.close()
+			assert.Zero(t, lim.CurrentUsage(), "close releases the memory of the messages it drops")
+			assert.ErrorIs(t, q.push(ctx, sizedMsg(50)), ErrAlreadyClosed)
+			assert.Zero(t, lim.CurrentUsage(), "a push after close charges nothing")
+			q.close()
+			assert.Zero(t, lim.CurrentUsage(), "a second close releases nothing")
+		})
+	}
+}
+
 func TestReceiveQueueCloseAndContext(t *testing.T) {
-	q := newReceiveQueue[[]byte](1)
+	q := newReceiveQueue[[]byte](1, nil)
 	errc := make(chan error, 3)
 	go func() { _, err := q.pop(context.Background()); errc <- err }()
 	go func() { _, err := q.popBatch(context.Background(), 2); errc <- err }()
@@ -104,7 +151,7 @@ func TestReceiveQueueCloseAndContext(t *testing.T) {
 	assert.ErrorIs(t, q.push(context.Background(), qmsg(1)), ErrAlreadyClosed)
 
 	// A blocked push is woken by close.
-	q2 := newReceiveQueue[[]byte](1)
+	q2 := newReceiveQueue[[]byte](1, nil)
 	require.NoError(t, q2.push(context.Background(), qmsg(1)))
 	go func() { errc <- q2.push(context.Background(), qmsg(2)) }()
 	time.Sleep(50 * time.Millisecond)
@@ -112,7 +159,7 @@ func TestReceiveQueueCloseAndContext(t *testing.T) {
 	assert.ErrorIs(t, <-errc, ErrAlreadyClosed)
 
 	// Context cancellation keeps queued messages intact and ordered.
-	q3 := newReceiveQueue[[]byte](2)
+	q3 := newReceiveQueue[[]byte](2, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 	_, err := q3.pop(ctx)

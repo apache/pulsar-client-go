@@ -180,6 +180,10 @@ type partitionConsumerOpts struct {
 	ackGroupingOptions         *AckGroupingOptions
 	enableZeroQueueConsumer    bool
 	zeroQueueReconnectedPolicy func(*partitionConsumer)
+	// releaseDroppedMemory, set for the consumer of a V5 segment, releases the client memory that
+	// the prefetched messages of an auto-scaled receiver queue reserved when the dispatcher drops
+	// them without handing them on: on a new connection, when the queue is cleared, and on close.
+	releaseDroppedMemory bool
 }
 
 type ConsumerEventListener interface {
@@ -2080,6 +2084,10 @@ func (pc *partitionConsumer) dispatcher() {
 
 		select {
 		case <-pc.closeCh:
+			pc.releaseDroppedMemory(messages)
+			if pc.options.releaseDroppedMemory {
+				pc.drainQueueOnClose()
+			}
 			return
 
 		case _, ok := <-pc.connectedCh:
@@ -2088,6 +2096,7 @@ func (pc *partitionConsumer) dispatcher() {
 			}
 			pc.log.Debug("dispatcher received connection event")
 
+			pc.releaseDroppedMemory(messages)
 			messages = nil
 
 			// reset available permits
@@ -2156,11 +2165,44 @@ func (pc *partitionConsumer) dispatcher() {
 				if pc.options.autoReceiverQueueSize {
 					pc.incomingMessages.Sub(int32(len(m)))
 				}
+				pc.releaseDroppedMemory(m)
 			}
 
+			pc.releaseDroppedMemory(messages)
 			messages = nil
 
 			clearQueueCb(nextMessageInQueue)
+		}
+	}
+}
+
+// releaseDroppedMemory releases the client memory that msgs reserved when they were received,
+// for a consumer with releaseDroppedMemory set, as the dispatcher drops them without handing them
+// on. Any other consumer keeps that memory reserved.
+func (pc *partitionConsumer) releaseDroppedMemory(msgs []*message) {
+	if !pc.options.releaseDroppedMemory || !pc.options.autoReceiverQueueSize {
+		return
+	}
+	var size int64
+	for _, m := range msgs {
+		if m != nil {
+			size += int64(m.size())
+		}
+	}
+	if size > 0 {
+		pc.client.memLimit.ReleaseMemory(size)
+	}
+}
+
+// drainQueueOnClose drops the batches still queued for the dispatcher, which is exiting, and
+// releases their memory.
+func (pc *partitionConsumer) drainQueueOnClose() {
+	for {
+		select {
+		case msgs := <-pc.queueCh:
+			pc.releaseDroppedMemory(msgs)
+		default:
+			return
 		}
 	}
 }

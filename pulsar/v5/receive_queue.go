@@ -20,6 +20,8 @@ package pulsarv5
 import (
 	"context"
 	"sync"
+
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 )
 
 // receiveQueue is a bounded, FIFO, concurrency-safe queue of messages. push
@@ -32,13 +34,17 @@ type receiveQueue[T any] struct {
 	closed   bool
 	// changed is closed and replaced on every state change to wake all waiters.
 	changed chan struct{}
+	// lim, when set, is the client's memory limit. Each message in the queue holds its payload
+	// size in it, as the consumers of the segments count a message, from its push until it is
+	// taken or the queue closes. A push never waits for memory.
+	lim internal.MemoryLimitController
 }
 
-func newReceiveQueue[T any](capacity int) *receiveQueue[T] {
+func newReceiveQueue[T any](capacity int, lim internal.MemoryLimitController) *receiveQueue[T] {
 	if capacity < 1 {
 		capacity = 1
 	}
-	return &receiveQueue[T]{capacity: capacity, changed: make(chan struct{})}
+	return &receiveQueue[T]{capacity: capacity, changed: make(chan struct{}), lim: lim}
 }
 
 // signalLocked wakes every waiter. The caller holds q.mu.
@@ -55,6 +61,9 @@ func (q *receiveQueue[T]) push(ctx context.Context, m *Message[T]) error {
 			return ErrAlreadyClosed
 		}
 		if len(q.items) < q.capacity {
+			if q.lim != nil {
+				q.lim.ForceReserveMemory(int64(m.Size()))
+			}
 			q.items = append(q.items, m)
 			q.signalLocked()
 			q.mu.Unlock()
@@ -100,6 +109,7 @@ func (q *receiveQueue[T]) popBatch(ctx context.Context, limit int) ([]*Message[T
 			q.items = q.items[n:]
 			q.signalLocked()
 			q.mu.Unlock()
+			q.release(out)
 			return out, nil
 		}
 		wait := q.changed
@@ -112,13 +122,32 @@ func (q *receiveQueue[T]) popBatch(ctx context.Context, limit int) ([]*Message[T
 	}
 }
 
-// close wakes every blocked push, pop and popBatch with ErrAlreadyClosed.
+// close wakes every blocked push, pop and popBatch with ErrAlreadyClosed, and drops the queued
+// messages.
 func (q *receiveQueue[T]) close() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.closed {
+		q.mu.Unlock()
 		return
 	}
 	q.closed = true
+	dropped := q.items
+	q.items = nil
 	q.signalLocked()
+	q.mu.Unlock()
+	q.release(dropped)
+}
+
+// release releases the memory of ms, which have left the queue.
+func (q *receiveQueue[T]) release(ms []*Message[T]) {
+	if q.lim == nil {
+		return
+	}
+	var size int64
+	for _, m := range ms {
+		size += int64(m.Size())
+	}
+	if size > 0 {
+		q.lim.ReleaseMemory(size)
+	}
 }

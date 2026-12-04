@@ -533,6 +533,7 @@ func newPartitionConsumerOpts(topic, consumerName string, idx int, options Consu
 		ackGroupingOptions:          options.AckGroupingOptions,
 		autoReceiverQueueSize:       options.EnableAutoScaledReceiverQueueSize,
 		enableZeroQueueConsumer:     options.EnableZeroQueueConsumer,
+		releaseDroppedMemory:        options.segment != nil,
 	}
 }
 

@@ -99,11 +99,15 @@ type ClientOptions struct {
 	// are ignored.
 	TLSConfig *tls.Config
 
-	// MemoryLimitBytes bounds the memory held by the messages that the producers of the client are
-	// sending, each counted as its payload plus 1024 bytes: while the limit is reached, a send
-	// waits, or fails with ErrMemoryBufferFull when DisableBlockIfQueueFull is set. The messages
-	// that the consumers of the client buffer count against it too. 0 means 64 MiB; a negative
-	// value removes the limit.
+	// MemoryLimitBytes bounds the memory held by the messages of the client. A message that a
+	// producer is sending counts as its payload plus 1024 bytes: while the limit is reached, a send
+	// waits, or fails with ErrMemoryBufferFull when DisableBlockIfQueueFull is set. A message that
+	// a consumer has received and buffers ahead of the application counts as its payload, until
+	// Receive, ReceiveBatch or Messages returns it; consumers never wait for memory, but the
+	// consumer of each segment prefetches fewer messages while the usage is near the limit. The few
+	// messages in transit between the consumer of a segment and the queue of the QueueConsumer,
+	// about ten per segment, are not counted. 0 means 64 MiB; a negative value removes the limit:
+	// the memory is still counted, but nothing waits for it.
 	MemoryLimitBytes int64
 
 	// Logger receives the logs of the client. nil means logrus's standard logger.

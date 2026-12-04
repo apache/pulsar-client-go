@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 	"github.com/apache/pulsar-client-go/pulsar/log"
@@ -135,6 +136,8 @@ func TestSegmentConsumerOptions(t *testing.T) {
 	assert.Nil(t, v.Properties, "only legacy segments are marked as V5-managed")
 	assert.Equal(t, 7, v.ReceiverQueueSize)
 	assert.True(t, v.EnableBatchIndexAcknowledgment, "Ack acknowledges one message of a batch")
+	assert.True(t, v.EnableAutoScaledReceiverQueueSize,
+		"the segment consumer charges its prefetched messages to the client's memory limit")
 	assert.Equal(t, &pulsar.AckGroupingOptions{MaxTime: 3 * time.Millisecond, MaxSize: 5}, v.AckGroupingOptions)
 	assert.Equal(t, 9*time.Second, v.NackRedeliveryDelay)
 	require.NotNil(t, v.NackBackoffPolicy)
@@ -324,6 +327,42 @@ func TestQueueConsumerInitialFatalFailure(t *testing.T) {
 			assert.Zero(t, children, "the consumer left the client")
 		})
 	}
+}
+
+// TestQueueConsumerChargesBufferedMessages covers the memory of the messages that the consumer
+// buffers ahead of the application: they count against the client's memory limit, by payload
+// size, from when they enter the receive queue until Receive, ReceiveBatch or Messages returns
+// them, and Close releases the memory of those it drops.
+func TestQueueConsumerChargesBufferedMessages(t *testing.T) {
+	fr := newFakeReceivers()
+	c := newFakeQueueClient()
+	lim := internal.NewMemoryLimitController(1<<20, 0.95)
+	c.internals.MemLimit = lim
+	q, err := startQueueConsumer(t, c, fr, QueueConsumerOptions{}, queueLayout(1, []int64{1}, nil))
+	require.NoError(t, err)
+
+	for i, payload := range []string{"a", "bb", "ccc", "dddd", "eeeee"} {
+		fr.receiver(1).deliver(pulsar.NewMessageID(1, int64(i), -1, 0), payload)
+	}
+	require.Eventually(t, func() bool { return lim.CurrentUsage() == 15 }, queueTestWait, time.Millisecond,
+		"the buffered messages are charged")
+
+	ctx := testContext(t)
+	_, err = q.Receive(ctx)
+	require.NoError(t, err)
+	assert.EqualValues(t, 14, lim.CurrentUsage(), "Receive released the memory of its message")
+	b, err := q.ReceiveBatch(ctx, 2)
+	require.NoError(t, err)
+	require.Len(t, b, 2)
+	assert.EqualValues(t, 9, lim.CurrentUsage(), "ReceiveBatch released the memory of its messages")
+	for _, err := range q.Messages(ctx) {
+		require.NoError(t, err)
+		break
+	}
+	assert.EqualValues(t, 5, lim.CurrentUsage(), "Messages released the memory of its message")
+
+	require.NoError(t, q.Close())
+	assert.Zero(t, lim.CurrentUsage(), "Close released the memory of the message it dropped")
 }
 
 func TestQueueConsumerCloseReleasesLoops(t *testing.T) {

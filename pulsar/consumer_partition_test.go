@@ -204,6 +204,87 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 	assert.Zero(t, memLimit.CurrentUsage())
 }
 
+// TestSegmentConsumerReleasesMemoryOfDroppedMessages covers a V5 segment consumer with the
+// auto-scaled receiver queue: the client memory that its prefetched messages reserved is released
+// when its dispatcher drops them without handing them on, as it does on a new connection, when it
+// clears its queue, and when it closes.
+func TestSegmentConsumerReleasesMemoryOfDroppedMessages(t *testing.T) {
+	newSegmentConsumer := func() (*partitionConsumer, internal.MemoryLimitController) {
+		memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+		pc := &partitionConsumer{
+			client:               &client{memLimit: memLimit},
+			queueCh:              make(chan []*message, 10),
+			messageCh:            make(chan ConsumerMessage), // nobody receives: the dispatcher keeps its batch
+			connectedCh:          make(chan struct{}, 1),
+			clearQueueCh:         make(chan func(id *trackingMessageID)),
+			closeCh:              make(chan struct{}),
+			eventsCh:             make(chan interface{}, 1),
+			compressionProviders: sync.Map{},
+			options: &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000,
+				releaseDroppedMemory: true},
+			metrics:   newTestMetrics(),
+			decryptor: crypto.NewNoopDecryptor(),
+			log:       log.DefaultNopLogger(),
+			dlq:       &dlqRouter{},
+		}
+		pc._setConn(dummyConnection{})
+		pc.setConsumerState(consumerReady)
+		pc.paused.Store(true) // a new connection asks for no permits, which needs no RPC client
+		pc.availablePermits = &availablePermits{pc: pc}
+		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+			func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+		return pc, memLimit
+	}
+	// receiveTwoBatches has pc receive two batches, and returns the memory that each reserved once
+	// its dispatcher has taken the first one and the second waits in its queue.
+	receiveTwoBatches := func(pc *partitionConsumer, memLimit internal.MemoryLimitController) int64 {
+		require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+		batch := memLimit.CurrentUsage()
+		require.Positive(t, batch)
+		require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+		require.Equal(t, 2*batch, memLimit.CurrentUsage())
+		require.Eventually(t, func() bool { return len(pc.queueCh) == 1 }, 5*time.Second, time.Millisecond)
+		return batch
+	}
+
+	pc, memLimit := newSegmentConsumer()
+	dispatched := make(chan struct{})
+	go func() {
+		pc.dispatcher()
+		close(dispatched)
+	}()
+	batch := receiveTwoBatches(pc, memLimit)
+	pc.connectedCh <- struct{}{}
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, batch, memLimit.CurrentUsage(), "a new connection dropped the batch in the dispatcher")
+	close(pc.closeCh)
+	<-dispatched
+	assert.Zero(t, memLimit.CurrentUsage(), "closing dropped the batch in the dispatcher")
+
+	pc, memLimit = newSegmentConsumer()
+	go pc.dispatcher()
+	receiveTwoBatches(pc, memLimit)
+	pc.clearQueueAndGetNextMessage()
+	assert.Zero(t, memLimit.CurrentUsage(), "clearing the queue dropped both batches")
+	close(pc.closeCh)
+
+	pc, memLimit = newSegmentConsumer()
+	dispatched = make(chan struct{})
+	go func() {
+		pc.dispatcher()
+		close(dispatched)
+	}()
+	receiveTwoBatches(pc, memLimit)
+	close(pc.closeCh)
+	<-dispatched
+	assert.Zero(t, memLimit.CurrentUsage(), "closing dropped the batch in the dispatcher and the one still queued")
+
+	segment := ConsumerOptions{segment: &v5bridge.SegmentConsumerOptions{}}
+	assert.True(t, newPartitionConsumerOpts("t", "c", 0, segment).releaseDroppedMemory)
+	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).releaseDroppedMemory,
+		"a v4 consumer is unchanged")
+}
+
 // TestProcessingTimeMetric verifies that pulsar_client_consumer_processing_time_seconds records the time
 // between receiving a message and acknowledging it.
 // This is the regression test for https://github.com/apache/pulsar-client-go/issues/1154
