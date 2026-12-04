@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/url"
@@ -1677,4 +1678,514 @@ func TestFlushReportsSerializationFailureWithoutWaitingForCallback(t *testing.T)
 			p.Close()
 		})
 	}
+}
+
+func TestRaiseLastSequenceID(t *testing.T) {
+	p := &partitionProducer{lastSequenceID: -1}
+
+	// A new or reconnected producer adopts the last sequence id the broker reports.
+	p.raiseLastSequenceID(9)
+	require.Equal(t, int64(9), p.LastSequenceID())
+
+	// The value never moves backwards, including when the broker reports -1.
+	p.raiseLastSequenceID(5)
+	p.raiseLastSequenceID(-1)
+	require.Equal(t, int64(9), p.LastSequenceID())
+
+	p.raiseLastSequenceID(12)
+	require.Equal(t, int64(12), p.LastSequenceID())
+}
+
+// TestReceivedSendReceiptKeepsRecoveredLastSequenceID covers a reconnect where the broker already
+// persisted sequence ids 8 and 9 before their receipts arrived. The handshake seeds LastSequenceID to 9
+// and the producer replays both sends; the duplicate receipt for 8 must complete normally without
+// lowering LastSequenceID, including when it is read from the send callback.
+func TestReceivedSendReceiptKeepsRecoveredLastSequenceID(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	p.topic = "persistent://public/default/topic"
+	p.raiseLastSequenceID(9)
+
+	seenInCallback, callbackErrs := enqueuePendingSends(p, 8, 9)
+	receipt := func(seq uint64) *pb.CommandSendReceipt {
+		return &pb.CommandSendReceipt{
+			SequenceId: proto.Uint64(seq),
+			// The broker answers a duplicate send with ledger and entry id -1.
+			MessageId: &pb.MessageIdData{LedgerId: proto.Uint64(^uint64(0)), EntryId: proto.Uint64(^uint64(0))},
+		}
+	}
+
+	p.ReceivedSendReceipt(receipt(8))
+	require.NoError(t, callbackErrs[8])
+	require.Equal(t, int64(9), seenInCallback[8], "duplicate receipt must not lower the recovered id")
+	require.Equal(t, int64(9), p.LastSequenceID())
+
+	p.ReceivedSendReceipt(receipt(9))
+	require.NoError(t, callbackErrs[9])
+	require.Equal(t, int64(9), seenInCallback[9])
+	require.Equal(t, int64(9), p.LastSequenceID())
+	require.Zero(t, q.Size())
+}
+
+// TestReceivedSendReceiptNonPersistentDropStoresSequenceID covers a non-persistent topic, where the
+// broker also answers with ledger and entry id -1 when it drops a send at its per-connection in-flight
+// limit. Non-persistent topics have no deduplication, so that receipt is not a replay and keeps the
+// plain store: the callback for custom id 8 observes 8 even though LastSequenceID was 9.
+func TestReceivedSendReceiptNonPersistentDropStoresSequenceID(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	p.topic = "non-persistent://public/default/topic"
+	atomic.StoreInt64(&p.lastSequenceID, 9)
+
+	seenInCallback, callbackErrs := enqueuePendingSends(p, 8)
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(8),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(^uint64(0)), EntryId: proto.Uint64(^uint64(0))},
+	})
+	require.NoError(t, callbackErrs[8])
+	require.Equal(t, int64(8), seenInCallback[8])
+	require.Equal(t, int64(8), p.LastSequenceID())
+	require.Zero(t, q.Size())
+}
+
+// TestReceivedSendReceiptTracksLatestPublishedSequenceID covers ordinary (non-duplicate) receipts:
+// LastSequenceID reports the most recently published and acknowledged id, even when explicit
+// sequence ids go backwards, e.g. 9 and then 8 with deduplication disabled.
+func TestReceivedSendReceiptTracksLatestPublishedSequenceID(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	seenInCallback, callbackErrs := enqueuePendingSends(p, 9, 8)
+	receipt := func(seq, entryID uint64) *pb.CommandSendReceipt {
+		return &pb.CommandSendReceipt{
+			SequenceId: proto.Uint64(seq),
+			MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(3), EntryId: proto.Uint64(entryID)},
+		}
+	}
+
+	p.ReceivedSendReceipt(receipt(9, 0))
+	require.NoError(t, callbackErrs[9])
+	require.Equal(t, int64(9), seenInCallback[9])
+	require.Equal(t, int64(9), p.LastSequenceID())
+
+	p.ReceivedSendReceipt(receipt(8, 1))
+	require.NoError(t, callbackErrs[8])
+	require.Equal(t, int64(8), seenInCallback[8])
+	require.Equal(t, int64(8), p.LastSequenceID())
+	require.Zero(t, q.Size())
+}
+
+func newReceiptTestProducer() (*partitionProducer, internal.BlockingQueue) {
+	q := internal.NewBlockingQueue(2)
+	p := &partitionProducer{
+		pendingQueue:   q,
+		options:        &ProducerOptions{},
+		log:            plog.DefaultNopLogger(),
+		metrics:        internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()).GetLeveledMetrics("topic"),
+		lastSequenceID: -1,
+	}
+	p.setProducerState(producerReady)
+	return p, q
+}
+
+// enqueuePendingSends queues one single-message pending item per sequence id and records, per id,
+// the error and the LastSequenceID observed in its send callback.
+func enqueuePendingSends(p *partitionProducer, seqs ...uint64) (map[uint64]int64, map[uint64]error) {
+	seenInCallback := map[uint64]int64{}
+	callbackErrs := map[uint64]error{}
+	for _, seq := range seqs {
+		seq := seq
+		ctx, cancel := context.WithCancel(context.Background())
+		sr := &sendRequest{
+			producer: p, pool: &sync.Pool{}, msg: &ProducerMessage{},
+			callbackOnce: &sync.Once{}, publishTime: time.Now(),
+			callback: func(_ MessageID, _ *ProducerMessage, err error) {
+				seenInCallback[seq] = p.LastSequenceID()
+				callbackErrs[seq] = err
+			},
+		}
+		pi := &pendingItem{
+			ctx: ctx, cancel: cancel, buffer: internal.NewBuffer(1),
+			sequenceID: seq, createdAt: time.Now(), sentAt: time.Now(),
+			sendRequests: []interface{}{sr},
+		}
+		pi.buffer.Retain()
+		p.pendingQueue.Put(pi)
+	}
+	return seenInCallback, callbackErrs
+}
+
+func TestReceivedSendReceiptUpdatesLastSequenceIDToHighest(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		highest         *uint64
+		expectedLastSeq int64
+	}{
+		// A batch of sequence ids 5..7 is acknowledged with highest_sequence_id 7.
+		{name: "highest echoed by broker", highest: proto.Uint64(7), expectedLastSeq: 7},
+		// Without highest_sequence_id the first sequence id of the item is used.
+		{name: "highest not echoed", highest: nil, expectedLastSeq: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := internal.NewBlockingQueue(1)
+			p := &partitionProducer{
+				pendingQueue:   q,
+				lastSequenceID: -1,
+				options:        &ProducerOptions{SendTimeout: time.Minute},
+				log:            plog.DefaultNopLogger(),
+				metrics:        internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()).GetLeveledMetrics("topic"),
+			}
+			p.setProducerState(producerReady)
+			memory := internal.NewMemoryLimitController(1024, 0)
+			semaphore := internal.NewSemaphore(2)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			require.True(t, semaphore.TryAcquire())
+			memory.ForceReserveMemory(10)
+			p.metrics.MessagesPending.Inc()
+			p.metrics.BytesPending.Add(10)
+			var result error
+			req := &sendRequest{
+				producer: p, pool: &sync.Pool{}, msg: &ProducerMessage{},
+				callbackOnce: &sync.Once{}, publishTime: time.Now(),
+				semaphore: semaphore, memLimit: memory, reservedMem: 10,
+				callback: func(_ MessageID, _ *ProducerMessage, err error) { result = err },
+			}
+			pi := &pendingItem{
+				ctx: ctx, cancel: cancel, buffer: internal.NewBuffer(1), sequenceID: 5,
+				sentAt: time.Now(), sendRequests: []interface{}{req},
+			}
+			pi.buffer.Retain()
+			q.Put(pi)
+
+			p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+				SequenceId:        proto.Uint64(5),
+				HighestSequenceId: tc.highest,
+				MessageId:         &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(7)},
+			})
+
+			require.NoError(t, result)
+			require.Equal(t, tc.expectedLastSeq, p.LastSequenceID())
+		})
+	}
+}
+
+// frameRecordingConnection records the SEND commands written to the connection, and the size of
+// each message's metadata and payload, which the broker limits to the max message size.
+type frameRecordingConnection struct {
+	dummyConnection
+	sends    []*pb.CommandSend
+	msgSizes []int
+}
+
+func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Buffer) {
+	frame := data.ReadableSlice()
+	cmdSize := binary.BigEndian.Uint32(frame[4:8])
+	cmd := &pb.BaseCommand{}
+	if err := proto.Unmarshal(frame[8:8+cmdSize], cmd); err != nil {
+		panic(err)
+	}
+	c.sends = append(c.sends, cmd.GetSend())
+	// [TOTAL_SIZE] [CMD_SIZE][CMD] [MAGIC_NUMBER][CHECKSUM] [METADATA_SIZE][METADATA] [PAYLOAD]
+	c.msgSizes = append(c.msgSizes, len(frame)-8-int(cmdSize)-2-4-4)
+}
+
+func newSequenceTestProducer(t *testing.T, cnx internal.Connection) *partitionProducer {
+	metrics := internal.NewMetricsProvider(4, nil, prometheus.NewRegistry())
+	p := &partitionProducer{
+		client:              &client{metrics: metrics},
+		ctx:                 context.Background(),
+		pendingQueue:        internal.NewBlockingQueue(10),
+		lastSequenceID:      -1,
+		options:             &ProducerOptions{SendTimeout: time.Minute},
+		log:                 plog.DefaultNopLogger(),
+		metrics:             metrics.GetLeveledMetrics("topic"),
+		compressionProvider: compression.NewNoopProvider(),
+		encryptor:           internalcrypto.NewNoopEncryptor(),
+		sequenceIDGenerator: new(uint64),
+	}
+	p._setConn(cnx)
+	p.setProducerState(producerReady)
+	var err error
+	p.batchBuilder, err = internal.NewBatchBuilder(10, 128*1024, uint32(cnx.GetMaxMessageSize()), "producer", 1,
+		pb.CompressionType_NONE, compression.Level(0), buffersPool, metrics, p.log, p.encryptor)
+	require.NoError(t, err)
+	return p
+}
+
+// prepareSend runs the part of SendAsync that happens on the caller's goroutine, before the
+// request is handed to the producer event loop.
+func prepareSend(t *testing.T, p *partitionProducer, msg *ProducerMessage, flushImmediately bool) *sendRequest {
+	sr := &sendRequest{
+		pool: &sync.Pool{}, msg: msg, producer: p, callbackOnce: &sync.Once{},
+		flushImmediately: flushImmediately, publishTime: time.Now(), chunkID: -1,
+		uncompressedPayload: msg.Payload, uncompressedSize: int64(len(msg.Payload)),
+	}
+	p.updateMetaData(sr)
+	require.NoError(t, p.updateChunkInfo(sr))
+	return sr
+}
+
+// A send prepared on the caller's goroutine can reach the event loop after a later send. The
+// sequence ids must still go out in increasing order, or the broker's deduplication drops the
+// message whose id is below a batch's highest_sequence_id that it has already persisted.
+func TestSequenceIDsOnTheWireAreMonotonicWhenUnbatchedSendIsDelayed(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+
+	// Message 0 is buffered in the batch.
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("batched")}, false))
+
+	// A delayed message is prepared, but pauses before it reaches the event loop.
+	delayed := prepareSend(t, p, &ProducerMessage{Payload: []byte("delayed"), DeliverAfter: time.Minute}, false)
+	require.False(t, delayed.sendAsBatch)
+
+	// A synchronous send joins the batch and flushes it.
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("sync")}, true))
+
+	// The delayed message reaches the event loop.
+	p.internalSend(delayed)
+
+	require.Len(t, cnx.sends, 2)
+	var previousHighest int64 = -1
+	for i, send := range cnx.sends {
+		lowest := int64(send.GetSequenceId())
+		highest := lowest
+		if send.HighestSequenceId != nil {
+			highest = int64(send.GetHighestSequenceId())
+		}
+		require.Greater(t, lowest, previousHighest,
+			"send %d has sequence ids [%d, %d] after a send with highest sequence id %d",
+			i, lowest, highest, previousHighest)
+		previousHighest = highest
+	}
+	require.Equal(t, uint64(2), cnx.sends[1].GetSequenceId())
+}
+
+// Buffered batch messages are written before an unbatched send, so a batch never carries
+// sequence ids lower than an unbatched send written before it.
+func TestUnbatchedSendFlushesBufferedBatchFirst(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("batched")}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("delayed"), DeliverAfter: time.Minute}, false))
+	p.internalFlushCurrentBatch()
+
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
+	require.Equal(t, int32(1), cnx.sends[0].GetNumMessages())
+	require.Equal(t, uint64(1), cnx.sends[1].GetSequenceId())
+}
+
+// A sequence id set by the application is used as is, whichever path the message takes.
+func TestExplicitSequenceIDIsKeptForUnbatchedSend(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+
+	id := int64(42)
+	p.internalSend(prepareSend(t, p,
+		&ProducerMessage{Payload: []byte("delayed"), DeliverAfter: time.Minute, SequenceID: &id}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto"), DeliverAfter: time.Minute}, false))
+
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, uint64(42), cnx.sends[0].GetSequenceId())
+	require.Equal(t, uint64(43), cnx.sends[1].GetSequenceId())
+}
+
+// An automatic id and an application-provided id 100 share a batch, which goes out with sequence id 0
+// and highest_sequence_id 100. With deduplication the broker then drops any id up to 100 from the
+// producer as a duplicate, so the automatic id of the next message must be above 100.
+func TestAutomaticSequenceIDAfterApplicationProvidedIDInBatch(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+
+	id := int64(100)
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto")}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("explicit"), SequenceID: &id}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("delayed"), DeliverAfter: time.Minute}, false))
+
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, int32(2), cnx.sends[0].GetNumMessages())
+	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
+	require.Equal(t, uint64(100), cnx.sends[0].GetHighestSequenceId())
+	require.Equal(t, uint64(101), cnx.sends[1].GetSequenceId(),
+		"the broker would drop an automatic id up to 100 as a duplicate")
+}
+
+// An automatic id taken on the event loop after an application-provided one is above it, whether
+// the message with the application-provided id is batched or not. A chunking producer takes its ids
+// before the request is enqueued, where an application-provided id leaves the automatic ids as they
+// are (see TestChunkingProducerExplicitSequenceIDHeldBeforeEnqueue).
+func TestAutomaticSequenceIDFollowsApplicationProvidedID(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		chunking     bool
+		deliverAfter time.Duration // of the message with the application-provided id
+		autoID       uint64        // of the message sent after it
+	}{
+		{name: "batched", autoID: 101},
+		{name: "unbatched", deliverAfter: time.Minute, autoID: 101},
+		{name: "chunking", chunking: true, autoID: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cnx := &frameRecordingConnection{}
+			p := newSequenceTestProducer(t, cnx)
+			if tc.chunking {
+				p.options.EnableChunking = true
+				p.options.DisableBatching = true
+			}
+
+			id := int64(100)
+			p.internalSend(prepareSend(t, p,
+				&ProducerMessage{Payload: []byte("explicit"), SequenceID: &id, DeliverAfter: tc.deliverAfter}, false))
+			p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto"), DeliverAfter: time.Minute}, false))
+
+			require.Len(t, cnx.sends, 2)
+			require.Equal(t, uint64(100), cnx.sends[0].GetSequenceId())
+			require.Equal(t, tc.autoID, cnx.sends[1].GetSequenceId())
+		})
+	}
+}
+
+// An application-provided id at or below the next automatic id, or a negative one, leaves the
+// automatic ids as they are.
+func TestApplicationProvidedSequenceIDDoesNotLowerAutomaticIDs(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	*p.sequenceIDGenerator = 10
+
+	for _, id := range []int64{3, 9, -2} {
+		id := id
+		p.internalSend(prepareSend(t, p,
+			&ProducerMessage{Payload: []byte("explicit"), SequenceID: &id, DeliverAfter: time.Minute}, false))
+	}
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto"), DeliverAfter: time.Minute}, false))
+
+	require.Len(t, cnx.sends, 4)
+	require.Equal(t, uint64(10), cnx.sends[3].GetSequenceId())
+}
+
+// exactFitPayloadSize returns the payload size that, with the metadata of msg carrying sequence id
+// seqID, makes a message of exactly the connection's max message size.
+func exactFitPayloadSize(p *partitionProducer, msg *ProducerMessage, seqID uint64) int {
+	maxSize := int(p._getConn().GetMaxMessageSize())
+	size := maxSize
+	if msg.Payload == nil {
+		msg.Payload = []byte{} // a nil payload would mark the metadata null_value
+	}
+	for i := 0; i < 3; i++ { // the uncompressed size field depends on the payload size
+		mm := p.genMetadata(msg, size, time.Time{})
+		mm.SequenceId = proto.Uint64(seqID)
+		size = maxSize - proto.Size(mm)
+	}
+	return size
+}
+
+// A chunking producer takes the automatic sequence id when it sizes the chunks, so the id on the
+// wire is the one the size was computed for. A message that fits exactly with id 127 is sent whole
+// with id 127, even when a send prepared after it reaches the event loop first and takes 128, whose
+// varint is one byte longer.
+func TestChunkSizingUsesTheAutomaticSequenceIDItSends(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+	*p.sequenceIDGenerator = 127
+
+	msg := &ProducerMessage{}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 127))
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+	require.Equal(t, 1, sr.totalChunks)
+
+	// A send prepared later reaches the event loop first.
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("intervening")}, false))
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(128), cnx.sends[0].GetSequenceId())
+
+	p.internalSend(sr)
+
+	require.NoError(t, sendErr)
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, uint64(127), cnx.sends[1].GetSequenceId())
+	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[1])
+}
+
+// A sequence id set by the application is known when the chunks are sized, so a message that fits
+// exactly with it is still sent as a single message.
+func TestChunkSizingIsExactForExplicitSequenceID(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+
+	id := int64(128)
+	msg := &ProducerMessage{SequenceID: &id}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, uint64(id)))
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+	require.Equal(t, 1, sr.totalChunks)
+
+	p.internalSend(sr)
+
+	require.NoError(t, sendErr)
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(id), cnx.sends[0].GetSequenceId())
+	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+}
+
+// A chunking producer takes sequence ids before the request is enqueued, so a send with an
+// application-provided id can pause there while an automatic send prepared after it is written
+// first. If the application-provided id 100 raised the automatic ids, the automatic send would go
+// out with 101 before 100, and with deduplication the broker would drop the fresh 100 as a
+// duplicate. The automatic send keeps the id it has without the application-provided one.
+func TestChunkingProducerExplicitSequenceIDHeldBeforeEnqueue(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+
+	// The send with id 100 has its metadata prepared, then pauses before it is enqueued.
+	id := int64(100)
+	held := prepareSend(t, p, &ProducerMessage{Payload: []byte("explicit"), SequenceID: &id}, false)
+
+	// An automatic send is prepared and written meanwhile.
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto")}, false))
+
+	// The held send is enqueued and written.
+	p.internalSend(held)
+
+	ids := make([]uint64, 0, len(cnx.sends))
+	for _, send := range cnx.sends {
+		ids = append(ids, send.GetSequenceId())
+	}
+	require.Equal(t, []uint64{0, 100}, ids)
+}
+
+// A chunking producer with a single queue slot must send a message that fits exactly in one frame:
+// planning it as two chunks would need two permits and fail with ErrSendQueueIsFull on an empty queue.
+func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+	p.options.MaxPendingMessages = 1
+	p.options.DisableBlockIfQueueFull = true
+	p.publishSemaphore = internal.NewSemaphore(1)
+	p.client.memLimit = internal.NewMemoryLimitController(64*1024*1024, 0)
+
+	msg := &ProducerMessage{}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 0))
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.ctx = context.Background()
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+
+	require.NoError(t, p.reserveResources(sr))
+	require.Equal(t, 1, sr.totalChunks)
+	p.internalSend(sr)
+
+	require.NoError(t, sendErr)
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
+	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
 }

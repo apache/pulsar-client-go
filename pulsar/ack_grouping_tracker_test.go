@@ -287,3 +287,42 @@ func TestTrackerPendingAcks(t *testing.T) {
 	assert.True(t, found)
 	assert.Equal(t, 0, len(ackSet)) // all messages in the batch are acknowledged
 }
+
+func TestIsNonPersistentTopic(t *testing.T) {
+	tests := []struct {
+		topic string
+		want  bool
+	}{
+		{"non-persistent://public/default/t", true},
+		{"non-persistent://tenant/ns/local-name", true},
+		{"non-persistent://public/default/t-partition-0", true},
+		{"persistent://public/default/t", false},
+		{"public/default/t", false}, // short form, persistent by default
+	}
+	for _, tt := range tests {
+		t.Run(tt.topic, func(t *testing.T) {
+			assert.Equal(t, tt.want, isNonPersistentTopic(tt.topic))
+		})
+	}
+}
+
+func TestNonPersistentAckGroupingTrackerIsNoOp(t *testing.T) {
+	tracker := newNonPersistentAckGroupingTracker()
+	id := &messageID{ledgerID: 0, entryID: 0}
+
+	// The placeholder MessageID non-persistent messages carry must never
+	// count as a duplicate, before or after an acknowledgment.
+	for i := 0; i < 3; i++ {
+		assert.False(t, tracker.isDuplicate(id))
+	}
+
+	// Acknowledgments on non-persistent topics are discarded.
+	tracker.add(id)
+	assert.False(t, tracker.isDuplicate(id))
+	tracker.addCumulative(id)
+	assert.False(t, tracker.isDuplicate(id))
+	tracker.flush()
+	assert.False(t, tracker.isDuplicate(id))
+	tracker.flushAndClean()
+	tracker.close()
+}

@@ -233,7 +233,8 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 	}
 	p.setProducerState(producerInit)
 
-	if options.Schema != nil && options.Schema.GetSchemaInfo() != nil {
+	if options.Schema != nil && options.Schema.GetSchemaInfo() != nil &&
+		!isUntypedSchema(options.Schema.GetSchemaInfo()) {
 		p.schemaInfo = options.Schema.GetSchemaInfo()
 	} else {
 		p.schemaInfo = nil
@@ -392,6 +393,7 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 		nextSequenceID := uint64(res.Response.ProducerSuccess.GetLastSequenceId() + 1)
 		p.sequenceIDGenerator = &nextSequenceID
 	}
+	p.raiseLastSequenceID(res.Response.ProducerSuccess.GetLastSequenceId())
 
 	schemaVersion := res.Response.ProducerSuccess.GetSchemaVersion()
 	if len(schemaVersion) != 0 {
@@ -687,6 +689,15 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 		return
 	}
 
+	// Write the messages buffered in the batch before this one, which then takes the next sequence
+	// id. Sequence ids go out in increasing order, so the broker's deduplication never sees an id
+	// below the highest_sequence_id of a batch it has already persisted. A chunking producer has
+	// no batch and already took its id in updateMetaData, where the chunks were sized with it.
+	if !p.options.EnableChunking {
+		p.internalFlushCurrentBatch()
+		p.updateMetadataSeqID(sr.mm, sr.msg)
+	}
+
 	if sr.totalChunks <= 1 {
 		p.internalSingleSend(sr.mm, sr.compressedPayload, sr, uint32(sr.maxMessageSize))
 		return
@@ -797,19 +808,53 @@ func (p *partitionProducer) genMetadata(msg *ProducerMessage,
 	return
 }
 
+// updateMetadataSeqID sets the sequence id of a message sent outside a batch. It runs on the event
+// loop, so it takes the id in write order.
 func (p *partitionProducer) updateMetadataSeqID(mm *pb.MessageMetadata, msg *ProducerMessage) {
-	if msg.SequenceID != nil {
-		mm.SequenceId = proto.Uint64(uint64(*msg.SequenceID))
-	} else {
-		mm.SequenceId = proto.Uint64(internal.GetAndAdd(p.sequenceIDGenerator, 1))
-	}
+	mm.SequenceId = proto.Uint64(p.takeSequenceIDInWriteOrder(msg))
 }
 
+// updateSingleMessageMetadataSeqID sets the sequence id of a message added to the batch. It runs on
+// the event loop, so it takes the id in write order.
 func (p *partitionProducer) updateSingleMessageMetadataSeqID(smm *pb.SingleMessageMetadata, msg *ProducerMessage) {
+	smm.SequenceId = proto.Uint64(p.takeSequenceIDInWriteOrder(msg))
+}
+
+// takeSequenceID returns the sequence id msg is sent with: the one the application set, or else the
+// next automatic one.
+func (p *partitionProducer) takeSequenceID(msg *ProducerMessage) uint64 {
+	if msg.SequenceID == nil {
+		return internal.GetAndAdd(p.sequenceIDGenerator, 1)
+	}
+	return uint64(*msg.SequenceID)
+}
+
+// takeSequenceIDInWriteOrder is takeSequenceID for a message that takes its id on the event loop,
+// where messages take their ids in the order they are written. With deduplication the broker drops a
+// message whose id is not above the highest id it persisted for the producer, application-provided
+// ids included, so an application-provided id moves the automatic ids taken after it above it. Only
+// an id taken in write order may raise them: if a send that is not enqueued yet raised them, a send
+// written before it could take an automatic id above its own, and the broker would then drop the
+// raising send as a duplicate.
+func (p *partitionProducer) takeSequenceIDInWriteOrder(msg *ProducerMessage) uint64 {
 	if msg.SequenceID != nil {
-		smm.SequenceId = proto.Uint64(uint64(*msg.SequenceID))
-	} else {
-		smm.SequenceId = proto.Uint64(internal.GetAndAdd(p.sequenceIDGenerator, 1))
+		p.raiseSequenceIDGenerator(*msg.SequenceID)
+	}
+	return p.takeSequenceID(msg)
+}
+
+// raiseSequenceIDGenerator makes the next automatic sequence id at least sequenceID+1; it never
+// lowers it. A negative id is not a valid sequence id and is ignored.
+func (p *partitionProducer) raiseSequenceIDGenerator(sequenceID int64) {
+	if sequenceID < 0 {
+		return
+	}
+	next := uint64(sequenceID) + 1
+	for {
+		current := atomic.LoadUint64(p.sequenceIDGenerator)
+		if next <= current || atomic.CompareAndSwapUint64(p.sequenceIDGenerator, current, next) {
+			return
+		}
 	}
 }
 
@@ -1277,6 +1322,12 @@ func (p *partitionProducer) updateSchema(sr *sendRequest) error {
 		return nil
 	}
 
+	// Messages of an untyped schema carry no schema version, as in the Java client.
+	if isUntypedSchema(schema.GetSchemaInfo()) {
+		sr.schema = schema
+		return nil
+	}
+
 	schemaVersion = p.schemaCache.Get(schema.GetSchemaInfo())
 	if schemaVersion == nil {
 		schemaVersion, err = p.getOrCreateSchema(schema.GetSchemaInfo())
@@ -1333,10 +1384,15 @@ func (p *partitionProducer) updateMetaData(sr *sendRequest) {
 		sr.msg.ReplicationClusters == nil &&
 		deliverAt.UnixNano() < 0
 
-	if !sr.sendAsBatch {
-		// update sequence id for metadata, make the size of msgMetadata more accurate
-		// batch sending will update sequence ID in the BatchBuilder
-		p.updateMetadataSeqID(sr.mm, sr.msg)
+	if p.options.EnableChunking {
+		// Chunking requires batching to be disabled, so there is no batch to keep the sequence ids
+		// in order with. Take the id now so that the chunks are sized, and the queue permits charged,
+		// for the exact metadata that is sent. Other unbatched sends take their id on the event
+		// loop, in internalSend, after the batch buffered before them is written. The request is not
+		// enqueued yet, so an application-provided id leaves the automatic ids as they are: raising
+		// them here could give a send written before this one an id above its own, and the broker
+		// would then drop this one as a duplicate.
+		sr.mm.SequenceId = proto.Uint64(p.takeSequenceID(sr.msg))
 	}
 
 	sr.deliverAt = deliverAt
@@ -1528,9 +1584,15 @@ func (p *partitionProducer) ReceivedSendReceipt(response *pb.CommandSendReceipt)
 	// callbacks, because pi.done runs its flush callbacks after them.
 	p.metrics.PublishRPCLatency.Observe(float64(now-sentAt.UnixNano()) / 1.0e9)
 	batchSize := int32(len(pi.sendRequests))
+	// For a batch, pi.sequenceID is the first message's id and the receipt's highest_sequence_id
+	// is the last message's id.
+	lastSequenceID := int64(pi.sequenceID)
+	if highest := int64(response.GetHighestSequenceId()); highest > lastSequenceID {
+		lastSequenceID = highest
+	}
 	for idx, i := range pi.sendRequests {
 		sr := i.(*sendRequest)
-		atomic.StoreInt64(&p.lastSequenceID, int64(pi.sequenceID))
+		p.updateLastSequenceID(response, lastSequenceID)
 
 		msgID := newMessageID(
 			int64(response.MessageId.GetLedgerId()),
@@ -1934,6 +1996,41 @@ func goroutineID() uint64 {
 
 func (p *partitionProducer) LastSequenceID() int64 {
 	return atomic.LoadInt64(&p.lastSequenceID)
+}
+
+// updateLastSequenceID records the sequence id acknowledged by a send receipt. An ordinary receipt
+// stores it as is, so LastSequenceID reports the most recently published id even when explicit
+// sequence ids go backwards. On a persistent topic, a receipt for a send the broker deduplicated
+// (ledger and entry id -1) may be a replay of a message persisted before a reconnect whose receipt was
+// lost; it only raises the value, so it cannot move LastSequenceID behind the id recovered from
+// ProducerSuccess.
+func (p *partitionProducer) updateLastSequenceID(response *pb.CommandSendReceipt, sequenceID int64) {
+	if isDuplicateSendReceipt(response) && !internal.IsNonPersistentTopic(p.topic) {
+		p.raiseLastSequenceID(sequenceID)
+		return
+	}
+	atomic.StoreInt64(&p.lastSequenceID, sequenceID)
+}
+
+// isDuplicateSendReceipt reports whether the receipt carries ledger and entry id -1. On a persistent
+// topic the broker sends that for a duplicate. Non-persistent topics have no deduplication; there the
+// broker sends it when it drops the send at its per-connection in-flight limit.
+func isDuplicateSendReceipt(response *pb.CommandSendReceipt) bool {
+	id := response.GetMessageId()
+	return int64(id.GetLedgerId()) == -1 && int64(id.GetEntryId()) == -1
+}
+
+// raiseLastSequenceID sets lastSequenceID to sequenceID if that is greater; it never lowers the value.
+// It is fed by the last sequence id the broker reports in ProducerSuccess, so that a recreated producer
+// reports the previous session's last message, and by deduplicated send receipts.
+func (p *partitionProducer) raiseLastSequenceID(sequenceID int64) {
+	for {
+		current := atomic.LoadInt64(&p.lastSequenceID)
+		if sequenceID <= current ||
+			atomic.CompareAndSwapInt64(&p.lastSequenceID, current, sequenceID) {
+			return
+		}
+	}
 }
 
 func (p *partitionProducer) Flush() error {
