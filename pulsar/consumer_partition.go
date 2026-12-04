@@ -180,10 +180,12 @@ type partitionConsumerOpts struct {
 	ackGroupingOptions         *AckGroupingOptions
 	enableZeroQueueConsumer    bool
 	zeroQueueReconnectedPolicy func(*partitionConsumer)
-	// releaseDroppedMemory, set for the consumer of a V5 segment, releases the client memory that
-	// the prefetched messages of an auto-scaled receiver queue reserved when the dispatcher drops
-	// them without handing them on: on a new connection, when the queue is cleared, and on close.
-	releaseDroppedMemory bool
+	// releaseClientMemory, set for the consumer of a V5 segment with an auto-scaled receiver queue,
+	// gives back what the consumer holds in the client's memory limit once it is done with it: the
+	// memory of the prefetched messages that the dispatcher drops without handing them on, on a new
+	// connection, when the queue is cleared, and on close; and the trigger that shrinks the receiver
+	// queue, when the consumer closes or its subscribe fails.
+	releaseClientMemory bool
 }
 
 type ConsumerEventListener interface {
@@ -202,6 +204,9 @@ var errAckConsumerClosed = errors.New("consumer closed before ack response was r
 
 type partitionConsumer struct {
 	client *client
+	// unregisterMemTrigger, set for a consumer with releaseClientMemory set, unregisters the trigger
+	// that shrinks the auto-scaled receiver queue from the client's memory limit.
+	unregisterMemTrigger func()
 
 	// this is needed for sending ConsumerMessage on the messageCh
 	parentConsumer Consumer
@@ -505,7 +510,10 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	}
 	if pc.options.autoReceiverQueueSize {
 		pc.currentQueueSize.Store(initialReceiverQueueSize)
-		pc.client.memLimit.RegisterTrigger(pc.shrinkReceiverQueueSize)
+		unregister := pc.client.memLimit.RegisterTrigger(pc.shrinkReceiverQueueSize)
+		if pc.options.releaseClientMemory {
+			pc.unregisterMemTrigger = unregister
+		}
 	} else {
 		pc.currentQueueSize.Store(int32(pc.options.receiverQueueSize))
 	}
@@ -557,6 +565,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		pc.nackTracker.Close()
 		pc.ackGroupingTracker.close()
 		pc.chunkedMsgCtxMap.Close()
+		pc.unregisterMemoryTrigger()
 		return nil, err
 	}
 	pc.log.Info("Created consumer")
@@ -2085,7 +2094,7 @@ func (pc *partitionConsumer) dispatcher() {
 		select {
 		case <-pc.closeCh:
 			pc.releaseDroppedMemory(messages)
-			if pc.options.releaseDroppedMemory {
+			if pc.options.releaseClientMemory {
 				pc.drainQueueOnClose()
 			}
 			return
@@ -2177,10 +2186,10 @@ func (pc *partitionConsumer) dispatcher() {
 }
 
 // releaseDroppedMemory releases the client memory that msgs reserved when they were received,
-// for a consumer with releaseDroppedMemory set, as the dispatcher drops them without handing them
+// for a consumer with releaseClientMemory set, as the dispatcher drops them without handing them
 // on. Any other consumer keeps that memory reserved.
 func (pc *partitionConsumer) releaseDroppedMemory(msgs []*message) {
-	if !pc.options.releaseDroppedMemory || !pc.options.autoReceiverQueueSize {
+	if !pc.options.releaseClientMemory || !pc.options.autoReceiverQueueSize {
 		return
 	}
 	var size int64
@@ -2316,6 +2325,7 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	defer close(req.doneCh)
 	if req.unsubscribed {
 		pc.closeCompressionProviders()
+		pc.unregisterMemoryTrigger()
 		close(pc.closeCh)
 		return
 	}
@@ -2359,7 +2369,18 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	if pc.nackTracker != nil {
 		pc.nackTracker.Close()
 	}
+	pc.unregisterMemoryTrigger()
 	close(pc.closeCh)
+}
+
+// unregisterMemoryTrigger unregisters the trigger that shrinks the receiver queue from the client's
+// memory limit, for a consumer with releaseClientMemory set, which is done with it. Any other
+// consumer leaves it registered.
+func (pc *partitionConsumer) unregisterMemoryTrigger() {
+	if pc.unregisterMemTrigger != nil {
+		pc.unregisterMemTrigger()
+		pc.unregisterMemTrigger = nil
+	}
 }
 
 func (pc *partitionConsumer) closeCompressionProviders() {

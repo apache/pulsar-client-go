@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLimit(t *testing.T) {
@@ -218,6 +219,32 @@ func TestRegisterTrigger(t *testing.T) {
 		}
 	}
 	assert.True(t, triggeredResult2)
+}
+
+// TestUnregisterTrigger covers the function that RegisterTrigger returns: once it is called, a
+// crossing of the threshold no longer calls the trigger, while the other triggers are still called.
+// Calling it again does nothing.
+func TestUnregisterTrigger(t *testing.T) {
+	mlc := NewMemoryLimitController(100, 0.95)
+	kept := make(chan struct{}, 2)
+	removed := make(chan struct{}, 2)
+	mlc.RegisterTrigger(func() { kept <- struct{}{} })
+	unregister := mlc.RegisterTrigger(func() { removed <- struct{}{} })
+	unregister()
+	unregister()
+
+	mlc.ForceReserveMemory(96) // crosses the threshold
+	select {
+	case <-kept:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the trigger that is still registered was not called")
+	}
+	select {
+	case <-removed:
+		assert.Fail(t, "the trigger that was unregistered was called")
+	case <-time.After(100 * time.Millisecond):
+	}
+	assert.Len(t, mlc.(*memoryLimitController).loadTriggers(), 1)
 }
 
 func reserveMemory(mlc MemoryLimitController, ch chan int) {

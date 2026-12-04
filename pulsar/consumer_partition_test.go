@@ -221,7 +221,7 @@ func TestSegmentConsumerReleasesMemoryOfDroppedMessages(t *testing.T) {
 			eventsCh:             make(chan interface{}, 1),
 			compressionProviders: sync.Map{},
 			options: &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000,
-				releaseDroppedMemory: true},
+				releaseClientMemory: true},
 			metrics:   newTestMetrics(),
 			decryptor: crypto.NewNoopDecryptor(),
 			log:       log.DefaultNopLogger(),
@@ -280,9 +280,87 @@ func TestSegmentConsumerReleasesMemoryOfDroppedMessages(t *testing.T) {
 	assert.Zero(t, memLimit.CurrentUsage(), "closing dropped the batch in the dispatcher and the one still queued")
 
 	segment := ConsumerOptions{segment: &v5bridge.SegmentConsumerOptions{}}
-	assert.True(t, newPartitionConsumerOpts("t", "c", 0, segment).releaseDroppedMemory)
-	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).releaseDroppedMemory,
+	assert.True(t, newPartitionConsumerOpts("t", "c", 0, segment).releaseClientMemory)
+	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).releaseClientMemory,
 		"a v4 consumer is unchanged")
+}
+
+// triggerCountingLimit is a memory limit that counts the triggers registered with it and not
+// unregistered.
+type triggerCountingLimit struct {
+	internal.MemoryLimitController
+	registered atomic.Int32
+}
+
+func (l *triggerCountingLimit) RegisterTrigger(trigger func()) func() {
+	unregister := l.MemoryLimitController.RegisterTrigger(trigger)
+	l.registered.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() { l.registered.Add(-1) })
+		unregister()
+	}
+}
+
+// triggerTestPool and triggerTestRPC complete the grabConn spies for newPartitionConsumer.
+type triggerTestPool struct{ *grabConnMockPool }
+
+func (triggerTestPool) GenerateRoundRobinIndex() int32 { return 0 }
+
+type triggerTestRPC struct{ *grabConnSpyRPCClient }
+
+func (triggerTestRPC) NewConsumerID() uint64 { return 1 }
+
+// TestSegmentConsumerUnregistersMemoryTrigger covers the trigger that shrinks the auto-scaled
+// receiver queue of a V5 segment consumer: it is unregistered from the client's memory limit when
+// the consumer closes, or when its subscribe fails, so that the consumers that are gone neither stay
+// reachable nor run when the usage crosses the threshold. A v4 consumer keeps it, as before.
+func TestSegmentConsumerUnregistersMemoryTrigger(t *testing.T) {
+	newConsumer := func(segment bool, subscribeErr error) (*partitionConsumer, *triggerCountingLimit, error) {
+		cnx := newSpyConnection()
+		rpc := &grabConnSpyRPCClient{cnx: cnx, subscribeErr: subscribeErr}
+		brokerURL, _ := url.Parse("pulsar://localhost:6650")
+		rpc.lookupResult = &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL}
+		limit := &triggerCountingLimit{MemoryLimitController: internal.NewMemoryLimitController(
+			defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)}
+		c := &client{
+			cnxPool:   triggerTestPool{&grabConnMockPool{cnx: cnx}},
+			rpcClient: triggerTestRPC{rpc},
+			memLimit:  limit,
+			log:       log.DefaultNopLogger(),
+		}
+		opts := &partitionConsumerOpts{
+			topic:                 "persistent://public/default/test",
+			subscription:          "sub",
+			receiverQueueSize:     10,
+			autoReceiverQueueSize: true,
+			nackRedeliveryDelay:   time.Minute,
+			releaseClientMemory:   segment,
+		}
+		pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage, 10), &dlqRouter{},
+			newTestMetrics(), false)
+		return pc, limit, err
+	}
+
+	pc, limit, err := newConsumer(true, nil)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, limit.registered.Load(), "the segment consumer registered its trigger")
+	pc.Close()
+	assert.Zero(t, limit.registered.Load(), "closing the segment consumer unregistered its trigger")
+
+	pc, limit, err = newConsumer(true, nil)
+	require.NoError(t, err)
+	require.NoError(t, pc.unsubscribe(false))
+	assert.Zero(t, limit.registered.Load(), "unsubscribing the segment consumer unregistered its trigger")
+
+	_, limit, err = newConsumer(true, fmt.Errorf("broker rejected subscribe"))
+	require.Error(t, err)
+	assert.Zero(t, limit.registered.Load(), "a segment consumer whose subscribe failed unregistered its trigger")
+
+	pc, limit, err = newConsumer(false, nil)
+	require.NoError(t, err)
+	pc.Close()
+	assert.EqualValues(t, 1, limit.registered.Load(), "a v4 consumer keeps its trigger, as before")
 }
 
 // TestProcessingTimeMetric verifies that pulsar_client_consumer_processing_time_seconds records the time
