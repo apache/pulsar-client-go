@@ -281,7 +281,7 @@ func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
 
 func newInternalConsumer(client *client, options ConsumerOptions, topic string,
 	messageCh chan ConsumerMessage, dlq *dlqRouter, rlq *retryRouter, disableForceTopicCreation bool) (Consumer, error) {
-	partitions, err := client.TopicPartitions(topic)
+	partitions, err := topicPartitionsFor(client, options, topic)
 	if err != nil {
 		return nil, err
 	}
@@ -314,15 +314,27 @@ func newInternalConsumer(client *client, options ConsumerOptions, topic string,
 		return nil, err
 	}
 
-	// set up timer to monitor for new partitions being added
-	duration := options.AutoDiscoveryPeriod
-	if duration <= 0 {
-		duration = defaultAutoDiscoveryDuration
+	// A segment consumer has exactly one partition consumer, so there is nothing to discover.
+	if options.segment == nil {
+		// set up timer to monitor for new partitions being added
+		duration := options.AutoDiscoveryPeriod
+		if duration <= 0 {
+			duration = defaultAutoDiscoveryDuration
+		}
+		consumer.stopDiscovery = consumer.runBackgroundPartitionDiscovery(duration)
 	}
-	consumer.stopDiscovery = consumer.runBackgroundPartitionDiscovery(duration)
 
 	consumer.metrics.ConsumersOpened.Inc()
 	return consumer, nil
+}
+
+// topicPartitionsFor returns the partition topics to subscribe to. A segment consumer subscribes to the
+// topic itself and skips partition lookup, which rejects segment names.
+func topicPartitionsFor(client *client, options ConsumerOptions, topic string) ([]string, error) {
+	if options.segment != nil {
+		return []string{topic}, nil
+	}
+	return client.TopicPartitions(topic)
 }
 
 // Name returns the name of consumer.
@@ -375,7 +387,7 @@ func (c *consumer) runBackgroundPartitionDiscovery(period time.Duration) (cancel
 }
 
 func (c *consumer) internalTopicSubscribeToPartitions() error {
-	partitions, err := c.client.TopicPartitions(c.topic)
+	partitions, err := topicPartitionsFor(c.client, c.options, c.topic)
 	if err != nil {
 		return err
 	}
@@ -749,7 +761,9 @@ func (c *consumer) Close() {
 // race the value.
 func (c *consumer) closeWithCause(err error) {
 	c.closeOnce.Do(func() {
-		c.stopDiscovery()
+		if c.stopDiscovery != nil {
+			c.stopDiscovery()
+		}
 
 		var wg sync.WaitGroup
 		consumers := c.partitionConsumers()

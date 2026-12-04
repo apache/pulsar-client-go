@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -210,7 +211,33 @@ func (c *client) NewTransaction(timeout time.Duration) (Transaction, error) {
 	return newTransaction(*id, c.tcClient, timeout), nil
 }
 
+const scalableTopicsV4Message = "topic:// and segment:// topics are served by the V5 client " +
+	"(github.com/apache/pulsar-client-go/pulsar/v5)"
+
+// rejectScalableTopics returns an InvalidTopicName error if any of the given names is a
+// topic:// or segment:// name. A name that fails to parse is left for the normal validation.
+func rejectScalableTopics(topics ...string) error {
+	for _, t := range topics {
+		if tn, err := internal.ParseTopicName(t); err == nil && internal.IsScalableDomain(tn) {
+			return newError(InvalidTopicName, scalableTopicsV4Message)
+		}
+	}
+	return nil
+}
+
+// rejectScalableTopicsPattern checks only the domain prefix of a topics pattern.
+func rejectScalableTopicsPattern(pattern string) error {
+	domain, _, found := strings.Cut(pattern, "://")
+	if found && (domain == internal.DomainTopic || domain == internal.DomainSegment) {
+		return newError(InvalidTopicName, scalableTopicsV4Message)
+	}
+	return nil
+}
+
 func (c *client) CreateProducer(options ProducerOptions) (Producer, error) {
+	if err := rejectScalableTopics(options.Topic); err != nil {
+		return nil, err
+	}
 	producer, err := newProducer(c, &options)
 	if err == nil {
 		c.handlers.Add(producer)
@@ -219,6 +246,12 @@ func (c *client) CreateProducer(options ProducerOptions) (Producer, error) {
 }
 
 func (c *client) Subscribe(options ConsumerOptions) (Consumer, error) {
+	if err := rejectScalableTopics(append([]string{options.Topic}, options.Topics...)...); err != nil {
+		return nil, err
+	}
+	if err := rejectScalableTopicsPattern(options.TopicsPattern); err != nil {
+		return nil, err
+	}
 	consumer, err := newConsumer(c, options)
 	if err != nil {
 		return nil, err
@@ -228,6 +261,9 @@ func (c *client) Subscribe(options ConsumerOptions) (Consumer, error) {
 }
 
 func (c *client) CreateReader(options ReaderOptions) (Reader, error) {
+	if err := rejectScalableTopics(options.Topic); err != nil {
+		return nil, err
+	}
 	reader, err := newReader(c, options)
 	if err != nil {
 		return nil, err
@@ -237,6 +273,9 @@ func (c *client) CreateReader(options ReaderOptions) (Reader, error) {
 }
 
 func (c *client) CreateTableView(options TableViewOptions) (TableView, error) {
+	if err := rejectScalableTopics(options.Topic); err != nil {
+		return nil, err
+	}
 	tableView, err := newTableView(c, options)
 	if err != nil {
 		return nil, err
@@ -246,6 +285,9 @@ func (c *client) CreateTableView(options TableViewOptions) (TableView, error) {
 }
 
 func (c *client) TopicPartitions(topic string) ([]string, error) {
+	if err := rejectScalableTopics(topic); err != nil {
+		return nil, err
+	}
 	topicName, err := internal.ParseTopicName(topic)
 	if err != nil {
 		return nil, err

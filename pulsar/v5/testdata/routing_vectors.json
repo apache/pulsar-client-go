@@ -1,0 +1,10 @@
+[
+  {"key": "a", "raw": 1009084850, "segmentHash": 15397, "bucketHash": 27058, "masked": 1009084850, "mod3": 2},
+  {"key": "hello", "raw": 613153351, "segmentHash": 9355, "bucketHash": 64071, "masked": 613153351, "mod3": 1},
+  {"key": "key-1", "raw": 2561742240, "segmentHash": 39089, "bucketHash": 5536, "masked": 414258592, "mod3": 1},
+  {"key": "order-42", "raw": 1259446670, "segmentHash": 19217, "bucketHash": 41358, "masked": 1259446670, "mod3": 2},
+  {"key": "测试", "raw": 4269123640, "segmentHash": 65141, "bucketHash": 43064, "masked": 2121639992, "mod3": 2},
+  {"key": "The quick brown fox jumps over the lazy dog", "raw": 776992547, "segmentHash": 11855, "bucketHash": 63267, "masked": 776992547, "mod3": 2},
+  {"key": "b", "raw": 2514386435, "segmentHash": 38366, "bucketHash": 32259, "masked": 366902787, "mod3": 0},
+  {"key": "user-1", "raw": 4171401059, "segmentHash": 63650, "bucketHash": 34659, "masked": 2023917411, "mod3": 0}
+]

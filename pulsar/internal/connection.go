@@ -91,6 +91,16 @@ type Connection interface {
 	Close()
 	WaitForClose() <-chan struct{}
 	IsProxied() bool
+
+	// SupportsScalableTopics reports whether the broker advertised scalable-topic support.
+	SupportsScalableTopics() bool
+	// SupportsTCMetadataDiscovery reports whether the broker advertised TC metadata discovery.
+	SupportsTCMetadataDiscovery() bool
+	// RegisterScalableSession registers a handler for scalable-topic session commands.
+	// It fails if the connection is closed or the (kind, id) is already registered.
+	RegisterScalableSession(kind ScalableSessionKind, id uint64, h ScalableSessionHandler) error
+	// UnregisterScalableSession removes a previously registered session handler.
+	UnregisterScalableSession(kind ScalableSessionKind, id uint64)
 }
 
 type ConsumerHandler interface {
@@ -152,6 +162,9 @@ type connection struct {
 	cnx              net.Conn
 	listeners        map[uint64]ConnectionListener
 	consumerHandlers map[uint64]ConsumerHandler
+	scalableSessions map[scalableKey]ScalableSessionHandler
+
+	brokerFeatureFlags atomic.Pointer[pb.FeatureFlags]
 
 	logicalAddr  *url.URL
 	physicalAddr *url.URL
@@ -227,6 +240,7 @@ func newConnection(opts connectionOptions) *connection {
 		writeRequestsCh:  make(chan *dataRequest, 256),
 		listeners:        make(map[uint64]ConnectionListener),
 		consumerHandlers: make(map[uint64]ConsumerHandler),
+		scalableSessions: make(map[scalableKey]ScalableSessionHandler),
 		metrics:          opts.metrics,
 		description:      opts.description,
 	}
@@ -356,6 +370,7 @@ func (c *connection) doHandshake() bool {
 			cmd.Error.GetMessage())
 		return false
 	}
+	c.setBrokerFeatureFlags(cmd.Connected.GetFeatureFlags())
 	if cmd.Connected.MaxMessageSize != nil && *cmd.Connected.MaxMessageSize > 0 {
 		c.log.Debug("Got MaxMessageSize from handshake response:", *cmd.Connected.MaxMessageSize)
 		c.maxMessageSize = *cmd.Connected.MaxMessageSize
@@ -658,9 +673,10 @@ func (c *connection) receivedCommand(cmd *pb.BaseCommand, headersAndPayload Buff
 		c.handleResponse(cmd.EndTxnResponse.GetRequestId(), cmd)
 	case pb.BaseCommand_ACTIVE_CONSUMER_CHANGE:
 		c.handleActiveConsumerChange(cmd.GetActiveConsumerChange())
-
 	case pb.BaseCommand_REACHED_END_OF_TOPIC:
 		c.handleReachedEndOfTopic(cmd.GetReachedEndOfTopic())
+	case pb.BaseCommand_SCALABLE_TOPIC_UPDATE:
+		c.handleScalableTopicUpdate(cmd)
 
 	default:
 		c.log.Errorf("Received invalid command type: %s", cmd.Type)
@@ -1112,6 +1128,7 @@ func (c *connection) ResetLastActive() {
 
 func (c *connection) isIdle() bool {
 	return len(c.listeners) == 0 &&
+		len(c.scalableSessions) == 0 &&
 		len(c.consumerHandlers) == 0 &&
 		len(c.incomingRequestsCh) == 0 &&
 		len(c.writeRequestsCh) == 0
@@ -1141,7 +1158,7 @@ func (c *connection) WaitForClose() <-chan struct{} {
 // This also triggers callbacks to the ConnectionClosed listeners.
 func (c *connection) Close() {
 	c.closeOnce.Do(func() {
-		listeners, consumerHandlers, cnx := c.closeAndEmptyObservers()
+		listeners, consumerHandlers, scalableSessions, cnx := c.closeAndEmptyObservers()
 
 		if cnx != nil {
 			_ = cnx.Close()
@@ -1159,11 +1176,18 @@ func (c *connection) Close() {
 			handler.ConnectionClosed(c, nil)
 		}
 
+		// notify scalable-topic sessions connection closed
+		for _, h := range scalableSessions {
+			h.ScalableSessionClosed()
+		}
+
 		c.metrics.ConnectionsClosed.Inc()
 	})
 }
 
-func (c *connection) closeAndEmptyObservers() ([]ConnectionListener, []ConsumerHandler, net.Conn) {
+func (c *connection) closeAndEmptyObservers() (
+	[]ConnectionListener, []ConsumerHandler, []ScalableSessionHandler, net.Conn,
+) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -1179,7 +1203,13 @@ func (c *connection) closeAndEmptyObservers() ([]ConnectionListener, []ConsumerH
 		handlers = append(handlers, handler)
 	}
 
-	return listeners, handlers, c.cnx
+	sessions := make([]ScalableSessionHandler, 0, len(c.scalableSessions))
+	for _, h := range c.scalableSessions {
+		sessions = append(sessions, h)
+	}
+	c.scalableSessions = make(map[scalableKey]ScalableSessionHandler)
+
+	return listeners, handlers, sessions, c.cnx
 }
 
 func (c *connection) getState() connectionState {

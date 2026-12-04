@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/backoff"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 // ConsumerMessage represents a pair of a Consumer and Message.
@@ -316,6 +317,9 @@ type ConsumerOptions struct {
 
 	// startMessageID specifies the message id to start from. Currently, it's only used for the reader internally.
 	startMessageID *trackingMessageID
+
+	// segment is set by the V5 client to subscribe to a single scalable-topic segment.
+	segment *v5bridge.SegmentConsumerOptions
 }
 
 // This error is returned when `AckIDList` failed and `AckWithResponse` is true.

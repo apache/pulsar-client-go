@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/url"
 	"sync"
@@ -29,9 +30,11 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -952,6 +955,52 @@ func (m *grabConnMockPool) GetConnection(_ *url.URL, _ *url.URL, _ int32) (inter
 		return nil, m.err
 	}
 	return m.cnx, nil
+}
+
+func TestMessageSequenceIDFromMetadata(t *testing.T) {
+	pc := partitionConsumer{
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 1),
+		compressionProviders: sync.Map{},
+		options:              &partitionConsumerOpts{},
+		metrics:              newTestMetrics(),
+		decryptor:            crypto.NewNoopDecryptor(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: &pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	metaBytes, err := proto.Marshal(&pb.MessageMetadata{
+		ProducerName: proto.String("p"),
+		SequenceId:   proto.Uint64(42),
+		PublishTime:  proto.Uint64(1),
+	})
+	require.NoError(t, err)
+	// [MAGIC][CHECKSUM][METADATA_SIZE][METADATA][PAYLOAD]
+	body := binary.BigEndian.AppendUint32(nil, uint32(len(metaBytes)))
+	body = append(body, metaBytes...)
+	body = append(body, []byte("hello")...)
+	frame := binary.BigEndian.AppendUint16(nil, 0x0e01)
+	frame = binary.BigEndian.AppendUint32(frame, internal.Crc32cCheckSum(body))
+	frame = append(frame, body...)
+
+	cmd := &pb.CommandMessage{
+		MessageId: &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+	}
+	require.NoError(t, pc.MessageReceived(cmd, internal.NewBufferWrapper(frame)))
+
+	messages := <-pc.queueCh
+	require.Len(t, messages, 1)
+	seq, ok := v5bridge.MessageSequenceID(messages[0])
+	assert.True(t, ok)
+	assert.Equal(t, int64(42), seq)
+}
+
+func TestMessageSequenceIDForeignValue(t *testing.T) {
+	seq, ok := v5bridge.MessageSequenceID("x")
+	assert.False(t, ok)
+	assert.Equal(t, int64(0), seq)
 }
 
 type closeRecordingConnection struct {

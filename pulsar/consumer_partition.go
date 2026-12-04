@@ -1618,6 +1618,10 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				brokerPublishTime:   brokerPublishTime,
 				conn:                pc._getConn(),
 				isNullValue:         isNullValue,
+				sequenceID:          int64(smm.GetSequenceId()),
+			}
+			if smm.SequenceId == nil {
+				msg.sequenceID = int64(msgMeta.GetSequenceId())
 			}
 		} else {
 			msg = &message{
@@ -1640,6 +1644,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				brokerPublishTime:   brokerPublishTime,
 				conn:                pc._getConn(),
 				isNullValue:         isNullValue,
+				sequenceID:          int64(msgMeta.GetSequenceId()),
 			}
 		}
 

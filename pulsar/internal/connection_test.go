@@ -275,6 +275,68 @@ func TestRecoverPanicOnAlreadyClosedConnection(t *testing.T) {
 	assert.True(t, c.closed())
 }
 
+type fakeScalableHandler struct {
+	commands atomic.Int32
+	closed   atomic.Int32
+}
+
+func (h *fakeScalableHandler) HandleScalableCommand(_ *pb.BaseCommand) { h.commands.Add(1) }
+func (h *fakeScalableHandler) ScalableSessionClosed()                  { h.closed.Add(1) }
+
+func TestConnectionStoresBrokerFeatureFlags(t *testing.T) {
+	c := newTestConnection()
+	assert.False(t, c.SupportsScalableTopics())
+	c.setBrokerFeatureFlags(&pb.FeatureFlags{SupportsScalableTopics: proto.Bool(true)})
+	assert.True(t, c.SupportsScalableTopics())
+	assert.False(t, c.SupportsTCMetadataDiscovery())
+}
+
+func TestConnectionDispatchesScalableTopicUpdate(t *testing.T) {
+	c := newTestConnection()
+	h := &fakeScalableHandler{}
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionDagWatch, 7, h))
+	assert.Error(t, c.RegisterScalableSession(ScalableSessionDagWatch, 7, h))
+
+	send := func(id uint64) {
+		c.receivedCommand(&pb.BaseCommand{
+			Type:                pb.BaseCommand_SCALABLE_TOPIC_UPDATE.Enum(),
+			ScalableTopicUpdate: &pb.CommandScalableTopicUpdate{SessionId: proto.Uint64(id)},
+		}, nil)
+	}
+	send(7)
+	assert.Equal(t, int32(1), h.commands.Load())
+	send(8)
+	assert.Equal(t, int32(1), h.commands.Load())
+	assert.False(t, c.closed())
+
+	c.UnregisterScalableSession(ScalableSessionDagWatch, 7)
+	send(7)
+	assert.Equal(t, int32(1), h.commands.Load())
+}
+
+func TestConnectionNotifiesScalableSessionsOnClose(t *testing.T) {
+	c := newTestConnection()
+	h := &fakeScalableHandler{}
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionDagWatch, 7, h))
+	c.Close()
+	c.Close()
+	assert.Equal(t, int32(1), h.closed.Load())
+	assert.Error(t, c.RegisterScalableSession(ScalableSessionDagWatch, 9, h))
+}
+
+func TestConnectionScalableSessionKeepsConnectionNonIdle(t *testing.T) {
+	c := newTestConnection()
+	h := &fakeScalableHandler{}
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionDagWatch, 7, h))
+	c.lastActive = time.Now().Add(-time.Hour)
+	assert.False(t, c.CheckIdle(time.Minute))
+
+	// the non-idle check above refreshed lastActive; age it again
+	c.UnregisterScalableSession(ScalableSessionDagWatch, 7)
+	c.lastActive = time.Now().Add(-time.Hour)
+	assert.True(t, c.CheckIdle(time.Minute))
+}
+
 // recordingConsumerHandler counts the consumer notifications a connection delivers.
 type recordingConsumerHandler struct {
 	reachedEndOfTopic atomic.Int32

@@ -198,6 +198,44 @@ func TestGetTopicRestPath(t *testing.T) {
 	assert.Equal(t, "persistent/my-tenant/my-cluster/my-ns/my-topic", GetTopicRestPath(topic))
 }
 
+func TestParseScalableTopicNames(t *testing.T) {
+	tests := []struct {
+		input, domain, namespace, topic string
+	}{
+		{"topic://public/default/orders", "topic", "public/default", "orders"},
+		{"segment://public/default/orders/0000-7fff-1", "segment", "public/default", "orders/0000-7fff-1"},
+		{"segment://t/ns/a-partition-1/0000-ffff-0", "segment", "t/ns", "a-partition-1/0000-ffff-0"},
+	}
+	for _, tc := range tests {
+		tn, err := ParseTopicName(tc.input)
+		assert.NoError(t, err, tc.input)
+		if err != nil {
+			continue
+		}
+		assert.Equal(t, tc.domain, tn.Domain)
+		assert.Equal(t, tc.namespace, tn.Namespace)
+		assert.Equal(t, tc.topic, tn.Topic)
+		assert.Equal(t, tc.input, tn.Name)
+		assert.Equal(t, -1, tn.Partition)
+	}
+	for _, bad := range []string{"topic://t/ns/a/b", "topic://t", "segment://t/ns/a"} {
+		_, err := ParseTopicName(bad)
+		assert.Error(t, err, bad)
+	}
+}
+
+func TestIsScalableDomain(t *testing.T) {
+	for in, want := range map[string]bool{
+		"topic://public/default/x":         true,
+		"segment://public/default/x/0-1-2": true,
+		"persistent://public/default/x":    false,
+	} {
+		tn, err := ParseTopicName(in)
+		assert.NoError(t, err)
+		assert.Equal(t, want, IsScalableDomain(tn), in)
+	}
+}
+
 func TestIsPartitionTopicName(t *testing.T) {
 	tests := []struct {
 		topic    string

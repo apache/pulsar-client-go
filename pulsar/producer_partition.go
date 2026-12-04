@@ -328,7 +328,7 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 		Schema:                   pbSchema,
 		Epoch:                    proto.Uint64(atomic.LoadUint64(&p.epoch)),
 		UserProvidedProducerName: proto.Bool(p.userProvidedProducerName),
-		ProducerAccessMode:       toProtoProducerAccessMode(p.options.ProducerAccessMode).Enum(),
+		ProducerAccessMode:       producerAccessModeFor(p.options).Enum(),
 		InitialSubscriptionName:  proto.String(p.options.initialSubscriptionName),
 	}
 
@@ -390,6 +390,12 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 	}
 
 	if p.sequenceIDGenerator == nil {
+		p.sequenceIDGenerator = initialSequenceIDGenerator(p.options)
+		if p.sequenceIDGenerator != nil {
+			atomic.StoreInt64(&p.lastSequenceID, *p.options.segment.InitialSequenceID)
+		}
+	}
+	if p.sequenceIDGenerator == nil {
 		nextSequenceID := uint64(res.Response.ProducerSuccess.GetLastSequenceId() + 1)
 		p.sequenceIDGenerator = &nextSequenceID
 	}
@@ -401,9 +407,15 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 	}
 
 	if !p.options.DisableBatching && p.batchBuilder == nil {
-		provider, err := GetBatcherBuilderProvider(p.options.BatcherBuilderType)
-		if err != nil {
-			return err
+		var provider internal.BatcherBuilderProvider
+		var err error
+		if p.options.segment != nil {
+			provider = internal.NewEntryBucketBatcherBuilderProvider(p.options.segment.EntryBucketSplits)
+		} else {
+			provider, err = GetBatcherBuilderProvider(p.options.BatcherBuilderType)
+			if err != nil {
+				return err
+			}
 		}
 		maxMessageSize := uint32(p._getConn().GetMaxMessageSize())
 		p.batchBuilder, err = provider(p.options.BatchingMaxMessages, p.options.BatchingMaxSize,
@@ -2236,10 +2248,13 @@ func (sr *sendRequest) releasePermits() {
 	}
 }
 
-// releaseMemory returns the client memory reserved by sr, if it still holds it.
+// releaseMemory returns the client memory reserved by sr, if it still holds it. A producer whose
+// memory is admitted upstream reserved none (see reserveMem), so only the gauge is updated.
 func (sr *sendRequest) releaseMemory() {
 	if sr.memLimit != nil {
-		sr.memLimit.ReleaseMemory(sr.reservedMem)
+		if !sr.producer.memoryAdmittedUpstream() {
+			sr.memLimit.ReleaseMemory(sr.reservedMem)
+		}
 		sr.producer.metrics.BytesPending.Sub(float64(sr.reservedMem))
 		sr.memLimit = nil
 	}
@@ -2248,6 +2263,10 @@ func (sr *sendRequest) releaseMemory() {
 func (p *partitionProducer) blockIfQueueFull() bool {
 	// DisableBlockIfQueueFull == false means enable block
 	return !p.options.DisableBlockIfQueueFull
+}
+
+func (p *partitionProducer) memoryAdmittedUpstream() bool {
+	return p.options.segment != nil && p.options.segment.MemoryAdmittedUpstream
 }
 
 // contextExpiredError is returned when the send context ends while a send waits for resources.
@@ -2297,11 +2316,15 @@ func (p *partitionProducer) reserveMem(sr *sendRequest) error {
 		requiredMem = int64(sr.compressedSize)
 	}
 
-	if p.blockIfQueueFull() {
+	switch {
+	case p.memoryAdmittedUpstream():
+		// The caller admitted the memory of the message and holds it until the send completes: the
+		// producer neither reserves nor releases it (see sendRequest.releaseMemory), and only counts it.
+	case p.blockIfQueueFull():
 		if !p.client.memLimit.ReserveMemory(sr.ctx, requiredMem) {
 			return contextExpiredError(sr.ctx)
 		}
-	} else {
+	default:
 		if !p.client.memLimit.TryReserveMemory(requiredMem) {
 			return ErrMemoryBufferIsFull
 		}
@@ -2380,6 +2403,23 @@ func (c *chunkRecorder) setFirstChunkID(msgID *messageID) {
 
 func (c *chunkRecorder) setLastChunkID(msgID *messageID) {
 	c.chunkedMsgID.messageID = msgID
+}
+
+func producerAccessModeFor(o *ProducerOptions) pb.ProducerAccessMode {
+	if o.segment != nil {
+		return o.segment.AccessMode
+	}
+	return toProtoProducerAccessMode(o.ProducerAccessMode)
+}
+
+// initialSequenceIDGenerator returns the sequence id generator for a segment producer
+// with an explicit initial sequence id, or nil when unset.
+func initialSequenceIDGenerator(o *ProducerOptions) *uint64 {
+	if o.segment == nil || o.segment.InitialSequenceID == nil {
+		return nil
+	}
+	next := uint64(*o.segment.InitialSequenceID + 1)
+	return &next
 }
 
 func toProtoProducerAccessMode(accessMode ProducerAccessMode) pb.ProducerAccessMode {

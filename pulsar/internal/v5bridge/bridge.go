@@ -1,0 +1,68 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+// Package v5bridge lets the V5 client package reuse v4 internals without
+// adding anything to the v4 public API. It must not import package pulsar,
+// so the v4 types are passed as `any` and registered by package pulsar.
+package v5bridge
+
+import (
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar/internal"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+)
+
+// ClientInternals exposes the internals of a v4 client.
+type ClientInternals struct {
+	CnxPool          internal.ConnectionPool
+	RPCClient        internal.RPCClient
+	LookupService    internal.LookupService
+	MemLimit         internal.MemoryLimitController
+	Logger           log.Logger
+	OperationTimeout time.Duration
+}
+
+// SegmentProducerOptions customizes a v4 producer that publishes to one segment.
+type SegmentProducerOptions struct {
+	// AccessMode overrides ProducerOptions.ProducerAccessMode.
+	AccessMode pb.ProducerAccessMode
+	// InitialSequenceID, when set, makes the first message use InitialSequenceID+1.
+	InitialSequenceID *int64
+	// EntryBucketSplits are the bucket boundaries when batching; nil means one bucket.
+	EntryBucketSplits []uint32
+	// MemoryAdmittedUpstream means the caller admitted the memory of each message and holds it
+	// until the send completes, so the segment producer neither reserves nor releases client
+	// memory, and never blocks on it. The caller must also release the memory of a send that the
+	// producer never calls back, as when the producer closes itself and drops its batched
+	// messages. The pending-message semaphore still applies, so callers must not call SendAsync
+	// from a send callback or connection goroutine.
+	MemoryAdmittedUpstream bool
+}
+
+// SegmentConsumerOptions customizes a v4 consumer that subscribes to one segment.
+type SegmentConsumerOptions struct{} // later plans add fields
+
+// Hooks registered by package pulsar.
+var (
+	ClientInternalsOf func(client any) (*ClientInternals, bool)
+	// CreateSegmentProducer takes a pulsar.ProducerOptions and returns a pulsar.Producer.
+	CreateSegmentProducer func(client any, options any, seg SegmentProducerOptions) (any, error)
+	SubscribeSegment      func(client any, options any, seg SegmentConsumerOptions) (any, error)
+	MessageSequenceID     func(msg any) (int64, bool)
+)
