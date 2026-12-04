@@ -100,6 +100,25 @@ func TestSchemaRoundTrip(t *testing.T) {
 	})
 }
 
+// TestBytesSchemaEncodeCopies covers the payload that BytesSchema encodes: it is a copy, which the
+// caller's later writes to its slice do not change; nil stays nil.
+func TestBytesSchemaEncodeCopies(t *testing.T) {
+	s := BytesSchema()
+	v := []byte{1, 2, 3}
+	b, err := s.encode(v)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{1, 2, 3}, b)
+	v[0] = 9
+	assert.Equal(t, []byte{1, 2, 3}, b, "the payload does not share the caller's array")
+
+	b, err = s.encode(nil)
+	require.NoError(t, err)
+	assert.Nil(t, b)
+	b, err = s.encode([]byte{})
+	require.NoError(t, err)
+	assert.Equal(t, []byte{}, b, "an empty value stays empty, not nil")
+}
+
 const schemaTestProtoDef = "{\"type\":\"record\",\"name\":\"Example\",\"namespace\":\"test\"," +
 	"\"fields\":[{\"name\":\"num\",\"type\":\"int\"},{\"name\":\"msf\",\"type\":\"string\"}]}"
 

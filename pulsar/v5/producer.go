@@ -136,9 +136,9 @@ type ProducerOptions struct {
 	Properties map[string]string
 }
 
-// ProducerMessage is a message to publish. A send may read the message until it completes, so the
-// caller must not modify it, including a []byte Value, which is not copied, until then: until the
-// SendAsync callback runs, or until Send returns with the outcome.
+// ProducerMessage is a message to publish. Send and SendAsync take what they need from the message
+// before they return, and copy it, including a []byte Value, so the caller may modify or reuse the
+// message as soon as the call returns, even while the send is still pending.
 type ProducerMessage[T any] struct {
 	// Value is encoded with the producer's schema.
 	Value T
@@ -290,7 +290,8 @@ func startWatch(ctx context.Context, w *dagWatch, timeout time.Duration) (*segme
 
 // Send publishes m and waits until the broker acknowledges it, or until ctx ends. It returns the
 // id of the published message. If ctx ends first, Send returns ctx's error, and the send goes on:
-// the message may still be published.
+// the message may still be published. The send has its own copy of m, so the caller may reuse m,
+// including a []byte Value, once Send returns.
 func (p *Producer[T]) Send(ctx context.Context, m *ProducerMessage[T]) (MessageID, error) {
 	type result struct {
 		id  MessageID
@@ -316,9 +317,10 @@ func (p *Producer[T]) Send(ctx context.Context, m *ProducerMessage[T]) (MessageI
 // client goroutine otherwise, so it must not block. In particular cb must not call Flush or Close
 // on the producer: both wait until the callbacks of the sends issued before them have returned,
 // cb included, so Flush would block until its ctx ends and Close for the operation timeout. The
-// caller must not modify m, including a []byte Value, until cb runs. ctx bounds only the call
-// itself, which blocks while the client's memory buffer is full, unless DisableBlockIfQueueFull is
-// set; once SendAsync returns, the send's lifetime is bounded by SendTimeout.
+// send has its own copy of m, so the caller may reuse m, including a []byte Value, once SendAsync
+// returns; cb gets m back. ctx bounds only the call itself, which blocks while the client's memory
+// buffer is full, unless DisableBlockIfQueueFull is set; once SendAsync returns, the send's
+// lifetime is bounded by SendTimeout.
 func (p *Producer[T]) SendAsync(ctx context.Context, m *ProducerMessage[T],
 	cb func(MessageID, *ProducerMessage[T], error)) {
 	p.sendAsync(ctx, m, false, cb)
@@ -470,8 +472,9 @@ func segmentProperties(user map[string]string, legacy bool) map[string]string {
 }
 
 // toV4Message encodes the value of m with s and returns m as a v4 message. v4 reads the message
-// on its own goroutine after SendAsync returns, so the message copies the properties, the
-// sequence id and the replication clusters, which the caller may reuse; nil stays nil.
+// on its own goroutine after SendAsync returns, so the message shares nothing that the caller may
+// reuse: every schema encodes the value into a new payload (BytesSchema copies it), and the message
+// copies the properties, the sequence id and the replication clusters; nil stays nil.
 func toV4Message[T any](s *Schema[T], m *ProducerMessage[T]) (*pulsar.ProducerMessage, error) {
 	payload, err := s.encode(m.Value)
 	if err != nil {

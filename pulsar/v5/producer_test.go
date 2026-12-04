@@ -263,6 +263,13 @@ func TestToV4MessageCopiesCallerState(t *testing.T) {
 // producers are the fakes of fs. Its client and DAG watch are never connected.
 func newFakeProducer(t *testing.T, fs *fakeSenders, operationTimeout time.Duration) *Producer[string] {
 	t.Helper()
+	return newFakeProducerOf(t, fs, StringSchema(), operationTimeout)
+}
+
+// newFakeProducerOf is newFakeProducer for values of type T, encoded with s.
+func newFakeProducerOf[T any](t *testing.T, fs *fakeSenders, s *Schema[T],
+	operationTimeout time.Duration) *Producer[T] {
+	t.Helper()
 	nop := log.DefaultNopLogger()
 	c := &Client{
 		internals: &v5bridge.ClientInternals{
@@ -272,13 +279,39 @@ func newFakeProducer(t *testing.T, fs *fakeSenders, operationTimeout time.Durati
 		},
 		children: make(map[child]struct{}),
 	}
-	p := &Producer[string]{client: c, schema: StringSchema(), initialSequenceID: -1, log: nop}
+	p := &Producer[T]{client: c, schema: s, initialSequenceID: -1, log: nop}
 	p.dispatch = newDispatcher(&p.router, fs.create, producerDispatcherConfig(p.opts, operationTimeout, nop))
 	p.watch = newDagWatch(dagWatchDeps{logger: nop}, "topic://public/default/t", true, p.dispatch.applyLayout)
 	p.dispatch.applyLayout(dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
 	require.NoError(t, c.addChild(p))
 	t.Cleanup(func() { _ = p.Close() })
 	return p
+}
+
+// TestProducerSendCopiesBytesValue covers a []byte value that the caller reuses once Send has
+// returned because its ctx ended, while a segment producer still has the message: the message
+// keeps the bytes it was sent with.
+func TestProducerSendCopiesBytesValue(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) { f.hold = true }
+	p := newFakeProducerOf(t, fs, BytesSchema(), time.Second)
+
+	buf := []byte("original")
+	ctx, cancel := context.WithCancel(context.Background())
+	sent := make(chan error, 1)
+	go func() {
+		_, err := p.Send(ctx, &ProducerMessage[[]byte]{Value: buf})
+		sent <- err
+	}()
+	require.Eventually(t, func() bool { return fs.get(1) != nil && fs.get(1).heldCount() == 1 },
+		5*time.Second, time.Millisecond, "the segment producer has the message")
+	cancel()
+	require.ErrorIs(t, <-sent, context.Canceled)
+
+	copy(buf, "reused!!") // the caller may reuse the buffer once Send has returned
+	assert.Equal(t, []string{"original"}, fs.get(1).heldPayloads(),
+		"the message that the segment producer has keeps the bytes it was sent with")
+	fs.get(1).completeHeld()
 }
 
 func TestProducerSendFlushesItsSegment(t *testing.T) {

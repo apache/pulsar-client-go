@@ -180,6 +180,17 @@ func (f *fakeSender) heldCount() int {
 	return len(f.held)
 }
 
+// heldPayloads returns the payloads of the held sends as they are now, in handoff order.
+func (f *fakeSender) heldPayloads() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	payloads := make([]string, len(f.held))
+	for i, s := range f.held {
+		payloads[i] = string(s.msg.Payload)
+	}
+	return payloads
+}
+
 func (f *fakeSender) sentPayloads() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

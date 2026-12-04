@@ -18,6 +18,7 @@
 package pulsarv5
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -63,12 +64,15 @@ func newReflectSchema[T any](v4 pulsar.Schema) *Schema[T] {
 	}
 }
 
-// BytesSchema passes payloads through unchanged. Like Java's Schema.BYTES, it sends no schema info
-// to the broker, so it is not checked against the schema registered on the topic.
+// BytesSchema passes payloads through unchanged. A value to publish is copied, so the caller may
+// reuse its slice as soon as Send or SendAsync returns. Like Java's Schema.BYTES, it sends no
+// schema info to the broker, so it is not checked against the schema registered on the topic.
 func BytesSchema() *Schema[[]byte] {
 	return &Schema[[]byte]{
-		v4:    pulsar.NewBytesSchema(nil),
-		encFn: func(v []byte) ([]byte, error) { return v, nil },
+		v4: pulsar.NewBytesSchema(nil),
+		// A send can outlive the call that made it, when its ctx ends or it times out while a
+		// segment producer still has it, so the payload must not share the caller's array.
+		encFn: func(v []byte) ([]byte, error) { return bytes.Clone(v), nil },
 		decFn: func(b []byte) ([]byte, error) { return b, nil },
 	}
 }
