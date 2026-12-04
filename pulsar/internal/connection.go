@@ -78,8 +78,8 @@ type ConnectionListener interface {
 
 // Connection is a interface of client cnx.
 type Connection interface {
-	SendRequest(requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error))
-	SendRequestNoWait(req *pb.BaseCommand) error
+	SendRequest(ctx context.Context, requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error))
+	SendRequestNoWait(ctx context.Context, req *pb.BaseCommand) error
 	CloseRequest(requestID uint64, err error)
 	WriteData(ctx context.Context, data Buffer)
 	RegisterListener(id uint64, listener ConnectionListener) error
@@ -690,8 +690,12 @@ func (c *connection) registerIncomingRequest() bool {
 	return true
 }
 
-func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
+func (c *connection) SendRequest(ctx context.Context, requestID uint64, req *pb.BaseCommand,
 	callback func(command *pb.BaseCommand, err error)) {
+	if err := context.Cause(ctx); err != nil {
+		callback(nil, err)
+		return
+	}
 	if !c.registerIncomingRequest() {
 		callback(req, ErrConnectionClosed)
 		return
@@ -701,7 +705,8 @@ func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
 	select {
 	case <-c.closeCh:
 		callback(req, ErrConnectionClosed)
-
+	case <-ctx.Done():
+		callback(nil, context.Cause(ctx))
 	case c.incomingRequestsCh <- &request{
 		id:       &requestID,
 		cmd:      req,
@@ -710,7 +715,10 @@ func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
 	}
 }
 
-func (c *connection) SendRequestNoWait(req *pb.BaseCommand) error {
+func (c *connection) SendRequestNoWait(ctx context.Context, req *pb.BaseCommand) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if !c.registerIncomingRequest() {
 		return ErrConnectionClosed
 	}
@@ -719,7 +727,8 @@ func (c *connection) SendRequestNoWait(req *pb.BaseCommand) error {
 	select {
 	case <-c.closeCh:
 		return ErrConnectionClosed
-
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	case c.incomingRequestsCh <- &request{
 		id:       nil,
 		cmd:      req,

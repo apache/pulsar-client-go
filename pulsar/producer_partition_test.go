@@ -265,7 +265,7 @@ type closeTestRPC struct {
 
 func (*closeTestRPC) NewRequestID() uint64 { return 1 }
 
-func (r *closeTestRPC) RequestOnCnx(_ internal.Connection, _ uint64, cmd pb.BaseCommand_Type,
+func (r *closeTestRPC) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64, cmd pb.BaseCommand_Type,
 	_ proto.Message) (*internal.RPCResult, error) {
 	if cmd == pb.BaseCommand_CLOSE_PRODUCER && r.closeEntered != nil {
 		close(r.closeEntered)

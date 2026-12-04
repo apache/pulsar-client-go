@@ -325,10 +325,10 @@ func runMultiTopicAckIDList(t *testing.T, regex bool) {
 type dummyConnection struct {
 }
 
-func (dummyConnection) SendRequest(_ uint64, _ *pb.BaseCommand, _ func(*pb.BaseCommand, error)) {
+func (dummyConnection) SendRequest(_ context.Context, _ uint64, _ *pb.BaseCommand, _ func(*pb.BaseCommand, error)) {
 }
 
-func (dummyConnection) SendRequestNoWait(_ *pb.BaseCommand) error {
+func (dummyConnection) SendRequestNoWait(_ context.Context, _ *pb.BaseCommand) error {
 	return nil
 }
 

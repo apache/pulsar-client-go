@@ -3179,8 +3179,10 @@ func (m *mockConn) WriteData(_ context.Context, buffer internal.Buffer) {
 	m.l.Unlock()
 }
 
-func (m *mockConn) SendRequest(requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error)) {
-	m.realConn.SendRequest(requestID, req, callback)
+func (m *mockConn) SendRequest(
+	ctx context.Context, requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error),
+) {
+	m.realConn.SendRequest(ctx, requestID, req, callback)
 }
 
 func (m *mockConn) CloseRequest(requestID uint64, err error) {
@@ -3357,7 +3359,7 @@ type mockRPCClient struct {
 	internal.RPCClient
 }
 
-func (m *mockRPCClient) RequestOnCnx(_ internal.Connection, _ uint64, _ pb.BaseCommand_Type,
+func (m *mockRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64, _ pb.BaseCommand_Type,
 	_ proto.Message) (*internal.RPCResult, error) {
 	return nil, fmt.Errorf("expected error")
 }
