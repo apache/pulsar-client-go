@@ -133,6 +133,11 @@ func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
 		return nil, newError(InvalidConfiguration, "NackPrecisionBit cannot be negative")
 	}
 
+	// The fixed delay is only used when no NackBackoffPolicy is set.
+	if options.NackBackoffPolicy == nil && options.NackRedeliveryDelay < 0 {
+		return nil, newError(InvalidConfiguration, "NackRedeliveryDelay cannot be negative")
+	}
+
 	// did the user pass in a message channel?
 	messageCh := options.MessageChannel
 	if options.MessageChannel == nil {
@@ -671,6 +676,7 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 		reconsumeTimes++
 	} else {
 		props[SysPropertyRealTopic] = msg.Topic()
+		// the legacy key is still written for older readers; see SysPropertyOriginMessageID
 		props[SysPropertyOriginMessageID] = msgID.messageID.String()
 		props[PropertyOriginMessageID] = msgID.messageID.String()
 	}
@@ -820,6 +826,9 @@ func (c *consumer) SeekByTime(time time.Time) error {
 
 func findPartitionConsumer(consumers []*partitionConsumer, msgID MessageID) (*partitionConsumer, error) {
 	partition := int(msgID.PartitionIdx())
+	if len(consumers) == 1 && consumers[0].isNonPartitionedTopicMessageID(msgID) {
+		return consumers[0], nil
+	}
 	if partition < 0 || partition >= len(consumers) {
 		return nil, fmt.Errorf("invalid partition index %d expected a partition between [0-%d]",
 			partition, len(consumers)-1)

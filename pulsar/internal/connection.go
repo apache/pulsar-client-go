@@ -103,6 +103,10 @@ type ConsumerHandler interface {
 
 	// SetRedirectedClusterURI set the redirected cluster URI for lookups
 	SetRedirectedClusterURI(redirectedClusterURI string)
+
+	// ReachedEndOfTopic is called when the broker reports that the consumer has
+	// consumed every message of a terminated topic.
+	ReachedEndOfTopic()
 }
 
 type connectionState int32
@@ -665,6 +669,9 @@ func (c *connection) receivedCommand(cmd *pb.BaseCommand, headersAndPayload Buff
 	case pb.BaseCommand_ACTIVE_CONSUMER_CHANGE:
 		c.handleActiveConsumerChange(cmd.GetActiveConsumerChange())
 
+	case pb.BaseCommand_REACHED_END_OF_TOPIC:
+		c.handleReachedEndOfTopic(cmd.GetReachedEndOfTopic())
+
 	default:
 		c.log.Errorf("Received invalid command type: %s", cmd.Type)
 		c.Close()
@@ -999,9 +1006,11 @@ func (c *connection) handleCloseConsumer(closeConsumer *pb.CommandCloseConsumer)
 	consumerID := closeConsumer.GetConsumerId()
 	c.log.Infof("Broker notification of Closed consumer: %d", consumerID)
 
-	if consumer, ok := c.consumerHandler(consumerID); ok {
+	// Remove the handler before notifying: ConnectionClosed only queues the
+	// reconnect, and the consumer registers its new handler before SUBSCRIBE
+	// returns. A delete afterwards can catch the new handler.
+	if consumer, ok := c.takeConsumerHandler(consumerID); ok {
 		consumer.ConnectionClosed(c, closeConsumer)
-		c.DeleteConsumeHandler(consumerID)
 	} else {
 		c.log.WithField("consumerID", consumerID).Warnf("Consumer with ID not found while closing consumer")
 	}
@@ -1014,6 +1023,15 @@ func (c *connection) handleActiveConsumerChange(consumerChange *pb.CommandActive
 		consumer.ActiveConsumerChanged(isActive)
 	} else {
 		c.log.WithField("consumerID", consumerID).Warnf("Consumer not found while active consumer change")
+	}
+}
+
+func (c *connection) handleReachedEndOfTopic(reachedEndOfTopic *pb.CommandReachedEndOfTopic) {
+	consumerID := reachedEndOfTopic.GetConsumerId()
+	if consumer, ok := c.consumerHandler(consumerID); ok {
+		consumer.ReachedEndOfTopic()
+	} else {
+		c.log.WithField("consumerID", consumerID).Warn("Consumer not found while reaching end of topic")
 	}
 }
 
@@ -1262,6 +1280,17 @@ func (c *connection) DeleteConsumeHandler(id uint64) {
 	defer c.mu.Unlock()
 
 	delete(c.consumerHandlers, id)
+}
+
+func (c *connection) takeConsumerHandler(id uint64) (ConsumerHandler, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	handler, ok := c.consumerHandlers[id]
+	if ok {
+		delete(c.consumerHandlers, id)
+	}
+	return handler, ok
 }
 
 func (c *connection) consumerHandler(id uint64) (ConsumerHandler, bool) {

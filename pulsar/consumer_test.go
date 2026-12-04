@@ -250,6 +250,117 @@ func TestConsumerWithInvalidPriorityLevel(t *testing.T) {
 	assert.Equal(t, err.(*Error).Result(), InvalidConfiguration)
 }
 
+func TestConsumerWithNegativeNackRedeliveryDelay(t *testing.T) {
+	client, err := NewClient(ClientOptions{
+		URL: lookupURL,
+	})
+	assert.Nil(t, err)
+	defer client.Close()
+
+	consumer, err := client.Subscribe(ConsumerOptions{
+		Topic:               newTopicName(),
+		SubscriptionName:    "my-sub",
+		NackRedeliveryDelay: -time.Second,
+	})
+
+	assert.Nil(t, consumer)
+	assert.NotNil(t, err)
+	assert.Equal(t, err.(*Error).Result(), InvalidConfiguration)
+}
+
+func TestConsumerWithNegativeNackRedeliveryDelayAndBackoff(t *testing.T) {
+	// With a NackBackoffPolicy the fixed NackRedeliveryDelay is unused, so a negative
+	// value must not be rejected.
+	client, err := NewClient(ClientOptions{
+		URL: lookupURL,
+	})
+	require.Nil(t, err)
+	defer client.Close()
+
+	t.Run("CustomPolicy", func(t *testing.T) {
+		topicName := newTopicName()
+		producer, err := client.CreateProducer(ProducerOptions{
+			Topic: topicName,
+		})
+		require.Nil(t, err)
+		defer producer.Close()
+
+		consumer, err := client.Subscribe(ConsumerOptions{
+			Topic:               topicName,
+			SubscriptionName:    "my-sub",
+			NackRedeliveryDelay: -time.Second,
+			NackBackoffPolicy:   fixedNackBackoffPolicy(100 * time.Millisecond),
+		})
+		require.Nil(t, err)
+		defer consumer.Close()
+
+		_, err = producer.Send(context.Background(), &ProducerMessage{Payload: []byte("backoff-nack")})
+		require.Nil(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		msg, err := consumer.Receive(ctx)
+		require.Nil(t, err)
+		consumer.Nack(msg)
+
+		redelivered, err := consumer.Receive(ctx)
+		require.Nil(t, err)
+		assert.Equal(t, "backoff-nack", string(redelivered.Payload()))
+		consumer.Ack(redelivered)
+	})
+
+	t.Run("DefaultPolicy", func(t *testing.T) {
+		consumer, err := client.Subscribe(ConsumerOptions{
+			Topic:                          newTopicName(),
+			SubscriptionName:               "my-sub",
+			NackRedeliveryDelay:            -time.Second,
+			EnableDefaultNackBackoffPolicy: true,
+		})
+		require.Nil(t, err)
+		consumer.Close()
+	})
+}
+
+func TestConsumerWithTinyNackRedeliveryDelay(t *testing.T) {
+	client, err := NewClient(ClientOptions{
+		URL: lookupURL,
+	})
+	assert.Nil(t, err)
+	defer client.Close()
+
+	topicName := newTopicName()
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic: topicName,
+	})
+	require.Nil(t, err)
+	defer producer.Close()
+
+	// A delay of a few nanoseconds used to panic in Subscribe.
+	consumer, err := client.Subscribe(ConsumerOptions{
+		Topic:               topicName,
+		SubscriptionName:    "my-sub",
+		NackRedeliveryDelay: time.Nanosecond,
+	})
+	require.Nil(t, err)
+	defer consumer.Close()
+
+	_, err = producer.Send(context.Background(), &ProducerMessage{Payload: []byte("tiny-nack")})
+	require.Nil(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	msg, err := consumer.Receive(ctx)
+	require.Nil(t, err)
+	consumer.Nack(msg)
+
+	redelivered, err := consumer.Receive(ctx)
+	require.Nil(t, err)
+	assert.Equal(t, "tiny-nack", string(redelivered.Payload()))
+	consumer.Ack(redelivered)
+}
+
 func TestPriorityConsumer(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,
@@ -2092,10 +2203,10 @@ func DLQWithProducerOptions(t *testing.T, prodOpt *ProducerOptions) {
 		assert.True(t, regex.MatchString(msg.ProducerName()))
 
 		// check original messageId
-		assert.NotEmpty(t, msg.Properties()[SysPropertyOriginMessageID])
-		assert.Equal(t, msgIDList[expectedMsgIdx], msg.Properties()[SysPropertyOriginMessageID])
 		assert.NotEmpty(t, msg.Properties()[PropertyOriginMessageID])
 		assert.Equal(t, msgIDList[expectedMsgIdx], msg.Properties()[PropertyOriginMessageID])
+		// the deprecated legacy key is still written for compatibility with older readers
+		assert.Equal(t, msg.Properties()[PropertyOriginMessageID], msg.Properties()[SysPropertyOriginMessageID])
 
 		// check original topic
 		assert.Contains(t, msg.Properties()[SysPropertyRealTopic], topic)
@@ -2555,6 +2666,11 @@ func TestRLQ(t *testing.T) {
 	for rlqReceived < N*(maxRedeliveries+1) {
 		msg, err := rlqConsumer.Receive(ctx)
 		assert.Nil(t, err)
+		if _, ok := msg.Properties()[SysPropertyReconsumeTimes]; ok {
+			// retry messages carry the origin id under both the standard and the legacy key
+			assert.Contains(t, msgIDList, msg.Properties()[PropertyOriginMessageID])
+			assert.Equal(t, msg.Properties()[PropertyOriginMessageID], msg.Properties()[SysPropertyOriginMessageID])
+		}
 		rlqConsumer.ReconsumeLater(msg, 1*time.Second)
 		rlqReceived++
 	}
@@ -2582,10 +2698,10 @@ func TestRLQ(t *testing.T) {
 		//	check original messageId
 		//	we create a topic with three partitions,
 		//	so that messages maybe not be received as the same order as we produced
-		assert.NotEmpty(t, msg.Properties()[SysPropertyOriginMessageID])
-		assert.Contains(t, msgIDList, msg.Properties()[SysPropertyOriginMessageID])
 		assert.NotEmpty(t, msg.Properties()[PropertyOriginMessageID])
 		assert.Contains(t, msgIDList, msg.Properties()[PropertyOriginMessageID])
+		// the deprecated legacy key is still written for compatibility with older readers
+		assert.Equal(t, msg.Properties()[PropertyOriginMessageID], msg.Properties()[SysPropertyOriginMessageID])
 
 		// check original topic
 		assert.Contains(t, msg.Properties()[SysPropertyRealTopic], topic)
@@ -6235,10 +6351,27 @@ func TestSelectConnectionForSameConsumer(t *testing.T) {
 	conn := partitionConsumerImpl._getConn()
 
 	for i := 0; i < 5; i++ {
-		assert.NoError(t, partitionConsumerImpl.grabConn(""))
+		grabConnRetryingServiceNotReady(t, partitionConsumerImpl)
 		assert.Equal(t, conn.ID(), partitionConsumerImpl._getConn().ID(),
 			"The consumer uses a different connection when reconnecting")
 	}
+}
+
+// grabConnRetryingServiceNotReady re-subscribes the partition consumer like a reconnect does.
+// A broker that already has a consumer with the same id on the connection may answer
+// ServiceNotReady instead of success: it closes the existing consumer so that the messages
+// dispatched to it are redelivered, and the client has to subscribe again. The reconnect loop
+// retries on this error, so the helper does the same. Older brokers succeed on the first attempt.
+func grabConnRetryingServiceNotReady(t *testing.T, pc *partitionConsumer) {
+	t.Helper()
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		err = pc.grabConn("")
+		if err == nil || !strings.Contains(err.Error(), "ServiceNotReady") {
+			break
+		}
+	}
+	require.NoError(t, err)
 }
 
 func TestInternalTopicSubscribeToPartitionsDoesNotBlockExistingPartitionLookup(t *testing.T) {
@@ -7152,4 +7285,269 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	// Ack paths keep rejecting IDs without a partition index.
 	assert.Error(t, c.AckID(EarliestMessageID()))
 	assert.Error(t, c.AckIDCumulative(LatestMessageID()))
+}
+
+func TestConsumerNonPersistentTopicReceiveAfterAck(t *testing.T) {
+	client, err := NewClient(ClientOptions{
+		URL: lookupURL,
+	})
+	assert.Nil(t, err)
+	defer client.Close()
+
+	topic := "non-persistent://public/default/test-np-receive-after-ack"
+
+	consumer, err := client.Subscribe(ConsumerOptions{
+		Topic:            topic,
+		SubscriptionName: "np-receive-after-ack",
+		Type:             Shared,
+	})
+	assert.Nil(t, err)
+	defer consumer.Close()
+
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic: topic,
+	})
+	assert.Nil(t, err)
+	defer producer.Close()
+
+	// Non-persistent messages all carry the placeholder MessageID (0,0); after
+	// the first ack, the remaining messages must not be treated as duplicates
+	// of it.
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		_, err = producer.Send(ctx, &ProducerMessage{
+			Payload: []byte(fmt.Sprintf("msg-%d", i)),
+		})
+		assert.Nil(t, err)
+
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		msg, err := consumer.Receive(rctx)
+		cancel()
+		if !assert.Nil(t, err, "message %d not received", i) {
+			return
+		}
+		assert.Equal(t, fmt.Sprintf("msg-%d", i), string(msg.Payload()))
+		assert.Nil(t, consumer.Ack(msg))
+	}
+}
+
+// A non-partitioned topic has a single partition consumer with index 0, but message ids from the
+// Java client carry partition index -1 for such topics. Those ids must still be routed to that consumer.
+func TestFindPartitionConsumerWithNegativeOnePartitionIndexOnSinglePartition(t *testing.T) {
+	pc := &partitionConsumer{topic: "persistent://public/default/test-topic"}
+
+	found, err := findPartitionConsumer([]*partitionConsumer{pc}, NewMessageID(1, 2, -1, -1))
+	require.NoError(t, err)
+	assert.Same(t, pc, found)
+
+	_, err = findPartitionConsumer([]*partitionConsumer{pc, {topic: "persistent://public/default/test-topic"}},
+		NewMessageID(1, 2, -1, -1))
+	assert.Error(t, err, "a negative partition index is only valid for a single partition consumer")
+}
+
+func newSinglePartitionConsumerForAckTest(t *testing.T, ackWithResponse bool) (*consumer, *partitionConsumer) {
+	t.Helper()
+	return newSinglePartitionConsumerForAckTestWithTopic(t, "persistent://public/default/test-topic", ackWithResponse)
+}
+
+func newSinglePartitionConsumerForAckTestWithTopic(t *testing.T, topic string,
+	ackWithResponse bool) (*consumer, *partitionConsumer) {
+	t.Helper()
+	pc := &partitionConsumer{
+		topic:    topic,
+		eventsCh: make(chan interface{}, 1),
+		log:      plog.DefaultNopLogger(),
+		metrics:  newTestMetrics(),
+		options:  &partitionConsumerOpts{ackWithResponse: ackWithResponse},
+	}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+	pc.nackTracker = newNegativeAcksTracker(pc, time.Hour, nil, pc.log, ptr(defaultNackPrecisionBit))
+	t.Cleanup(pc.nackTracker.Close)
+
+	c := &consumer{
+		topic:     topic,
+		messageCh: make(chan ConsumerMessage, 1),
+		options:   ConsumerOptions{AckWithResponse: ackWithResponse},
+		log:       plog.DefaultNopLogger(),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+	return c, pc
+}
+
+func TestAckIDWithNegativeOnePartitionIndexOnSinglePartition(t *testing.T) {
+	c, pc := newSinglePartitionConsumerForAckTest(t, false)
+	var acked []MessageID
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { acked = append(acked, id) }, nil, nil)
+
+	require.NoError(t, c.AckID(NewMessageID(1, 2, -1, -1)))
+	require.Len(t, acked, 1)
+	assert.Equal(t, int64(1), acked[0].LedgerID())
+	assert.Equal(t, int64(2), acked[0].EntryID())
+}
+
+func TestNackIDWithNegativeOnePartitionIndexOnSinglePartition(t *testing.T) {
+	c, pc := newSinglePartitionConsumerForAckTest(t, false)
+
+	c.NackID(NewMessageID(1, 2, -1, -1))
+	pc.nackTracker.Lock()
+	size := pc.nackTracker.negativeAcks.Size()
+	pc.nackTracker.Unlock()
+	assert.Equal(t, 1, size, "NackID must not silently drop a message id with partition index -1")
+}
+
+func TestAckIDListWithResponseAndNegativeOnePartitionIndexOnSinglePartition(t *testing.T) {
+	c, pc := newSinglePartitionConsumerForAckTest(t, true)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.AckIDList([]MessageID{NewMessageID(1, 2, -1, -1)})
+	}()
+
+	select {
+	case event := <-pc.eventsCh:
+		req, ok := event.(*ackListRequest)
+		require.True(t, ok, "expected an ack list request, got %T", event)
+		require.Len(t, req.msgIDs, 1, "the message id with partition index -1 must be acked")
+		assert.Equal(t, uint64(1), req.msgIDs[0].GetLedgerId())
+		assert.Equal(t, uint64(2), req.msgIDs[0].GetEntryId())
+		req.errCh <- nil
+	case <-time.After(3 * time.Second):
+		t.Fatal("ack list request did not reach the partition consumer")
+	}
+	require.NoError(t, <-errCh)
+}
+
+// A message id with partition index -1 does not belong to a partitioned topic, so a consumer of a
+// single partition of a partitioned topic must not accept it, even though it has partition index 0.
+func TestNegativeOnePartitionIndexRejectedOnPartitionOfPartitionedTopic(t *testing.T) {
+	const topic = "persistent://public/default/test-topic-partition-0"
+	msgID := NewMessageID(1, 2, -1, -1)
+
+	_, err := findPartitionConsumer([]*partitionConsumer{{topic: topic}}, msgID)
+	assert.Error(t, err)
+
+	c, pc := newSinglePartitionConsumerForAckTestWithTopic(t, topic, false)
+	var acked []MessageID
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { acked = append(acked, id) }, nil, nil)
+	assert.Error(t, c.AckID(msgID))
+	assert.Empty(t, acked)
+
+	c.NackID(msgID)
+	pc.nackTracker.Lock()
+	size := pc.nackTracker.negativeAcks.Size()
+	pc.nackTracker.Unlock()
+	assert.Equal(t, 0, size)
+}
+
+// A namespace or local name may contain the "-partition-" token without the topic being a partition.
+// Only a terminal "-partition-<index>" suffix names a partition, so a consumer of such a non-partitioned
+// topic must accept a message id with partition index -1.
+func TestNegativeOnePartitionIndexAcceptedOnNonPartitionedTopicWithPartitionTokenInName(t *testing.T) {
+	const topic = "persistent://public/team-partition-rollouts/orders-2026"
+	msgID := NewMessageID(1, 2, -1, -1)
+
+	pc := &partitionConsumer{topic: topic}
+	found, err := findPartitionConsumer([]*partitionConsumer{pc}, msgID)
+	require.NoError(t, err)
+	assert.Same(t, pc, found)
+
+	c, pc := newSinglePartitionConsumerForAckTestWithTopic(t, topic, false)
+	var acked []MessageID
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { acked = append(acked, id) }, nil, nil)
+	require.NoError(t, c.AckID(msgID))
+	require.Len(t, acked, 1)
+
+	c.NackID(msgID)
+	pc.nackTracker.Lock()
+	size := pc.nackTracker.negativeAcks.Size()
+	pc.nackTracker.Unlock()
+	assert.Equal(t, 1, size)
+}
+
+// The Java client parses the partition index as an int, so a "-partition-<index>" suffix beyond int32
+// range does not name a partition. A consumer of such a non-partitioned topic must accept partition index -1.
+func TestNegativeOnePartitionIndexAcceptedOnNonPartitionedTopicWithOutOfRangePartitionSuffix(t *testing.T) {
+	const topic = "persistent://public/default/orders-partition-2147483648"
+	msgID := NewMessageID(1, 2, -1, -1)
+
+	c, pc := newSinglePartitionConsumerForAckTestWithTopic(t, topic, false)
+	var acked []MessageID
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { acked = append(acked, id) }, nil, nil)
+	require.NoError(t, c.AckID(msgID))
+	require.Len(t, acked, 1)
+}
+
+func TestAckIDListWithResponseRejectsNegativeOnePartitionIndexOnPartitionOfPartitionedTopic(t *testing.T) {
+	_, pc := newSinglePartitionConsumerForAckTestWithTopic(t,
+		"persistent://public/default/test-topic-partition-0", true)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- pc.AckIDList([]MessageID{NewMessageID(1, 2, -1, -1)})
+	}()
+
+	select {
+	case event := <-pc.eventsCh:
+		req, ok := event.(*ackListRequest)
+		require.True(t, ok, "expected an ack list request, got %T", event)
+		assert.Empty(t, req.msgIDs, "a message id with partition index -1 must not be acked on a partition")
+		req.errCh <- nil
+	case <-time.After(3 * time.Second):
+		t.Fatal("ack list request did not reach the partition consumer")
+	}
+	require.NoError(t, <-errCh)
+}
+
+// The earliest and latest message ids are seek markers, not messages. They must be rejected by the
+// ack paths even when they are not the sentinel instances, e.g. after serialization.
+func TestSeekMarkersRejectedAfterSerializationOnSinglePartition(t *testing.T) {
+	for _, marker := range []MessageID{EarliestMessageID(), LatestMessageID()} {
+		msgID, err := DeserializeMessageID(marker.Serialize())
+		require.NoError(t, err)
+		require.Equal(t, int32(-1), msgID.PartitionIdx())
+
+		pc := &partitionConsumer{topic: "persistent://public/default/test-topic"}
+		_, err = findPartitionConsumer([]*partitionConsumer{pc}, msgID)
+		assert.Error(t, err, "seek marker %v must be rejected", marker)
+
+		c, _ := newSinglePartitionConsumerForAckTest(t, false)
+		assert.Error(t, c.AckID(msgID), "seek marker %v must not be acked", marker)
+
+		_, pc = newSinglePartitionConsumerForAckTest(t, true)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- pc.AckIDList([]MessageID{msgID})
+		}()
+		select {
+		case event := <-pc.eventsCh:
+			req, ok := event.(*ackListRequest)
+			require.True(t, ok, "expected an ack list request, got %T", event)
+			assert.Empty(t, req.msgIDs, "seek marker %v must not be acked", marker)
+			req.errCh <- nil
+		case <-time.After(3 * time.Second):
+			t.Fatal("ack list request did not reach the partition consumer")
+		}
+		require.NoError(t, <-errCh)
+	}
+}
+
+// Message ids serialized by the Java client for a non-partitioned topic may omit the partition field,
+// which decodes as partition index -1. They must still be acknowledged.
+func TestAckIDWithOmittedProtobufPartitionOnNonPartitionedTopic(t *testing.T) {
+	data, err := proto.Marshal(&pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(2)})
+	require.NoError(t, err)
+	msgID, err := DeserializeMessageID(data)
+	require.NoError(t, err)
+	require.Equal(t, int32(-1), msgID.PartitionIdx())
+
+	c, pc := newSinglePartitionConsumerForAckTest(t, false)
+	var acked []MessageID
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { acked = append(acked, id) }, nil, nil)
+	require.NoError(t, c.AckID(msgID))
+	require.Len(t, acked, 1)
 }

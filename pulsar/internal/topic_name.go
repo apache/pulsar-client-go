@@ -106,6 +106,12 @@ func ParseTopicName(topic string) (*TopicName, error) {
 	return tn, nil
 }
 
+// IsNonPersistentTopic reports whether the topic is in the non-persistent domain. A short topic
+// name has no domain and resolves to a persistent topic.
+func IsNonPersistentTopic(topic string) bool {
+	return strings.HasPrefix(topic, "non-persistent://")
+}
+
 func TopicNameWithoutPartitionPart(tn *TopicName) string {
 	if tn == nil {
 		return ""
@@ -118,6 +124,22 @@ func TopicNameWithoutPartitionPart(tn *TopicName) string {
 		return tn.Name[:idx]
 	}
 	return tn.Name
+}
+
+// IsPartitionTopicName reports whether topic names a partition of a partitioned topic, that is whether
+// its local name ends with a "-partition-<index>" suffix where index is a canonical non-negative decimal
+// integer within int32 range. A "-partition-" token elsewhere, e.g. in the namespace or in the middle of
+// the local name, does not make the topic a partition. This matches how the Java client derives the
+// partition index.
+func IsPartitionTopicName(topic string) bool {
+	idx := strings.LastIndex(topic, partitionedTopicSuffix)
+	if idx < 0 {
+		return false
+	}
+	suffix := topic[idx+len(partitionedTopicSuffix):]
+	// Parse as a 32-bit integer, like Java's Integer.parseInt, so an index out of int32 range is rejected.
+	partition, err := strconv.ParseInt(suffix, 10, 32)
+	return err == nil && partition >= 0 && strconv.FormatInt(partition, 10) == suffix
 }
 
 func getPartitionIndex(topic string) (int, error) {
