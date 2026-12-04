@@ -787,13 +787,15 @@ func TestDispatcherTimedOutSendHoldsMemoryUntilProducerAnswers(t *testing.T) {
 	fs := newFakeSenders()
 	fs.configure = func(f *fakeSender) { f.hold = true }
 	cfg := testDispatcherConfig()
-	cfg.sendTimeout = 50 * time.Millisecond
+	cfg.sendTimeout = 500 * time.Millisecond
 	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
 	rec := newRecorder(t)
 	lim := &countingLimiter{MemoryLimitController: rec.lim}
 	rec.lim = lim
 
 	d.submit(context.Background(), rec.send("k", "k-1"))
+	require.Eventually(t, func() bool { return fs.get(1) != nil && fs.get(1).heldCount() == 1 },
+		cfg.sendTimeout, time.Millisecond, "the send is handed to the segment producer before it times out")
 	assert.ErrorIs(t, rec.wait(1)[0].err, ErrTimeout)
 	require.Equal(t, 1, fs.get(1).heldCount(), "the segment producer still has the send")
 	assert.EqualValues(t, len("k-1")+perMessageOverheadBytes, lim.CurrentUsage(),
@@ -817,13 +819,15 @@ func TestDispatcherTimedOutSendReleasesMemoryWhenSenderClosed(t *testing.T) {
 	// Closing the producer returns at once and keeps the send, which the test answers after.
 	fs.configure = func(f *fakeSender) { f.hold, f.lateClose = true, true }
 	cfg := testDispatcherConfig()
-	cfg.sendTimeout = 50 * time.Millisecond
+	cfg.sendTimeout = 500 * time.Millisecond
 	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
 	rec := newRecorder(t)
 	lim := &countingLimiter{MemoryLimitController: rec.lim}
 	rec.lim = lim
 
 	d.submit(context.Background(), rec.send("k", "k-1"))
+	require.Eventually(t, func() bool { return fs.get(1) != nil && fs.get(1).heldCount() == 1 },
+		cfg.sendTimeout, time.Millisecond, "the send is handed to the segment producer before it times out")
 	assert.ErrorIs(t, rec.wait(1)[0].err, ErrTimeout)
 	require.Equal(t, 1, fs.get(1).heldCount(), "the segment producer still has the send")
 	assert.EqualValues(t, len("k-1")+perMessageOverheadBytes, lim.CurrentUsage(),

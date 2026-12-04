@@ -642,12 +642,14 @@ func (q *QueueConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T], 
 // Ack acknowledges the message with id, which may also come from another client, such as Java's,
 // through Bytes and ParseMessageID. Only that message is acknowledged, also when it is one message
 // of a batch, provided that the broker acknowledges at batch-index level, as it does by default:
-// the other messages of the batch are still redelivered unless they are acknowledged too.
-// Acknowledgments are sent in groups (see AckGroupTime) without waiting for the broker, so a nil
-// error does not mean that the broker has recorded it. The id of a message whose segment is no
-// longer attached is dropped without an error: the message is either gone or will be redelivered.
-// Ack fails with ctx's error if ctx has ended, and with ErrAlreadyClosed once the consumer is
-// closed.
+// the other messages of the batch are still redelivered unless they are acknowledged too. A
+// restored id whose batch size is unknown (0) still acknowledges the whole entry, and a broker with
+// batch-index acknowledgment disabled may ignore the acknowledgment of part of a batch and
+// redeliver the message. Acknowledgments are sent in groups (see AckGroupTime) without waiting for
+// the broker, so a nil error does not mean that the broker has recorded it. The id of a message
+// whose segment is no longer attached is dropped without an error: the message is either gone or
+// will be redelivered. Ack fails with ctx's error if ctx has ended, and with ErrAlreadyClosed once
+// the consumer is closed.
 func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 	if err := ctx.Err(); err != nil {
 		return err
