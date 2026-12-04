@@ -52,6 +52,20 @@ func TestClientInvalidScheme(t *testing.T) {
 	assert.Nil(t, client)
 }
 
+func TestClientInvalidRequestRetryMaxBackoff(t *testing.T) {
+	for _, maxBackoff := range []time.Duration{-time.Second, 50 * time.Millisecond} {
+		client, err := NewClient(ClientOptions{URL: serviceURL, RequestRetryMaxBackoff: maxBackoff})
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.Equal(t, InvalidConfiguration, err.(*Error).Result())
+	}
+
+	// the first delay of the backoff is the smallest cap accepted
+	client, err := NewClient(ClientOptions{URL: serviceURL, RequestRetryMaxBackoff: minRequestRetryBackoff})
+	require.NoError(t, err)
+	client.Close()
+}
+
 func TestTLSConnectionCAError(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL:              serviceURLTLS,

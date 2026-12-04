@@ -35,38 +35,58 @@ type Policy interface {
 	Reset()
 }
 
+const (
+	minBackoff        = 100 * time.Millisecond
+	defaultMaxBackoff = 60 * time.Second
+)
+
 // DefaultBackoff computes the delay before retrying an action.
 // It uses an exponential backoff with jitter. The jitter represents up to 20 percents of the delay.
 type DefaultBackoff struct {
-	backoff time.Duration
-	rnd     *rand.Rand
+	backoff    time.Duration
+	maxBackoff time.Duration
+	rnd        *rand.Rand
 }
 
 func NewDefaultBackoff() Policy {
-	return &DefaultBackoff{
-		rnd: rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
-}
-func NewDefaultBackoffWithInitialBackOff(backoff time.Duration) Policy {
-	return &DefaultBackoff{
-		rnd:     rand.New(rand.NewSource(time.Now().UnixNano())),
-		backoff: backoff / 2,
-	}
+	return newDefaultBackoff(0, 0)
 }
 
-const maxBackoff = 60 * time.Second
+func NewDefaultBackoffWithInitialBackOff(backoff time.Duration) Policy {
+	return newDefaultBackoff(backoff, 0)
+}
+
+// NewDefaultBackoffWithInitialAndMaxBackOff returns a backoff whose delay doubles
+// from the initial one, up to maxBackoff plus jitter. A maxBackoff of zero or
+// less keeps the default of 60s; one below 100ms is raised to 100ms.
+func NewDefaultBackoffWithInitialAndMaxBackOff(initialBackoff, maxBackoff time.Duration) Policy {
+	return newDefaultBackoff(initialBackoff, maxBackoff)
+}
+
+func newDefaultBackoff(initialBackoff, maxBackoff time.Duration) *DefaultBackoff {
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxBackoff
+	}
+	if maxBackoff < minBackoff {
+		maxBackoff = minBackoff
+	}
+	return &DefaultBackoff{
+		backoff:    initialBackoff / 2,
+		maxBackoff: maxBackoff,
+		rnd:        rand.New(rand.NewSource(time.Now().UnixNano())),
+	}
+}
 
 // Next returns the delay to wait before next retry
 func (b *DefaultBackoff) Next() time.Duration {
-	minBackoff := 100 * time.Millisecond
 	jitterPercentage := 0.2
 
 	// Double the delay each time
 	b.backoff += b.backoff
 	if b.backoff.Nanoseconds() < minBackoff.Nanoseconds() {
 		b.backoff = minBackoff
-	} else if b.backoff.Nanoseconds() > maxBackoff.Nanoseconds() {
-		b.backoff = maxBackoff
+	} else if b.backoff.Nanoseconds() > b.maxBackoff.Nanoseconds() {
+		b.backoff = b.maxBackoff
 	}
 	jitter := b.rnd.Float64() * float64(b.backoff) * jitterPercentage
 
@@ -75,7 +95,7 @@ func (b *DefaultBackoff) Next() time.Duration {
 
 // IsMaxBackoffReached evaluates if the max number of retries is reached
 func (b *DefaultBackoff) IsMaxBackoffReached() bool {
-	return b.backoff >= maxBackoff
+	return b.backoff >= b.maxBackoff
 }
 
 func (b *DefaultBackoff) Reset() {
