@@ -215,6 +215,55 @@ func TestQueueConsumerAcksJavaEncodedMessageID(t *testing.T) {
 	assert.Zero(t, backlog, "the ack removed the message")
 }
 
+// TestQueueConsumerAcksRestoredBatchIndex acks one message of a batch by its id restored from its
+// bytes: only that message is acknowledged, so its siblings, which were received but not
+// acknowledged, are redelivered when the subscription is consumed again.
+func TestQueueConsumerAcksRestoredBatchIndex(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "queue-batch-index")
+	createScalableTopic(t, topic, 1)
+	opts := QueueConsumerOptions{Topic: topic, Subscription: "batch-index", InitialPosition: SubscriptionPositionEarliest}
+	q := subscribeStringQueue(ctx, t, c, opts)
+
+	// The messages wait in the batch until Flush sends it.
+	p, err := NewProducer(ctx, c, StringSchema(), ProducerOptions{Topic: topic, BatchingMaxPublishDelay: time.Minute})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+	for _, v := range []string{"b0", "b1", "b2"} {
+		p.SendAsync(ctx, &ProducerMessage[string]{Key: "k", Value: v},
+			func(_ MessageID, _ *ProducerMessage[string], err error) { assert.NoError(t, err) })
+	}
+	require.NoError(t, p.Flush(ctx))
+
+	got := receiveValues(ctx, t, q, 3)
+	first := got["b0"].ID().v4ID()
+	for _, v := range []string{"b0", "b1", "b2"} {
+		id := got[v].ID().v4ID()
+		require.Equal(t, first.LedgerID(), id.LedgerID(), "%s is in the batch", v)
+		require.Equal(t, first.EntryID(), id.EntryID(), "%s is in the batch", v)
+		require.Equal(t, int32(3), id.BatchSize(), "%s is in the batch", v)
+	}
+	restored, err := ParseMessageID(got["b1"].ID().Bytes())
+	require.NoError(t, err)
+	require.NoError(t, q.Ack(ctx, restored))
+	// Closing sends the grouped acks, and leaves b0 and b2 unacknowledged.
+	require.NoError(t, q.Close())
+
+	again := subscribeStringQueue(ctx, t, c, opts)
+	redelivered := receiveValues(ctx, t, again, 2)
+	assert.Contains(t, redelivered, "b0")
+	assert.Contains(t, redelivered, "b2")
+	quiet, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	m, err := again.Receive(quiet)
+	if m != nil {
+		v, _ := m.Value()
+		assert.Fail(t, "a message that was acknowledged came back", "%q", v)
+	}
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 func TestQueueConsumerSharesAcrossConsumers(t *testing.T) {
 	ctx := testContext(t)
 	c := newTestClient(t)

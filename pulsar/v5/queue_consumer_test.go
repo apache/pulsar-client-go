@@ -28,8 +28,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
@@ -132,6 +134,7 @@ func TestSegmentConsumerOptions(t *testing.T) {
 	assert.Equal(t, props, v.SubscriptionProperties)
 	assert.Nil(t, v.Properties, "only legacy segments are marked as V5-managed")
 	assert.Equal(t, 7, v.ReceiverQueueSize)
+	assert.True(t, v.EnableBatchIndexAcknowledgment, "Ack acknowledges one message of a batch")
 	assert.Equal(t, &pulsar.AckGroupingOptions{MaxTime: 3 * time.Millisecond, MaxSize: 5}, v.AckGroupingOptions)
 	assert.Equal(t, 9*time.Second, v.NackRedeliveryDelay)
 	require.NotNil(t, v.NackBackoffPolicy)
@@ -204,6 +207,45 @@ func TestQueueConsumerAcksJavaMessageIDs(t *testing.T) {
 	assertRouted(fr.receiver(3).nacked(), onSeg3...)
 	assertRouted(fr.receiver(2).acked(), vectors.javaEncodedID(t, "legacy segment"))
 	assertRouted(fr.receiver(2).nacked(), vectors.javaEncodedID(t, "legacy segment"))
+}
+
+// batchV4ID returns the v4 id of message idx of a batch of size messages, as DeserializeMessageID
+// restores it: without a batch tracker.
+func batchV4ID(t *testing.T, ledger, entry uint64, idx, size int32) pulsar.MessageID {
+	t.Helper()
+	b, err := proto.Marshal(&pb.MessageIdData{LedgerId: proto.Uint64(ledger), EntryId: proto.Uint64(entry),
+		BatchIndex: proto.Int32(idx), Partition: proto.Int32(0), BatchSize: proto.Int32(size)})
+	require.NoError(t, err)
+	id, err := pulsar.DeserializeMessageID(b)
+	require.NoError(t, err)
+	return id
+}
+
+// TestQueueAckTracksRestoredBatchIndex covers the ack of an id restored with ParseMessageID that
+// names one message of a batch: the consumer of the segment gets an id that tracks the batch, so
+// that it acknowledges only that message, not the whole batch. Other ids reach it unchanged.
+func TestQueueAckTracksRestoredBatchIndex(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+	ctx := context.Background()
+
+	restored, err := ParseMessageID(newMessageID(1, batchV4ID(t, 11, 7, 1, 3)).Bytes())
+	require.NoError(t, err)
+	require.NoError(t, q.Ack(ctx, restored))
+	notBatched, err := ParseMessageID(newMessageID(1, pulsar.NewMessageID(11, 8, -1, 0)).Bytes())
+	require.NoError(t, err)
+	require.NoError(t, q.Ack(ctx, notBatched))
+
+	acked := fr.receiver(1).acked()
+	require.Len(t, acked, 2)
+	assert.Equal(t, "*pulsar.trackingMessageID", fmt.Sprintf("%T", acked[0]),
+		"the restored id of a message of a batch is acknowledged with a batch tracker")
+	assert.Equal(t, int64(11), acked[0].LedgerID())
+	assert.Equal(t, int64(7), acked[0].EntryID())
+	assert.Equal(t, int32(1), acked[0].BatchIdx())
+	assert.Equal(t, int32(3), acked[0].BatchSize())
+	assert.Equal(t, int32(0), acked[0].PartitionIdx())
+	assert.Same(t, notBatched.v4ID(), acked[1], "an id that names no message of a batch is unchanged")
 }
 
 func TestQueueConsumerOptionDefaults(t *testing.T) {

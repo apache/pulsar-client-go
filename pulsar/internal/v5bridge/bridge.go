@@ -65,4 +65,11 @@ var (
 	CreateSegmentProducer func(client any, options any, seg SegmentProducerOptions) (any, error)
 	SubscribeSegment      func(client any, options any, seg SegmentConsumerOptions) (any, error)
 	MessageSequenceID     func(msg any) (int64, bool)
+	// BatchIndexAckID takes a pulsar.MessageID that names one message of a batch, with a batch
+	// index of 0 or more in a batch of more than one message, and that has no batch tracker, as an
+	// id restored from its bytes. It returns a pulsar.MessageID for the same message with a fresh
+	// batch tracker of the id's batch size, so that a consumer with batch-index acknowledgment
+	// acknowledges only that message instead of the whole batch. It reports false for any other
+	// id, which needs no change.
+	BatchIndexAckID func(id any) (any, bool)
 )

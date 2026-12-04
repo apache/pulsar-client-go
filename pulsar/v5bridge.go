@@ -77,4 +77,25 @@ func init() {
 		}
 		return m.sequenceID, true
 	}
+	v5bridge.BatchIndexAckID = func(id any) (any, bool) {
+		mid, ok := id.(MessageID)
+		if !ok {
+			return nil, false
+		}
+		switch t := mid.(type) {
+		case *trackingMessageID:
+			if t.tracker != nil {
+				return nil, false
+			}
+		case *chunkMessageID:
+			return nil, false
+		}
+		idx, size := mid.BatchIdx(), mid.BatchSize()
+		if idx < 0 || size <= 1 || idx >= size {
+			return nil, false
+		}
+		// Every index is outstanding: acknowledging the id clears only its own, and the ack set
+		// that v4 sends keeps the others.
+		return &trackingMessageID{messageID: fromMessageID(mid), tracker: newAckTracker(uint(size), nil)}, true
+	}
 }

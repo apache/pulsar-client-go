@@ -51,6 +51,80 @@ func TestClientInternalsOf(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestBatchIndexAckID covers the id that the V5 consumer acknowledges in place of an id of one
+// message of a batch that has no batch tracker, as an id restored from its bytes: the id gets a
+// tracker of its own, with every index outstanding, so that a consumer with batch-index
+// acknowledgment acknowledges only that index, whether it groups its acknowledgments or not.
+func TestBatchIndexAckID(t *testing.T) {
+	restored, err := DeserializeMessageID(newMessageID(5, 7, 1, 0, 3).Serialize())
+	require.NoError(t, err)
+	v, ok := v5bridge.BatchIndexAckID(restored)
+	require.True(t, ok)
+	id, isTracking := v.(*trackingMessageID)
+	require.True(t, isTracking, "got a %T", v)
+	assert.Equal(t, newMessageID(5, 7, 1, 0, 3), MessageID(id.messageID))
+	require.NotNil(t, id.tracker)
+	assert.Equal(t, uint(3), id.tracker.size)
+	assert.True(t, id.receivedTime.IsZero(), "the id was not received, so it has no receive time")
+
+	ackSetOf := func(ids []*pb.MessageIdData) []int64 {
+		require.Len(t, ids, 1)
+		assert.Equal(t, uint64(5), ids[0].GetLedgerId())
+		assert.Equal(t, uint64(7), ids[0].GetEntryId())
+		return ids[0].AckSet
+	}
+	// Indexes 0 and 2 stay outstanding.
+	const wantAckSet = int64(0b101)
+
+	// A consumer that sends each acknowledgment at once.
+	eventsCh := make(chan interface{}, 1)
+	pc := &partitionConsumer{
+		eventsCh: eventsCh,
+		options:  &partitionConsumerOpts{enableBatchIndexAck: true},
+		metrics:  newTestMetrics(),
+		log:      log.DefaultNopLogger(),
+	}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 1},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+	require.NoError(t, pc.AckID(id))
+	select {
+	case ev := <-eventsCh:
+		req, ok := ev.(*ackRequest)
+		require.True(t, ok, "got a %T", ev)
+		assert.Equal(t, []int64{wantAckSet}, req.msgID.tracker.toAckSet())
+	default:
+		require.FailNow(t, "the ack was not sent")
+	}
+
+	// A consumer that groups its acknowledgments.
+	var acked []*pb.MessageIdData
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 1000}, nil, nil,
+		func(ids []*pb.MessageIdData) { acked = ids })
+	v, ok = v5bridge.BatchIndexAckID(restored)
+	require.True(t, ok)
+	require.NoError(t, pc.AckID(v.(MessageID)))
+	pc.ackGroupingTracker.flush()
+	assert.Equal(t, []int64{wantAckSet}, ackSetOf(acked))
+
+	// The ids that are left as they are: one with a tracker, as an id the consumer received, one
+	// that is not in a batch, one of a batch of a single message or of an unknown size, a chunk,
+	// and a value that is not a message id.
+	tracked := newTrackingMessageID(5, 7, 1, 0, 3, newAckTracker(3, nil))
+	for _, other := range []any{
+		tracked,
+		newMessageID(5, 7, -1, 0, 0),
+		newMessageID(5, 7, 0, 0, 1),
+		newMessageID(5, 7, 1, 0, 0),
+		newChunkMessageID(&messageID{ledgerID: 5, entryID: 6, batchIdx: -1},
+			&messageID{ledgerID: 5, entryID: 7, batchIdx: -1}),
+		"not an id",
+		nil,
+	} {
+		_, ok := v5bridge.BatchIndexAckID(other)
+		assert.False(t, ok, "%v", other)
+	}
+}
+
 func TestProducerAccessModeForSegment(t *testing.T) {
 	o := &ProducerOptions{
 		ProducerAccessMode: ProducerAccessModeShared,

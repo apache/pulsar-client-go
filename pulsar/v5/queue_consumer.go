@@ -585,10 +585,12 @@ func segmentConsumerOptions(o QueueConsumerOptions, s pulsar.Schema, seg segment
 		Properties:                  segmentProperties(nil, seg.legacy),
 		ReceiverQueueSize:           o.ReceiverQueueSize,
 		AckGroupingOptions:          &pulsar.AckGroupingOptions{MaxTime: o.AckGroupTime, MaxSize: o.MaxAckGroupSize},
-		NackRedeliveryDelay:         o.NackRedeliveryDelay,
-		NackBackoffPolicy:           o.NackBackoffPolicy,
-		PriorityLevel:               o.PriorityLevel,
-		Schema:                      s,
+		// Ack acknowledges only the message it names, also in a batch (see batchIndexAckID).
+		EnableBatchIndexAcknowledgment: true,
+		NackRedeliveryDelay:            o.NackRedeliveryDelay,
+		NackBackoffPolicy:              o.NackBackoffPolicy,
+		PriorityLevel:                  o.PriorityLevel,
+		Schema:                         s,
 		// DLQ and RetryEnable stay unset: v4 would derive the dead-letter topic from the name of
 		// the segment, so the V5 consumer handles dead letters itself.
 	}
@@ -630,11 +632,14 @@ func (q *QueueConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T], 
 }
 
 // Ack acknowledges the message with id, which may also come from another client, such as Java's,
-// through Bytes and ParseMessageID. Acknowledgments are sent in groups (see AckGroupTime) without
-// waiting for the broker, so a nil error does not mean that the broker has recorded it. The id of
-// a message whose segment is no longer attached is dropped without an error: the message is
-// either gone or will be redelivered. Ack fails with ctx's error if ctx has ended, and with
-// ErrAlreadyClosed once the consumer is closed.
+// through Bytes and ParseMessageID. Only that message is acknowledged, also when it is one message
+// of a batch, provided that the broker acknowledges at batch-index level, as it does by default:
+// the other messages of the batch are still redelivered unless they are acknowledged too.
+// Acknowledgments are sent in groups (see AckGroupTime) without waiting for the broker, so a nil
+// error does not mean that the broker has recorded it. The id of a message whose segment is no
+// longer attached is dropped without an error: the message is either gone or will be redelivered.
+// Ack fails with ctx's error if ctx has ended, and with ErrAlreadyClosed once the consumer is
+// closed.
 func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -643,7 +648,7 @@ func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 	if recv == nil {
 		return err
 	}
-	if err := recv.AckID(segmentAckID(id.v4ID())); err != nil {
+	if err := recv.AckID(batchIndexAckID(segmentAckID(id.v4ID()))); err != nil {
 		if again, _ := q.receiverOf(id); again != recv {
 			// The segment was detached meanwhile.
 			return nil
@@ -685,6 +690,20 @@ func segmentAckID(v4 pulsar.MessageID) pulsar.MessageID {
 		return v4
 	}
 	return id
+}
+
+// batchIndexAckID returns the id that the consumer of a segment acknowledges for the v4 id v4,
+// which segmentAckID returned. The consumer acknowledges at batch-index level, through the batch
+// tracker that the ids it returns share; an id without one, as an id restored with ParseMessageID,
+// would acknowledge the whole batch, so that the siblings that were not processed would never be
+// redelivered. Such an id that names one message of a batch gets a tracker of its own instead.
+func batchIndexAckID(v4 pulsar.MessageID) pulsar.MessageID {
+	if v, ok := v5bridge.BatchIndexAckID(v4); ok {
+		if id, ok := v.(pulsar.MessageID); ok {
+			return id
+		}
+	}
+	return v4
 }
 
 // receiverOf returns the consumer of the segment of id, or nil if the segment has no working
