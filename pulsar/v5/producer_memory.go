@@ -33,7 +33,10 @@ const perMessageOverheadBytes = 1024
 // is meanwhile. The segment producers neither reserve nor release memory (their memory is admitted
 // upstream), so a send that a segment producer drops without calling back, as v4 drops the batched
 // messages of a producer that closes itself, holds its memory until the dispatcher reclaims and
-// completes it. release is safe for concurrent use.
+// completes it. Likewise, a send that completes while a segment producer has it, as when it times
+// out, holds its memory until the producer answers it, or is closed and its sends are reclaimed:
+// the producer may still hold the message, and retry it once it reconnects. release is safe for
+// concurrent use.
 type sendMemory struct {
 	lim      internal.MemoryLimitController
 	size     int64

@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -749,11 +750,81 @@ func TestDispatcherSendTimeout(t *testing.T) {
 	res := rec.wait(1)[0]
 	assert.ErrorIs(t, res.err, ErrTimeout)
 	assert.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
-	assert.Zero(t, rec.lim.CurrentUsage(), "the send released its memory")
 
 	// A late acknowledgement of the timed-out send is ignored.
 	fs.get(1).completeHeld()
 	rec.assertNoMoreResults()
+	assert.Zero(t, rec.lim.CurrentUsage(), "the send released its memory")
+}
+
+// countingLimiter is a memory limiter that counts the calls to ReleaseMemory.
+type countingLimiter struct {
+	internal.MemoryLimitController
+	releases atomic.Int32
+}
+
+func (l *countingLimiter) ReleaseMemory(size int64) {
+	l.releases.Add(1)
+	l.MemoryLimitController.ReleaseMemory(size)
+}
+
+// TestDispatcherTimedOutSendHoldsMemoryUntilProducerAnswers covers a send that times out while a
+// segment producer has it: the send fails at once, and a flush does not wait for it any more, but
+// its memory stays reserved until the producer answers it, since the producer still holds the
+// message, and can still publish it, without reserving any memory of its own.
+func TestDispatcherTimedOutSendHoldsMemoryUntilProducerAnswers(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) { f.hold = true }
+	cfg := testDispatcherConfig()
+	cfg.sendTimeout = 50 * time.Millisecond
+	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+	rec := newRecorder(t)
+	lim := &countingLimiter{MemoryLimitController: rec.lim}
+	rec.lim = lim
+
+	d.submit(context.Background(), rec.send("k", "k-1"))
+	assert.ErrorIs(t, rec.wait(1)[0].err, ErrTimeout)
+	require.Equal(t, 1, fs.get(1).heldCount(), "the segment producer still has the send")
+	assert.EqualValues(t, len("k-1")+perMessageOverheadBytes, lim.CurrentUsage(),
+		"the timed-out send keeps its memory while the segment producer has it")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, d.flush(ctx), "a flush waits only for the completion the application sees")
+
+	fs.get(1).completeHeld()
+	rec.assertNoMoreResults()
+	assert.Zero(t, lim.CurrentUsage(), "the answer of the segment producer released the memory")
+	assert.EqualValues(t, 1, lim.releases.Load(), "the memory was released once")
+}
+
+// TestDispatcherTimedOutSendReleasesMemoryWhenSenderClosed covers a send that times out while a
+// segment producer has it, and that the producer never answers before it is closed: its memory is
+// released once the closed producer's sends are reclaimed, and an answer that comes after that
+// releases nothing.
+func TestDispatcherTimedOutSendReleasesMemoryWhenSenderClosed(t *testing.T) {
+	fs := newFakeSenders()
+	// Closing the producer returns at once and keeps the send, which the test answers after.
+	fs.configure = func(f *fakeSender) { f.hold, f.lateClose = true, true }
+	cfg := testDispatcherConfig()
+	cfg.sendTimeout = 50 * time.Millisecond
+	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+	rec := newRecorder(t)
+	lim := &countingLimiter{MemoryLimitController: rec.lim}
+	rec.lim = lim
+
+	d.submit(context.Background(), rec.send("k", "k-1"))
+	assert.ErrorIs(t, rec.wait(1)[0].err, ErrTimeout)
+	require.Equal(t, 1, fs.get(1).heldCount(), "the segment producer still has the send")
+	assert.EqualValues(t, len("k-1")+perMessageOverheadBytes, lim.CurrentUsage(),
+		"the timed-out send keeps its memory while the segment producer has it")
+
+	d.close()
+	require.True(t, fs.get(1).isClosed())
+	assert.Zero(t, lim.CurrentUsage(), "reclaiming the closed producer's sends released the memory")
+	fs.get(1).deliverLate(pulsar.ErrProducerClosed)
+	rec.assertNoMoreResults()
+	assert.Zero(t, lim.CurrentUsage())
+	assert.EqualValues(t, 1, lim.releases.Load(), "the memory was released once")
 }
 
 func TestDispatcherSyncSendFlushesAfterHandoff(t *testing.T) {

@@ -171,6 +171,11 @@ type senderHandle struct {
 	inFlight   map[*pendingSend]struct{} // sends handed off and not resolved
 	flushing   bool                      // a flush after a synchronous send is in progress
 	flushAgain bool                      // another one is due once it returns
+	// abandoned holds the sends handed off that the dispatcher completed before the producer
+	// answered them, as when they timed out. The producer may still hold and publish their
+	// messages, without reserving any memory of its own, so they keep their memory until it answers
+	// them, or until it is closed and its sends are reclaimed.
+	abandoned map[*pendingSend]struct{}
 }
 
 // creationKind is why a segment producer is created.
@@ -207,13 +212,17 @@ type flushWaiter struct {
 }
 
 // completion is the outcome of a send, delivered outside the dispatcher's mu: it releases the
-// send's memory, calls done, and then, when d is set, settles the send with d.
+// send's memory, unless keepMem is set, calls done, and then, when d is set, settles the send with
+// d.
 type completion struct {
 	s   *pendingSend
 	id  pulsar.MessageID
 	seg int64
 	err error
 	d   *dispatcher // the dispatcher that tracks s, or nil for a send it never tracked
+	// keepMem leaves the memory of s reserved: s was completed while a segment producer has it, so
+	// the producer's answer, or its close, releases the memory (see senderHandle.abandoned).
+	keepMem bool
 }
 
 // deliver delivers cs in call order, so that the sends of a key complete in the order they were
@@ -223,7 +232,9 @@ func deliver(cs []completion) {
 		slices.SortStableFunc(cs, func(a, b completion) int { return cmp.Compare(a.s.order, b.s.order) })
 	}
 	for _, c := range cs {
-		c.s.mem.release()
+		if !c.keepMem {
+			c.s.mem.release()
+		}
 		c.s.done(c.id, c.seg, c.err)
 		if c.d != nil {
 			c.d.settle(c.s)
@@ -509,11 +520,16 @@ func (d *dispatcher) callback(s *pendingSend, x *segState,
 		if s.state != sendInFlight || s.handle != h {
 			// Resolved already: it timed out, or it was retried when h was closed, which can be
 			// before v4 reports why it closed h. A fenced or deleted segment still fails the sends
-			// that wait for it.
+			// that wait for it. A send that was completed while h had it held its memory until now.
+			_, abandoned := h.abandoned[s]
+			delete(h.abandoned, s)
 			if te, ok := terminalError(err); ok {
 				out = d.terminalLocked(x, te)
 			}
 			d.mu.Unlock()
+			if abandoned {
+				s.mem.release()
+			}
 			deliver(out)
 			return
 		}
@@ -863,8 +879,8 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		c.err, discard = errSegmentNotActive, sender
 	default:
 		ctx, cancel := context.WithCancel(context.Background())
-		x.sender = &senderHandle{sender: sender, ctx: ctx, cancel: cancel,
-			idle: make(chan struct{}), inFlight: make(map[*pendingSend]struct{})}
+		x.sender = &senderHandle{sender: sender, ctx: ctx, cancel: cancel, idle: make(chan struct{}),
+			inFlight: make(map[*pendingSend]struct{}), abandoned: make(map[*pendingSend]struct{})}
 		x.createBackoff, x.createErr = nil, nil
 		if x.retiring {
 			d.scheduleReleaseLocked()
@@ -924,9 +940,10 @@ func (d *dispatcher) endOpLocked(h *senderHandle) {
 
 // closeSender closes the dropped producer h of x once no op is in progress. The sends that are
 // still in flight on it then never get their callback, since v4 drops the messages that are still
-// batched when it closes a producer: they fail with the reason h was dropped for. The wait is
-// bounded by closeTimeout, because v4's Close can hang when it races the producer closing itself;
-// past it, the sends are failed the same way, and the close goes on in the background.
+// batched when it closes a producer: they fail with the reason h was dropped for, and the sends
+// that were completed while h had them release their memory. The wait is bounded by closeTimeout,
+// because v4's Close can hang when it races the producer closing itself; past it, the sends are
+// reclaimed the same way, and the close goes on in the background.
 func (d *dispatcher) closeSender(x *segState, h *senderHandle) {
 	closed := make(chan struct{})
 	go func() {
@@ -946,10 +963,15 @@ func (d *dispatcher) closeSender(x *segState, h *senderHandle) {
 		s.state, s.handle = sendIdle, nil
 		out = append(out, d.failLocked(s, x, h.dropErr)...)
 	}
+	abandoned := h.abandoned
+	h.abandoned = nil
 	if x.retiring {
 		d.scheduleReleaseLocked()
 	}
 	d.mu.Unlock()
+	for s := range abandoned {
+		s.mem.release()
+	}
 	deliver(out)
 }
 
@@ -1020,17 +1042,18 @@ func (d *dispatcher) expire(s *pendingSend) {
 // settles s once its done callback has returned. The caller must deliver the completion once it
 // has released mu: deliver calls done and then settle, which takes mu, and a flush that waits for s
 // returns only once s is settled, so a completion that is not delivered makes such a flush wait
-// until its ctx ends.
+// until its ctx ends. When a segment producer has s, s keeps its memory until the producer answers
+// it or is closed.
 func (d *dispatcher) finishLocked(s *pendingSend, id pulsar.MessageID, segmentID int64, err error) []completion {
 	if s.finished {
 		return nil
 	}
 	s.finished = true
-	d.untrackLocked(s)
+	abandoned := d.untrackLocked(s)
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	return []completion{{s: s, id: id, seg: segmentID, err: err, d: d}}
+	return []completion{{s: s, id: id, seg: segmentID, err: err, d: d, keepMem: abandoned}}
 }
 
 // settle counts s, whose done callback has returned, out of the outstanding sends and out of the
@@ -1053,8 +1076,10 @@ func (d *dispatcher) settle(s *pendingSend) {
 	}
 }
 
-// untrackLocked removes s from where it waits.
-func (d *dispatcher) untrackLocked(s *pendingSend) {
+// untrackLocked removes s from where it waits. A send in flight is abandoned on its producer,
+// which then releases its memory (see senderHandle.abandoned); untrackLocked reports whether s
+// was.
+func (d *dispatcher) untrackLocked(s *pendingSend) (abandoned bool) {
 	x := s.seg
 	switch s.state {
 	case sendQueued:
@@ -1062,18 +1087,21 @@ func (d *dispatcher) untrackLocked(s *pendingSend) {
 		x.inFlight--
 	case sendInFlight:
 		delete(s.handle.inFlight, s)
+		s.handle.abandoned[s] = struct{}{}
+		abandoned = true
 		x.inFlight--
 	case sendParked:
 		x.parked = slices.DeleteFunc(x.parked, func(p *pendingSend) bool { return p == s })
 	case sendHeld:
 		d.held = slices.DeleteFunc(d.held, func(h *pendingSend) bool { return h == s })
 	default:
-		return
+		return false
 	}
 	s.state, s.seg, s.handle = sendIdle, nil, nil
 	if x == nil || x.retiring {
 		d.scheduleReleaseLocked()
 	}
+	return abandoned
 }
 
 // applyLayout switches to l, unless l is not newer than the current layout: the initial layout can
