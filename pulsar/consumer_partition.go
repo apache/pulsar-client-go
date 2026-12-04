@@ -180,12 +180,15 @@ type partitionConsumerOpts struct {
 	ackGroupingOptions         *AckGroupingOptions
 	enableZeroQueueConsumer    bool
 	zeroQueueReconnectedPolicy func(*partitionConsumer)
-	// releaseClientMemory, set for the consumer of a V5 segment with an auto-scaled receiver queue,
-	// gives back what the consumer holds in the client's memory limit once it is done with it: the
-	// memory of the prefetched messages that the dispatcher drops without handing them on, on a new
-	// connection, when the queue is cleared, and on close; and the trigger that shrinks the receiver
-	// queue, when the consumer closes or its subscribe fails.
-	releaseClientMemory bool
+	// exactMemoryAccounting, set for the consumer of a V5 segment with an auto-scaled receiver queue,
+	// keeps what the consumer holds in the client's memory limit exact. Every prefetched message
+	// is charged, including one delivered without decryption, which a v4 consumer does not charge.
+	// The charge is released for the messages that are never queued, as the earlier messages of a
+	// batch that turns out corrupt, and for those that the dispatcher drops without handing them on:
+	// on a new connection, when the queue is cleared, and on close, also when they reach the queue
+	// after the drain at close. The trigger that shrinks the receiver queue is unregistered when the
+	// consumer closes or its subscribe fails.
+	exactMemoryAccounting bool
 }
 
 type ConsumerEventListener interface {
@@ -204,7 +207,7 @@ var errAckConsumerClosed = errors.New("consumer closed before ack response was r
 
 type partitionConsumer struct {
 	client *client
-	// unregisterMemTrigger, set for a consumer with releaseClientMemory set, unregisters the trigger
+	// unregisterMemTrigger, set for a consumer with exactMemoryAccounting set, unregisters the trigger
 	// that shrinks the auto-scaled receiver queue from the client's memory limit.
 	unregisterMemTrigger func()
 
@@ -511,7 +514,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	if pc.options.autoReceiverQueueSize {
 		pc.currentQueueSize.Store(initialReceiverQueueSize)
 		unregister := pc.client.memLimit.RegisterTrigger(pc.shrinkReceiverQueueSize)
-		if pc.options.releaseClientMemory {
+		if pc.options.exactMemoryAccounting {
 			pc.unregisterMemTrigger = unregister
 		}
 	} else {
@@ -1454,6 +1457,10 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				},
 			}
 			if pc.options.autoReceiverQueueSize {
+				if pc.options.exactMemoryAccounting {
+					// The dispatcher releases its size when it hands it on or drops it.
+					pc.client.memLimit.ForceReserveMemory(int64(messages[0].size()))
+				}
 				pc.incomingMessages.Inc()
 				pc.markScaleIfNeed()
 			}
@@ -1536,10 +1543,12 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				// intent unambiguous.
 				err = nil //nolint:ineffassign
 			} else {
+				pc.dropUnqueued(messages)
 				pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_BatchDeSerializeError)
 				return err
 			}
 		} else if payload == nil && !isNullValue {
+			pc.dropUnqueued(messages)
 			pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_BatchDeSerializeError)
 			return err
 		}
@@ -1688,12 +1697,12 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 }
 
 // enqueue sends msgs to the dispatcher. On close, the dispatcher of a consumer with
-// releaseClientMemory set drains its queue and releases the memory of what it drops; msgs, which
+// exactMemoryAccounting set drains its queue and releases the memory of what it drops; msgs, which
 // the connection may still be delivering as the consumer closes, can arrive after that drain, so
 // such a consumer that finds itself closed drains its queue again.
 func (pc *partitionConsumer) enqueue(msgs []*message) {
 	pc.queueCh <- msgs
-	if !pc.options.releaseClientMemory {
+	if !pc.options.exactMemoryAccounting {
 		return
 	}
 	select {
@@ -2110,7 +2119,7 @@ func (pc *partitionConsumer) dispatcher() {
 		select {
 		case <-pc.closeCh:
 			pc.releaseDroppedMemory(messages)
-			if pc.options.releaseClientMemory {
+			if pc.options.exactMemoryAccounting {
 				pc.drainQueueOnClose()
 			}
 			return
@@ -2201,11 +2210,22 @@ func (pc *partitionConsumer) dispatcher() {
 	}
 }
 
+// dropUnqueued drops msgs, which MessageReceived charged and counted but does not queue after all,
+// for a consumer with exactMemoryAccounting set: it releases their memory and uncounts them. Any
+// other consumer keeps both.
+func (pc *partitionConsumer) dropUnqueued(msgs []*message) {
+	if !pc.options.exactMemoryAccounting || !pc.options.autoReceiverQueueSize {
+		return
+	}
+	pc.releaseDroppedMemory(msgs)
+	pc.incomingMessages.Sub(int32(len(msgs)))
+}
+
 // releaseDroppedMemory releases the client memory that msgs reserved when they were received,
-// for a consumer with releaseClientMemory set, as the dispatcher drops them without handing them
+// for a consumer with exactMemoryAccounting set, as the dispatcher drops them without handing them
 // on. Any other consumer keeps that memory reserved.
 func (pc *partitionConsumer) releaseDroppedMemory(msgs []*message) {
-	if !pc.options.releaseClientMemory || !pc.options.autoReceiverQueueSize {
+	if !pc.options.exactMemoryAccounting || !pc.options.autoReceiverQueueSize {
 		return
 	}
 	var size int64
@@ -2390,7 +2410,7 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 }
 
 // unregisterMemoryTrigger unregisters the trigger that shrinks the receiver queue from the client's
-// memory limit, for a consumer with releaseClientMemory set, which is done with it. Any other
+// memory limit, for a consumer with exactMemoryAccounting set, which is done with it. Any other
 // consumer leaves it registered.
 func (pc *partitionConsumer) unregisterMemoryTrigger() {
 	if pc.unregisterMemTrigger != nil {

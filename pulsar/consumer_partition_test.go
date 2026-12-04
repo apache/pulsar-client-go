@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	pcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
@@ -219,7 +220,7 @@ func newMemoryTestSegmentConsumer() (*partitionConsumer, internal.MemoryLimitCon
 		eventsCh:             make(chan interface{}, 1),
 		compressionProviders: sync.Map{},
 		options: &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000,
-			releaseClientMemory: true},
+			exactMemoryAccounting: true},
 		metrics:   newTestMetrics(),
 		decryptor: crypto.NewNoopDecryptor(),
 		log:       log.DefaultNopLogger(),
@@ -285,8 +286,8 @@ func TestSegmentConsumerReleasesMemoryOfDroppedMessages(t *testing.T) {
 	assert.Zero(t, memLimit.CurrentUsage(), "closing dropped the batch in the dispatcher and the one still queued")
 
 	segment := ConsumerOptions{segment: &v5bridge.SegmentConsumerOptions{}}
-	assert.True(t, newPartitionConsumerOpts("t", "c", 0, segment).releaseClientMemory)
-	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).releaseClientMemory,
+	assert.True(t, newPartitionConsumerOpts("t", "c", 0, segment).exactMemoryAccounting)
+	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).exactMemoryAccounting,
 		"a v4 consumer is unchanged")
 }
 
@@ -306,6 +307,107 @@ func TestSegmentConsumerReleasesMemoryOfBatchAfterClose(t *testing.T) {
 	require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
 	assert.Zero(t, memLimit.CurrentUsage(), "the batch that arrived after the drain released its memory")
 	assert.Zero(t, len(pc.queueCh), "the batch does not stay queued for the dispatcher that is gone")
+}
+
+// failingDecryptor is a decryptor that fails every payload.
+type failingDecryptor struct{}
+
+func (failingDecryptor) Decrypt([]byte, *pb.MessageIdData, *pb.MessageMetadata) ([]byte, error) {
+	return nil, fmt.Errorf("cannot decrypt")
+}
+
+// TestSegmentConsumerChargesUndecryptedMessage covers a message that a V5 segment consumer delivers
+// without decryption, as the Consume crypto-failure action asks: it is charged its payload size
+// when it is received, like any other message, so that handing it on, or dropping it on close,
+// releases exactly that. A v4 consumer does not charge it, as before.
+func TestSegmentConsumerChargesUndecryptedMessage(t *testing.T) {
+	newConsumer := func(segment bool) (*partitionConsumer, internal.MemoryLimitController) {
+		pc, memLimit := newMemoryTestSegmentConsumer()
+		pc.options.exactMemoryAccounting = segment
+		pc.options.decryption = &MessageDecryptionInfo{
+			ConsumerCryptoFailureAction: pcrypto.ConsumerCryptoFailureActionConsume,
+		}
+		pc.decryptor = failingDecryptor{}
+		return pc, memLimit
+	}
+	// receive has pc receive a message that it cannot decrypt, and returns its payload size.
+	receive := func(pc *partitionConsumer) int64 {
+		require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawCompatSingleMessage)))
+		require.Len(t, pc.queueCh, 1)
+		msgs := <-pc.queueCh
+		require.Len(t, msgs, 1)
+		require.NotNil(t, msgs[0].encryptionContext, "the message is delivered without decryption")
+		pc.queueCh <- msgs
+		size := int64(msgs[0].size())
+		require.Positive(t, size)
+		return size
+	}
+
+	pc, memLimit := newConsumer(true)
+	size := receive(pc)
+	assert.Equal(t, size, memLimit.CurrentUsage(), "the message is charged its payload size")
+	go pc.dispatcher()
+	<-pc.messageCh
+	require.Eventually(t, func() bool { return memLimit.CurrentUsage() == 0 }, 5*time.Second, time.Millisecond,
+		"handing the message on released its memory, and no more")
+	close(pc.closeCh)
+
+	pc, memLimit = newConsumer(true)
+	receive(pc)
+	dispatched := make(chan struct{})
+	go func() {
+		pc.dispatcher()
+		close(dispatched)
+	}()
+	close(pc.closeCh)
+	<-dispatched
+	assert.Zero(t, memLimit.CurrentUsage(), "dropping the message on close released its memory, and no more")
+
+	pc, memLimit = newConsumer(false)
+	receive(pc)
+	assert.Zero(t, memLimit.CurrentUsage(), "a v4 consumer does not charge the message, as before")
+}
+
+// corruptBatch returns an entry whose metadata announces a batch of 3 messages, but that holds only
+// the first, a 2-byte payload, so that reading the second fails.
+func corruptBatch(t *testing.T) []byte {
+	t.Helper()
+	meta, err := proto.Marshal(&pb.MessageMetadata{ProducerName: proto.String("p"), SequenceId: proto.Uint64(0),
+		PublishTime: proto.Uint64(1), NumMessagesInBatch: proto.Int32(3)})
+	require.NoError(t, err)
+	single, err := proto.Marshal(&pb.SingleMessageMetadata{PayloadSize: proto.Int32(2)})
+	require.NoError(t, err)
+	body := binary.BigEndian.AppendUint32(nil, uint32(len(meta)))
+	body = append(body, meta...)
+	body = binary.BigEndian.AppendUint32(body, uint32(len(single)))
+	body = append(body, single...)
+	body = append(body, "m0"...)
+	entry := binary.BigEndian.AppendUint16(nil, 0x0e01) // the crc32c magic number
+	entry = binary.BigEndian.AppendUint32(entry, internal.Crc32cCheckSum(body))
+	return append(entry, body...)
+}
+
+// TestSegmentConsumerReleasesMemoryOfCorruptBatch covers a batch that turns out corrupt after its
+// first message: a V5 segment consumer, which charged and counted that message, releases and
+// uncounts it, since it never queues it. A v4 consumer keeps them, as before.
+func TestSegmentConsumerReleasesMemoryOfCorruptBatch(t *testing.T) {
+	newConsumer := func(segment bool) (*partitionConsumer, internal.MemoryLimitController) {
+		pc, memLimit := newMemoryTestSegmentConsumer()
+		pc.options.exactMemoryAccounting = segment
+		pc.client.rpcClient = &grabConnSpyRPCClient{} // acknowledges the corrupt entry
+		return pc, memLimit
+	}
+
+	pc, memLimit := newConsumer(true)
+	require.Error(t, pc.MessageReceived(nil, internal.NewBufferWrapper(corruptBatch(t))))
+	assert.Empty(t, pc.queueCh, "nothing of the corrupt batch is queued")
+	assert.Zero(t, memLimit.CurrentUsage(), "the message read before the corruption released its memory")
+	assert.Zero(t, pc.incomingMessages.Load(), "the message read before the corruption is not counted")
+
+	pc, memLimit = newConsumer(false)
+	require.Error(t, pc.MessageReceived(nil, internal.NewBufferWrapper(corruptBatch(t))))
+	assert.EqualValues(t, 2, memLimit.CurrentUsage(), "a v4 consumer keeps the memory, as before")
+	assert.EqualValues(t, 1, pc.incomingMessages.Load(), "a v4 consumer keeps the count, as before")
 }
 
 // triggerCountingLimit is a memory limit that counts the triggers registered with it and not
@@ -358,7 +460,7 @@ func TestSegmentConsumerUnregistersMemoryTrigger(t *testing.T) {
 			receiverQueueSize:     10,
 			autoReceiverQueueSize: true,
 			nackRedeliveryDelay:   time.Minute,
-			releaseClientMemory:   segment,
+			exactMemoryAccounting: segment,
 		}
 		pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage, 10), &dlqRouter{},
 			newTestMetrics(), false)
