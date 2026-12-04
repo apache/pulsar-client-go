@@ -6531,6 +6531,69 @@ func TestInternalTopicSubscribeToPartitionsPublishesConsumersBeforeDispatchingMe
 	}
 }
 
+func TestConsumerCloseCancelsPartitionStartupBackoff(t *testing.T) {
+	cnx := newSpyConnection()
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+	rpc := &grabConnSpyRPCClient{
+		cnx:          cnx,
+		lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+		subscribeErr: errors.New("server error: ServiceNotReady: Subscription is fenced"),
+	}
+	var attempts atomic.Int32
+	rpc.duringSubscribe = func() { attempts.Add(1) }
+	backingOff := make(chan struct{})
+	policy := &notifyingStartupBackoff{started: backingOff}
+	c := newInternalTopicPartitionTestConsumer(internalTopicPartitionTestConsumerOptions{
+		conn:       cnx,
+		rpcClient:  rpc,
+		partitions: 1,
+		log:        plog.DefaultNopLogger(),
+		consumerOptions: ConsumerOptions{
+			SubscriptionName:  "sub",
+			ReceiverQueueSize: 1,
+			NackPrecisionBit:  ptr(defaultNackPrecisionBit),
+			BackOffPolicyFunc: func() backoff.Policy { return policy },
+		},
+		dlq: &dlqRouter{},
+	})
+	c.client.handlers = internal.NewClientHandlers()
+	c.rlq = &retryRouter{}
+	c.client.operationTimeout = 5 * time.Second
+	c.stopDiscovery = c.runBackgroundPartitionDiscovery(time.Millisecond)
+	defer c.stopDiscovery()
+	select {
+	case <-backingOff:
+	case <-time.After(time.Second):
+		t.Fatal("discovery did not enter the startup backoff")
+	}
+	closed := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("public Close waited for the startup operation timeout")
+	}
+	require.EqualValues(t, 1, attempts.Load())
+	require.Nil(t, cnx.handler.Load())
+	require.Empty(t, c.partitionConsumers())
+	// Close has joined discovery, so it cannot issue another SUBSCRIBE later.
+	require.ErrorIs(t, c.discoveryCtx.Err(), context.Canceled)
+}
+
+type notifyingStartupBackoff struct {
+	backoff.Policy
+	started chan struct{}
+}
+
+func (b *notifyingStartupBackoff) Next() time.Duration {
+	close(b.started)
+	return time.Hour
+}
+
 type internalTopicPartitionTestConsumerOptions struct {
 	conn             internal.Connection
 	rpcClient        internal.RPCClient
@@ -6548,10 +6611,11 @@ func newInternalTopicPartitionTestConsumer(opts internalTopicPartitionTestConsum
 	return &consumer{
 		topic: "persistent://public/default/test-topic",
 		client: &client{
-			cnxPool:       &blockingConnPool{cnx: opts.conn},
-			rpcClient:     opts.rpcClient,
-			lookupService: &partitionMetadataLookup{partitions: opts.partitions},
-			log:           opts.log,
+			operationTimeout: defaultOperationTimeout,
+			cnxPool:          &blockingConnPool{cnx: opts.conn},
+			rpcClient:        opts.rpcClient,
+			lookupService:    &partitionMetadataLookup{partitions: opts.partitions},
+			log:              opts.log,
 		},
 		options:      opts.consumerOptions,
 		consumers:    consumers,

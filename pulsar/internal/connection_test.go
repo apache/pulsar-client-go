@@ -19,6 +19,9 @@ package internal
 
 import (
 	"context"
+	"crypto/tls"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -273,6 +276,50 @@ func TestRecoverPanicOnAlreadyClosedConnection(t *testing.T) {
 	}
 
 	assert.True(t, c.closed())
+}
+
+func TestConnectionRejectsDialCompletingAfterClose(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.TLS = &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		close(started)
+		<-release
+		return &server.TLS.Certificates[0], nil
+	}}
+	server.StartTLS()
+	defer func() {
+		server.CloseClientConnections()
+		server.Close()
+	}()
+	cnx := newTestConnection()
+	address, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	cnx.physicalAddr = address
+	cnx.tlsOptions = &TLSOptions{TLSConfig: &tls.Config{
+		InsecureSkipVerify: true, // The test server uses a self-signed certificate.
+		ServerName:         "localhost",
+	}}
+	result := make(chan bool, 1)
+	go func() { result <- cnx.connect() }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("connection did not reach the TLS handshake")
+	}
+	cnx.Close()
+	once.Do(func() { close(release) })
+	select {
+	case connected := <-result:
+		require.False(t, connected)
+	case <-time.After(time.Second):
+		t.Fatal("dial did not finish after releasing the handshake")
+	}
+	cnx.mu.RLock()
+	defer cnx.mu.RUnlock()
+	require.Nil(t, cnx.cnx, "a completed dial must not publish a socket after Close")
 }
 
 // recordingConsumerHandler counts the consumer notifications a connection delivers.
