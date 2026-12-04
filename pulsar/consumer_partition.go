@@ -1458,7 +1458,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				pc.markScaleIfNeed()
 			}
 
-			pc.queueCh <- messages
+			pc.enqueue(messages)
 			return nil
 		}
 	}
@@ -1683,8 +1683,24 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	}
 
 	// send messages to the dispatcher
-	pc.queueCh <- messages
+	pc.enqueue(messages)
 	return nil
+}
+
+// enqueue sends msgs to the dispatcher. On close, the dispatcher of a consumer with
+// releaseClientMemory set drains its queue and releases the memory of what it drops; msgs, which
+// the connection may still be delivering as the consumer closes, can arrive after that drain, so
+// such a consumer that finds itself closed drains its queue again.
+func (pc *partitionConsumer) enqueue(msgs []*message) {
+	pc.queueCh <- msgs
+	if !pc.options.releaseClientMemory {
+		return
+	}
+	select {
+	case <-pc.closeCh:
+		pc.drainQueueOnClose()
+	default:
+	}
 }
 
 func (pc *partitionConsumer) processMessageChunk(compressedPayload internal.Buffer,

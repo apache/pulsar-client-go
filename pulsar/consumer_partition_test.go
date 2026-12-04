@@ -204,37 +204,42 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 	assert.Zero(t, memLimit.CurrentUsage())
 }
 
+// newMemoryTestSegmentConsumer returns a V5 segment consumer with the auto-scaled receiver queue,
+// whose dispatcher is not started, and the memory limit of its client. Nothing receives from its
+// message channel, so a started dispatcher keeps the batch it takes.
+func newMemoryTestSegmentConsumer() (*partitionConsumer, internal.MemoryLimitController) {
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc := &partitionConsumer{
+		client:               &client{memLimit: memLimit},
+		queueCh:              make(chan []*message, 10),
+		messageCh:            make(chan ConsumerMessage),
+		connectedCh:          make(chan struct{}, 1),
+		clearQueueCh:         make(chan func(id *trackingMessageID)),
+		closeCh:              make(chan struct{}),
+		eventsCh:             make(chan interface{}, 1),
+		compressionProviders: sync.Map{},
+		options: &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000,
+			releaseClientMemory: true},
+		metrics:   newTestMetrics(),
+		decryptor: crypto.NewNoopDecryptor(),
+		log:       log.DefaultNopLogger(),
+		dlq:       &dlqRouter{},
+	}
+	pc._setConn(dummyConnection{})
+	pc.setConsumerState(consumerReady)
+	pc.paused.Store(true) // a new connection asks for no permits, which needs no RPC client
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+	return pc, memLimit
+}
+
 // TestSegmentConsumerReleasesMemoryOfDroppedMessages covers a V5 segment consumer with the
 // auto-scaled receiver queue: the client memory that its prefetched messages reserved is released
 // when its dispatcher drops them without handing them on, as it does on a new connection, when it
 // clears its queue, and when it closes.
 func TestSegmentConsumerReleasesMemoryOfDroppedMessages(t *testing.T) {
-	newSegmentConsumer := func() (*partitionConsumer, internal.MemoryLimitController) {
-		memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
-		pc := &partitionConsumer{
-			client:               &client{memLimit: memLimit},
-			queueCh:              make(chan []*message, 10),
-			messageCh:            make(chan ConsumerMessage), // nobody receives: the dispatcher keeps its batch
-			connectedCh:          make(chan struct{}, 1),
-			clearQueueCh:         make(chan func(id *trackingMessageID)),
-			closeCh:              make(chan struct{}),
-			eventsCh:             make(chan interface{}, 1),
-			compressionProviders: sync.Map{},
-			options: &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000,
-				releaseClientMemory: true},
-			metrics:   newTestMetrics(),
-			decryptor: crypto.NewNoopDecryptor(),
-			log:       log.DefaultNopLogger(),
-			dlq:       &dlqRouter{},
-		}
-		pc._setConn(dummyConnection{})
-		pc.setConsumerState(consumerReady)
-		pc.paused.Store(true) // a new connection asks for no permits, which needs no RPC client
-		pc.availablePermits = &availablePermits{pc: pc}
-		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
-			func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
-		return pc, memLimit
-	}
+	newSegmentConsumer := newMemoryTestSegmentConsumer
 	// receiveTwoBatches has pc receive two batches, and returns the memory that each reserved once
 	// its dispatcher has taken the first one and the second waits in its queue.
 	receiveTwoBatches := func(pc *partitionConsumer, memLimit internal.MemoryLimitController) int64 {
@@ -283,6 +288,24 @@ func TestSegmentConsumerReleasesMemoryOfDroppedMessages(t *testing.T) {
 	assert.True(t, newPartitionConsumerOpts("t", "c", 0, segment).releaseClientMemory)
 	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).releaseClientMemory,
 		"a v4 consumer is unchanged")
+}
+
+// TestSegmentConsumerReleasesMemoryOfBatchAfterClose covers a batch that reaches a V5 segment
+// consumer after its dispatcher has drained the queue on close, as a batch that the connection was
+// still processing while the consumer closed: its memory is released too, by the receive itself.
+func TestSegmentConsumerReleasesMemoryOfBatchAfterClose(t *testing.T) {
+	pc, memLimit := newMemoryTestSegmentConsumer()
+	dispatched := make(chan struct{})
+	go func() {
+		pc.dispatcher()
+		close(dispatched)
+	}()
+	close(pc.closeCh)
+	<-dispatched
+
+	require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+	assert.Zero(t, memLimit.CurrentUsage(), "the batch that arrived after the drain released its memory")
+	assert.Zero(t, len(pc.queueCh), "the batch does not stay queued for the dispatcher that is gone")
 }
 
 // triggerCountingLimit is a memory limit that counts the triggers registered with it and not
