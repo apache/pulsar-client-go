@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -288,6 +289,10 @@ type dispatcher struct {
 	outstanding      int    // sends submitted whose done callback has not returned
 	flushBelow       uint64 // sends with a smaller order flush their producer after the handoff
 	waiters          []*flushWaiter
+	// droppedLastSeq is the largest LastSequenceID of the segment producers that were dropped,
+	// recorded when each is dropped and again once it is closed, since a dropped producer can still
+	// be acknowledged meanwhile; math.MinInt64 until one is dropped.
+	droppedLastSeq int64
 }
 
 // newDispatcher returns a dispatcher whose segment producers are created by create, with the
@@ -305,12 +310,13 @@ func newDispatcher(r *segmentRouter, create func(segment, ProducerAccessMode) (s
 		cfg.createRetryMax = createRetryMax
 	}
 	return &dispatcher{
-		router:  r,
-		create:  create,
-		cfg:     cfg,
-		log:     l,
-		closing: make(chan struct{}),
-		segs:    make(map[int64]*segState),
+		router:         r,
+		create:         create,
+		cfg:            cfg,
+		log:            l,
+		closing:        make(chan struct{}),
+		segs:           make(map[int64]*segState),
+		droppedLastSeq: math.MinInt64,
 	}
 }
 
@@ -920,6 +926,13 @@ func (d *dispatcher) dropLocked(h *senderHandle, reason error) {
 	if h.ops == 0 {
 		close(h.idle)
 	}
+	d.recordLastSeqLocked(h)
+}
+
+// recordLastSeqLocked records the LastSequenceID of h, which is dropped, so that the producer's
+// LastSequenceID never falls back once h is gone.
+func (d *dispatcher) recordLastSeqLocked(h *senderHandle) {
+	d.droppedLastSeq = max(d.droppedLastSeq, h.sender.LastSequenceID())
 }
 
 // startOpLocked starts an op on h, unless h is dropped.
@@ -949,6 +962,9 @@ func (d *dispatcher) closeSender(x *segState, h *senderHandle) {
 	go func() {
 		<-h.idle
 		h.sender.Close()
+		d.mu.Lock()
+		d.recordLastSeqLocked(h) // with the acknowledgements that came after the drop
+		d.mu.Unlock()
 		close(closed)
 	}()
 	if !d.awaitClose(closed) {
@@ -1254,13 +1270,15 @@ func (d *dispatcher) flushSender(ctx context.Context, h *senderHandle) error {
 	return fromV4Error(err)
 }
 
-// lastSequenceID returns the largest LastSequenceID of the open segment producers, or floor if that
-// is larger. v4 records the sequence id of the first message of each acknowledged entry, so with
-// batching it lags the last message acknowledged.
+// lastSequenceID returns the largest LastSequenceID of the segment producers, open or dropped, or
+// floor if that is larger. It never decreases: a split or a merge drops the producers of the old
+// segments, and the producers of their successors start their sequence again. v4 records the
+// sequence id of the first message of each acknowledged entry, so with batching it lags the last
+// message acknowledged.
 func (d *dispatcher) lastSequenceID(floor int64) int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	last := floor
+	last := max(floor, d.droppedLastSeq)
 	for _, x := range d.segs {
 		if x.sender != nil {
 			last = max(last, x.sender.sender.LastSequenceID())

@@ -421,6 +421,30 @@ func TestProducerInitialSequenceID(t *testing.T) {
 	assert.Equal(t, int64(101), seq)
 }
 
+// TestProducerLastSequenceIDAfterSplit checks LastSequenceID after a split has closed the producer
+// of the only segment, which published every message: it keeps the last acknowledged sequence id
+// before anything is sent to a successor.
+func TestProducerLastSequenceIDAfterSplit(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "producer-lastseq-split")
+	createScalableTopic(t, topic, 1)
+	p := newStringProducer(ctx, t, c, topic)
+	for i := range 10 {
+		_, err := p.Send(ctx, &ProducerMessage[string]{Value: fmt.Sprintf("msg-%d", i)})
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(9), p.LastSequenceID())
+
+	splitSegment(t, topic, scalableMetadata(t, topic).active()[0].SegmentID)
+	require.Eventually(t, func() bool {
+		p.dispatch.mu.Lock()
+		defer p.dispatch.mu.Unlock()
+		return p.dispatch.layout != nil && len(p.dispatch.layout.active) == 2
+	}, 10*time.Second, 10*time.Millisecond, "the producer follows the split")
+	assert.Equal(t, int64(9), p.LastSequenceID(), "the split closed the producer of the old segment")
+}
+
 func TestProducerSplitDuringProduce(t *testing.T) {
 	ctx := testContext(t)
 	c := newTestClient(t)

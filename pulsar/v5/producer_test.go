@@ -20,6 +20,7 @@ package pulsarv5
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -323,6 +324,30 @@ func TestProducerSendFlushesItsSegment(t *testing.T) {
 	require.Eventually(t, func() bool { return fs.get(1).flushCount() == 1 }, 5*time.Second, time.Millisecond,
 		"Send flushes the segment producer instead of waiting for the batch")
 	assert.Equal(t, int64(0), p.LastSequenceID())
+}
+
+// TestProducerLastSequenceIDSurvivesSplit covers LastSequenceID once a split has dropped the only
+// segment producer, which published every message so far: it keeps its value, before any send
+// reaches a successor, whose producer starts its sequence again, and after.
+func TestProducerLastSequenceIDSurvivesSplit(t *testing.T) {
+	fs := newFakeSenders()
+	p := newFakeProducer(t, fs, time.Second)
+	ctx := context.Background()
+
+	for i := range 3 {
+		_, err := p.Send(ctx, &ProducerMessage[string]{Key: "k", Value: fmt.Sprintf("v%d", i)})
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(2), p.LastSequenceID())
+
+	p.dispatch.applyLayout(dispatchLayout(2, dispatchSegment(2, 0, 0x7fff), dispatchSegment(3, 0x8000, 0xffff)))
+	assert.Equal(t, int64(2), p.LastSequenceID(), "the split dropped the producer of the old segment")
+	require.Eventually(t, func() bool { return fs.get(1).isClosed() }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, int64(2), p.LastSequenceID(), "the producer of the old segment is closed")
+
+	_, err := p.Send(ctx, &ProducerMessage[string]{Key: "k", Value: "v3"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), p.LastSequenceID(), "a successor's lower sequence id does not lower it")
 }
 
 func TestProducerCloseReturnsFlushErrors(t *testing.T) {
