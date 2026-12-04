@@ -70,11 +70,10 @@ func main() {
 	}
 	defer tv.Close()
 
+	// ForEach iterates the current snapshot; keys deleted by tombstones are removed
+	// from the map and are absent here. Use ForEachAndListen to receive nil
+	// deletion notifications for subsequent tombstones.
 	if err := tv.ForEach(func(key string, val interface{}) error {
-		if val == nil {
-			fmt.Printf("key=%s deleted (tombstone)\n", key)
-			return nil
-		}
 		fmt.Printf("key=%s value=%s\n", key, *(val.(*string)))
 		return nil
 	}); err != nil {
