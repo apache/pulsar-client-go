@@ -1,0 +1,171 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package internal
+
+import (
+	"encoding/binary"
+	"testing"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar/internal/compression"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestMurmur3_32RawMatchesJava(t *testing.T) {
+	cases := map[string]uint32{
+		"a":        1009084850,
+		"hello":    613153351,
+		"key-1":    2561742240,
+		"order-42": 1259446670,
+		"测试":       4269123640,
+		"":         0,
+	}
+	for k, want := range cases {
+		assert.Equal(t, want, Murmur3_32Raw(k), "key %q", k)
+	}
+	assert.Equal(t, uint32(414258592), Murmur3_32Hash("key-1"))
+}
+
+func TestScalableKeyHashes(t *testing.T) {
+	seg, bucket := ScalableKeyHashes("key-1")
+	assert.Equal(t, uint16(39089), seg)
+	assert.Equal(t, uint16(5536), bucket)
+	seg, bucket = ScalableKeyHashes("测试")
+	assert.Equal(t, uint16(65141), seg)
+	assert.Equal(t, uint16(43064), bucket)
+	seg, bucket = ScalableKeyHashes("")
+	assert.Equal(t, uint16(0), seg)
+	assert.Equal(t, uint16(0), bucket)
+}
+
+func TestBucketOf(t *testing.T) {
+	assert.Equal(t, 0, BucketOf(nil, 0))
+	assert.Equal(t, 0, BucketOf(nil, 0xFFFF))
+	splits := []uint32{0x4000, 0x8000, 0xC000}
+	cases := map[uint16]int{0x0000: 0, 0x3FFF: 0, 0x4000: 1, 0xBFFF: 2, 0xC000: 3, 0xFFFF: 3}
+	for h, want := range cases {
+		assert.Equal(t, want, BucketOf(splits, h), "hash %#x", h)
+	}
+}
+
+func newTestEntryBucketBatcher(t *testing.T, splits []uint32) BatchBuilder {
+	b, err := NewEntryBucketBatcherBuilderProvider(splits)(
+		1000, 1000000, 1000000, "test", 1,
+		pb.CompressionType_NONE, compression.Level(0),
+		&bufferPoolImpl{},
+		NewMetricsProvider(2, map[string]string{}, prometheus.DefaultRegisterer),
+		log.NewLoggerWithLogrus(logrus.StandardLogger()),
+		&mockEncryptor{},
+	)
+	require.NoError(t, err)
+	return b
+}
+
+func addKeyed(t *testing.T, b BatchBuilder, seq *uint64, key string) {
+	md := &pb.SingleMessageMetadata{PayloadSize: proto.Int32(0)}
+	if key != "" {
+		md.PartitionKey = proto.String(key)
+	}
+	require.True(t, b.Add(md, seq, []byte("test"), nil, nil, time.Now(), nil, false, false, 0, 0))
+}
+
+// readFlushedMetadata parses the message metadata out of a serialized frame:
+// totalSize, cmdSize, cmd, magic, checksum, metadataSize, metadata.
+func readFlushedMetadata(t *testing.T, b *FlushBatch) *pb.MessageMetadata {
+	data := b.BatchData.ReadableSlice()
+	off := 4
+	cmdSize := int(binary.BigEndian.Uint32(data[off:]))
+	off += 4 + cmdSize
+	require.Equal(t, uint16(0x0e01), binary.BigEndian.Uint16(data[off:]))
+	off += 2 + 4
+	mdSize := int(binary.BigEndian.Uint32(data[off:]))
+	off += 4
+	md := &pb.MessageMetadata{}
+	require.NoError(t, proto.Unmarshal(data[off:off+mdSize], md))
+	return md
+}
+
+func TestEntryBucketBatcherGroupsByBucketAndStamps(t *testing.T) {
+	b := newTestEntryBucketBatcher(t, []uint32{0x8000})
+	assert.True(t, b.IsMultiBatches())
+	seq := uint64(0)
+	addKeyed(t, b, &seq, "key-1") // 5536
+	addKeyed(t, b, &seq, "hello") // 64071
+	addKeyed(t, b, &seq, "a")     // 27058
+
+	batches := b.FlushBatches()
+	require.Len(t, batches, 2)
+	md0 := readFlushedMetadata(t, batches[0])
+	assert.Equal(t, int32(2), md0.GetNumMessagesInBatch())
+	assert.Equal(t, uint32(5536), md0.GetEntryHashMin())
+	assert.Equal(t, uint32(27058), md0.GetEntryHashMax())
+	md1 := readFlushedMetadata(t, batches[1])
+	assert.Equal(t, uint32(64071), md1.GetEntryHashMin())
+	assert.Equal(t, uint32(64071), md1.GetEntryHashMax())
+	assert.Less(t, batches[0].SequenceID, batches[1].SequenceID)
+	// Bucket batches interleave sequence ids (0 and 2 in the first batch, 1 in the second), so, as
+	// for key-based batches, none may advertise highest_sequence_id: the broker would drop the
+	// second batch as a duplicate of the first one's highest id.
+	assert.Nil(t, md0.HighestSequenceId)
+	assert.Nil(t, md1.HighestSequenceId)
+}
+
+// Discard is how a producer that closes itself takes back the messages of its open batch, to fail
+// them: every bucket's batch must be emptied, so nothing discarded is flushed later.
+func TestEntryBucketBatcherDiscardEmptiesEveryBucket(t *testing.T) {
+	b := newTestEntryBucketBatcher(t, []uint32{0x8000})
+	seq := uint64(0)
+	for _, key := range []string{"key-1", "hello", "a"} { // buckets 0, 1, 0
+		md := &pb.SingleMessageMetadata{PayloadSize: proto.Int32(0), PartitionKey: proto.String(key)}
+		require.True(t, b.Add(md, &seq, []byte("test"), "cb-"+key, nil, time.Now(), nil, false, false, 0, 0))
+	}
+
+	assert.ElementsMatch(t, []interface{}{"cb-key-1", "cb-hello", "cb-a"}, b.Discard())
+	assert.Nil(t, b.FlushBatches())
+
+	addKeyed(t, b, &seq, "key-1")
+	batches := b.FlushBatches()
+	require.Len(t, batches, 1, "a discarded message must not be flushed with the next batch")
+	assert.Equal(t, int32(1), readFlushedMetadata(t, batches[0]).GetNumMessagesInBatch())
+}
+
+func TestEntryBucketBatcherSingleBucketStillStamps(t *testing.T) {
+	b := newTestEntryBucketBatcher(t, nil)
+	seq := uint64(0)
+	addKeyed(t, b, &seq, "hello")
+	batches := b.FlushBatches()
+	require.Len(t, batches, 1)
+	md := readFlushedMetadata(t, batches[0])
+	require.NotNil(t, md.EntryHashMin)
+	assert.Equal(t, uint32(64071), md.GetEntryHashMin())
+	assert.Equal(t, uint32(64071), md.GetEntryHashMax())
+
+	addKeyed(t, b, &seq, "")
+	batches = b.FlushBatches()
+	require.Len(t, batches, 1)
+	md = readFlushedMetadata(t, batches[0])
+	require.NotNil(t, md.EntryHashMin)
+	assert.Equal(t, uint32(0), md.GetEntryHashMin())
+	assert.Equal(t, uint32(0), md.GetEntryHashMax())
+}

@@ -1,0 +1,131 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func qmsg(b byte) *Message[[]byte] {
+	return newMessage[[]byte](&fakeV4Message{payload: []byte{b}}, MessageID{}, "t", BytesSchema())
+}
+
+func TestReceiveQueueFIFOAndBackpressure(t *testing.T) {
+	q := newReceiveQueue[[]byte](2)
+	ctx := context.Background()
+	require.NoError(t, q.push(ctx, qmsg(1)))
+	require.NoError(t, q.push(ctx, qmsg(2)))
+
+	pushed := make(chan error, 1)
+	go func() { pushed <- q.push(ctx, qmsg(3)) }()
+	select {
+	case <-pushed:
+		t.Fatal("push should block while the queue is full")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	m, err := q.pop(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{1}, m.Payload())
+	require.NoError(t, <-pushed)
+	for _, want := range []byte{2, 3} {
+		m, err = q.pop(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{want}, m.Payload())
+	}
+}
+
+func TestReceiveQueuePopBatch(t *testing.T) {
+	q := newReceiveQueue[[]byte](10)
+	ctx := context.Background()
+	for i := byte(0); i < 5; i++ {
+		require.NoError(t, q.push(ctx, qmsg(i)))
+	}
+	b, err := q.popBatch(ctx, 3)
+	require.NoError(t, err)
+	assert.Len(t, b, 3)
+	assert.Equal(t, []byte{0}, b[0].Payload())
+	b, err = q.popBatch(ctx, 10)
+	require.NoError(t, err)
+	assert.Len(t, b, 2)
+
+	require.NoError(t, q.push(ctx, qmsg(9)))
+	b, err = q.popBatch(ctx, 4)
+	require.NoError(t, err)
+	assert.Len(t, b, 1)
+
+	got := make(chan []*Message[[]byte], 1)
+	go func() {
+		r, _ := q.popBatch(ctx, 4)
+		got <- r
+	}()
+	select {
+	case <-got:
+		t.Fatal("popBatch should wait on an empty queue")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, q.push(ctx, qmsg(7)))
+	assert.Len(t, <-got, 1)
+
+	_, err = q.popBatch(ctx, 0)
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+}
+
+func TestReceiveQueueCloseAndContext(t *testing.T) {
+	q := newReceiveQueue[[]byte](1)
+	errc := make(chan error, 3)
+	go func() { _, err := q.pop(context.Background()); errc <- err }()
+	go func() { _, err := q.popBatch(context.Background(), 2); errc <- err }()
+	time.Sleep(50 * time.Millisecond)
+	q.close()
+	for i := 0; i < 2; i++ {
+		assert.ErrorIs(t, <-errc, ErrAlreadyClosed)
+	}
+	assert.ErrorIs(t, q.push(context.Background(), qmsg(1)), ErrAlreadyClosed)
+
+	// A blocked push is woken by close.
+	q2 := newReceiveQueue[[]byte](1)
+	require.NoError(t, q2.push(context.Background(), qmsg(1)))
+	go func() { errc <- q2.push(context.Background(), qmsg(2)) }()
+	time.Sleep(50 * time.Millisecond)
+	q2.close()
+	assert.ErrorIs(t, <-errc, ErrAlreadyClosed)
+
+	// Context cancellation keeps queued messages intact and ordered.
+	q3 := newReceiveQueue[[]byte](2)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	_, err := q3.pop(ctx)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	require.NoError(t, q3.push(context.Background(), qmsg(1)))
+	require.NoError(t, q3.push(context.Background(), qmsg(2)))
+	pctx, pcancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); pcancel() }()
+	assert.ErrorIs(t, q3.push(pctx, qmsg(3)), context.Canceled)
+	for _, want := range []byte{1, 2} {
+		m, err := q3.pop(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, []byte{want}, m.Payload())
+	}
+}

@@ -1268,3 +1268,39 @@ func TestDefaultKeepAliveInterval(t *testing.T) {
 	assert.Equal(t, 30*time.Second, keepAliveInterval,
 		"Default KeepAliveInterval should be 30s")
 }
+
+func TestV4RejectsScalableTopics(t *testing.T) {
+	client, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650"})
+	require.NoError(t, err)
+	defer client.Close()
+
+	for _, name := range []string{
+		"topic://public/default/t",
+		"segment://public/default/t/0000-ffff-0",
+	} {
+		check := func(err error) {
+			t.Helper()
+			var pe *Error
+			require.ErrorAs(t, err, &pe)
+			assert.Equal(t, InvalidTopicName, pe.Result())
+		}
+		domain := strings.SplitN(name, "://", 2)[0]
+
+		_, err := client.CreateProducer(ProducerOptions{Topic: name})
+		check(err)
+		_, err = client.Subscribe(ConsumerOptions{Topic: name, SubscriptionName: "s"})
+		check(err)
+		_, err = client.Subscribe(ConsumerOptions{
+			Topics: []string{"persistent://public/default/ok", name}, SubscriptionName: "s"})
+		check(err)
+		_, err = client.Subscribe(ConsumerOptions{
+			TopicsPattern: domain + "://public/default/.*", SubscriptionName: "s"})
+		check(err)
+		_, err = client.CreateReader(ReaderOptions{Topic: name, StartMessageID: EarliestMessageID()})
+		check(err)
+		_, err = client.CreateTableView(TableViewOptions{Topic: name})
+		check(err)
+		_, err = client.TopicPartitions(name)
+		check(err)
+	}
+}

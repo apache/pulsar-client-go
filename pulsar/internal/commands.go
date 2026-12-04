@@ -236,6 +236,10 @@ func baseCommand(cmdType pb.BaseCommand_Type, msg proto.Message) *pb.BaseCommand
 		cmd.AddSubscriptionToTxn = msg.(*pb.CommandAddSubscriptionToTxn)
 	case pb.BaseCommand_END_TXN:
 		cmd.EndTxn = msg.(*pb.CommandEndTxn)
+	case pb.BaseCommand_SCALABLE_TOPIC_LOOKUP:
+		cmd.ScalableTopicLookup = msg.(*pb.CommandScalableTopicLookup)
+	case pb.BaseCommand_SCALABLE_TOPIC_CLOSE:
+		cmd.ScalableTopicClose = msg.(*pb.CommandScalableTopicClose)
 
 	default:
 		panic(fmt.Sprintf("Missing command type: %v", cmdType))

@@ -1,0 +1,608 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+)
+
+const (
+	queueTestTopic = "topic://public/default/queue"
+	queueTestWait  = 5 * time.Second
+)
+
+func TestSubscribeQueueValidatesOptions(t *testing.T) {
+	// Nothing listens on this address, so a check made after network I/O fails differently.
+	c, err := NewClient(ClientOptions{URL: "pulsar://127.0.0.1:1", Logger: quietLogger()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	valid := QueueConsumerOptions{Topic: queueTestTopic, Subscription: "sub"}
+	negativeNackDelay := valid
+	negativeNackDelay.NackRedeliveryDelay = -time.Second
+	tests := []struct {
+		name   string
+		client *Client
+		schema *Schema[string]
+		opts   QueueConsumerOptions
+	}{
+		{name: "nil client", schema: StringSchema(), opts: valid},
+		{name: "empty topic", client: c, schema: StringSchema(), opts: QueueConsumerOptions{Subscription: "sub"}},
+		{name: "empty subscription", client: c, schema: StringSchema(), opts: QueueConsumerOptions{Topic: queueTestTopic}},
+		{name: "nil schema", client: c, opts: valid},
+		{name: "negative nack delay", client: c, schema: StringSchema(), opts: negativeNackDelay},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			q, err := SubscribeQueue(ctx, tt.client, tt.schema, tt.opts)
+			assert.Nil(t, q)
+			assert.ErrorIs(t, err, ErrInvalidConfiguration)
+		})
+	}
+}
+
+func TestQueueAckRoutesBySegment(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1, 2}, nil))
+	ctx := context.Background()
+	onSeg1 := pulsar.NewMessageID(11, 1, -1, 0)
+	onSeg2 := pulsar.NewMessageID(22, 2, -1, 0)
+
+	require.NoError(t, q.Ack(ctx, newMessageID(2, onSeg2)))
+	q.Nack(newMessageID(1, onSeg1))
+	assert.Equal(t, []pulsar.MessageID{onSeg2}, fr.receiver(2).acked())
+	assert.Equal(t, []pulsar.MessageID{onSeg1}, fr.receiver(1).nacked())
+
+	// The id of a segment that is not attached, and the zero id, are dropped.
+	assert.NoError(t, q.Ack(ctx, newMessageID(9, onSeg1)))
+	q.Nack(newMessageID(9, onSeg1))
+	assert.NoError(t, q.Ack(ctx, MessageID{}))
+	q.Nack(MessageID{})
+	assert.NoError(t, q.Ack(ctx, EarliestMessageID()))
+
+	assert.Empty(t, fr.receiver(1).acked())
+	assert.Equal(t, []pulsar.MessageID{onSeg2}, fr.receiver(2).acked())
+	assert.Equal(t, []pulsar.MessageID{onSeg1}, fr.receiver(1).nacked())
+	assert.Empty(t, fr.receiver(2).nacked())
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, q.Ack(cancelled, newMessageID(2, onSeg2)), context.Canceled)
+	assert.Len(t, fr.receiver(2).acked(), 1, "an Ack whose ctx has ended is not sent")
+}
+
+func TestSegmentConsumerOptions(t *testing.T) {
+	schema := StringSchema().v4Schema()
+	policy := constantNackBackoff(3 * time.Second)
+	dec := &MessageDecryptionInfo{ConsumerCryptoFailureAction: 1}
+	props := map[string]string{"app": "x"}
+	o := QueueConsumerOptions{
+		Topic:                  queueTestTopic,
+		Subscription:           "sub",
+		Name:                   "c",
+		InitialPosition:        SubscriptionPositionEarliest,
+		SubscriptionProperties: props,
+		ReceiverQueueSize:      7,
+		AckGroupTime:           3 * time.Millisecond,
+		MaxAckGroupSize:        5,
+		NackRedeliveryDelay:    9 * time.Second,
+		NackBackoffPolicy:      policy,
+		PriorityLevel:          2,
+		Decryption:             dec,
+	}
+	regular := segment{id: 3, attachTopic: "segment://public/default/queue/0000-7fff-3"}
+	legacy := segment{id: 0, attachTopic: "persistent://public/default/queue-partition-0", legacy: true}
+
+	v := segmentConsumerOptions(o, schema, regular)
+	assert.Equal(t, regular.attachTopic, v.Topic)
+	assert.Equal(t, "sub", v.SubscriptionName)
+	assert.Equal(t, pulsar.Shared, v.Type)
+	assert.Equal(t, "c-seg-3", v.Name)
+	assert.Equal(t, pulsar.SubscriptionPositionEarliest, v.SubscriptionInitialPosition)
+	assert.Equal(t, props, v.SubscriptionProperties)
+	assert.Nil(t, v.Properties, "only legacy segments are marked as V5-managed")
+	assert.Equal(t, 7, v.ReceiverQueueSize)
+	assert.Equal(t, &pulsar.AckGroupingOptions{MaxTime: 3 * time.Millisecond, MaxSize: 5}, v.AckGroupingOptions)
+	assert.Equal(t, 9*time.Second, v.NackRedeliveryDelay)
+	require.NotNil(t, v.NackBackoffPolicy)
+	assert.Equal(t, 3*time.Second, v.NackBackoffPolicy.Next(1), "the policy gives the delays")
+	assert.Equal(t, 2, v.PriorityLevel)
+	assert.Same(t, schema, v.Schema)
+	assert.Nil(t, v.DLQ, "the V5 consumer handles dead letters itself")
+	assert.False(t, v.RetryEnable)
+	// v4 writes the MessageCrypto it creates through the options, so each segment needs its own
+	// copy of the decryption settings.
+	require.NotNil(t, v.Decryption)
+	assert.NotSame(t, dec, v.Decryption)
+	assert.Equal(t, *dec, *v.Decryption)
+	v.SubscriptionProperties["app"] = "changed"
+	assert.Equal(t, "x", props["app"], "each segment gets its own copy of the subscription properties")
+
+	l := segmentConsumerOptions(o, schema, legacy)
+	assert.Equal(t, map[string]string{"__pulsar.v5.managed": "true"}, l.Properties)
+	assert.Equal(t, "c-seg-0", l.Name)
+	assert.NotSame(t, v.Decryption, l.Decryption)
+
+	o.Name, o.InitialPosition, o.Decryption = "", SubscriptionPositionLatest, nil
+	v = segmentConsumerOptions(o, schema, regular)
+	assert.Empty(t, v.Name, "no name is generated when the user sets none")
+	assert.Equal(t, pulsar.SubscriptionPositionLatest, v.SubscriptionInitialPosition)
+	assert.Nil(t, v.Decryption)
+}
+
+// TestSegmentConsumerOptionsPassNackBackoff covers the NackBackoffPolicy reaching the segment
+// consumer unchanged: v4 bounds the tick of its nack tracker itself, also for a policy that gives 0.
+func TestSegmentConsumerOptionsPassNackBackoff(t *testing.T) {
+	o := QueueConsumerOptions{Topic: queueTestTopic, Subscription: "sub"}
+	for _, policy := range []constantNackBackoff{0, constantNackBackoff(time.Minute)} {
+		o.NackBackoffPolicy = policy
+		assert.Equal(t, NackBackoffPolicy(policy), segmentConsumerOptions(o, nil, queueSegment(1)).NackBackoffPolicy)
+	}
+	o.NackBackoffPolicy = nil
+	assert.Nil(t, segmentConsumerOptions(o, nil, queueSegment(1)).NackBackoffPolicy)
+}
+
+// TestQueueConsumerAcksJavaMessageIDs acks and nacks ids that Java V5 encoded. A Java consumer sets
+// partition -1 in the id of a message of a segment topic, which is not partitioned, and the index of
+// the partition for a legacy segment, while the consumer of a segment routes an id by its partition
+// index to its only partition consumer, at index 0.
+func TestQueueConsumerAcksJavaMessageIDs(t *testing.T) {
+	vectors := loadMessageIDVectors(t)
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{2, 3}, nil))
+	ctx := context.Background()
+
+	for _, name := range []string{"segment", "batched segment", "legacy segment"} {
+		id := vectors.javaEncodedID(t, name)
+		require.NotZero(t, id.v4ID().PartitionIdx(), "%s: the id has a partition index other than 0", name)
+		require.NoError(t, q.Ack(ctx, id), name)
+		q.Nack(id)
+	}
+	assertRouted := func(got []pulsar.MessageID, want ...MessageID) {
+		t.Helper()
+		require.Len(t, got, len(want))
+		for i, w := range want {
+			assert.Equal(t, int32(0), got[i].PartitionIdx())
+			assert.Equal(t, w.v4ID().LedgerID(), got[i].LedgerID())
+			assert.Equal(t, w.v4ID().EntryID(), got[i].EntryID())
+			assert.Equal(t, w.v4ID().BatchIdx(), got[i].BatchIdx())
+			assert.Equal(t, w.v4ID().BatchSize(), got[i].BatchSize())
+		}
+	}
+	onSeg3 := []MessageID{vectors.javaEncodedID(t, "segment"), vectors.javaEncodedID(t, "batched segment")}
+	assertRouted(fr.receiver(3).acked(), onSeg3...)
+	assertRouted(fr.receiver(3).nacked(), onSeg3...)
+	assertRouted(fr.receiver(2).acked(), vectors.javaEncodedID(t, "legacy segment"))
+	assertRouted(fr.receiver(2).nacked(), vectors.javaEncodedID(t, "legacy segment"))
+}
+
+func TestQueueConsumerOptionDefaults(t *testing.T) {
+	o := withQueueDefaults(QueueConsumerOptions{})
+	assert.Equal(t, 1000, o.ReceiverQueueSize)
+	assert.Equal(t, 100*time.Millisecond, o.AckGroupTime)
+	assert.Equal(t, uint32(1000), o.MaxAckGroupSize)
+
+	set := QueueConsumerOptions{ReceiverQueueSize: 5, AckGroupTime: time.Second, MaxAckGroupSize: 1}
+	assert.Equal(t, set, withQueueDefaults(set), "values that are set are kept")
+}
+
+func TestQueueConsumerReconcilesLayouts(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+	assert.Equal(t, []int64{1}, attachedSegments(q))
+	assert.Equal(t, queueTestTopic, q.Topic())
+	assert.Equal(t, "sub", q.Subscription())
+
+	// A split seals 1 and creates 2 and 3, which are attached; the sealed segment stays attached.
+	q.onLayout(queueLayout(2, []int64{2, 3}, []int64{1}))
+	require.Eventually(t, func() bool { return slices.Equal([]int64{1, 2, 3}, attachedSegments(q)) },
+		queueTestWait, time.Millisecond)
+	assert.False(t, fr.receiver(1).isClosed())
+
+	// A stale layout is ignored.
+	q.onLayout(queueLayout(1, []int64{1}, nil))
+	assert.Equal(t, uint64(2), q.latest.Load().epoch)
+
+	// A segment that leaves the layout is detached and its consumer closed.
+	q.onLayout(queueLayout(3, []int64{2, 3}, nil))
+	require.Eventually(t, func() bool { return fr.receiver(1).isClosed() }, queueTestWait, time.Millisecond)
+	assert.Equal(t, []int64{2, 3}, attachedSegments(q))
+	assert.Equal(t, 1, fr.attempts(2), "an attached segment is not subscribed again")
+
+	// The messages of every segment are received, with the segment and the topic.
+	ctx := testContext(t)
+	fr.receiver(3).deliver(pulsar.NewMessageID(30, 1, -1, 0), "from 3")
+	m, err := q.Receive(ctx)
+	require.NoError(t, err)
+	v, err := m.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "from 3", v)
+	assert.Equal(t, int64(3), m.ID().segment())
+	assert.Equal(t, pulsar.NewMessageID(30, 1, -1, 0), m.ID().v4ID())
+	assert.Equal(t, queueTestTopic, m.Topic())
+}
+
+func TestQueueConsumerRetriesFailedSubscribes(t *testing.T) {
+	fr := newFakeReceivers()
+	down := newError(CategoryNotConnected, "broker down", nil)
+	fr.fail(1, down, down)
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1, 2}, nil))
+
+	require.Eventually(t, func() bool { return slices.Equal([]int64{1, 2}, attachedSegments(q)) },
+		queueTestWait, time.Millisecond, "the failed subscribe is retried")
+	assert.Equal(t, 3, fr.attempts(1))
+	assert.Equal(t, 1, fr.attempts(2))
+}
+
+func TestQueueConsumerInitialFatalFailure(t *testing.T) {
+	for _, sentinel := range []*Error{ErrNotFound, ErrAuthentication, ErrAuthorization, ErrIncompatibleSchema,
+		ErrInvalidConfiguration} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			fr := newFakeReceivers()
+			fr.fail(2, newError(sentinel.Category, "rejected", nil))
+			c := newFakeQueueClient()
+			q, err := startQueueConsumer(t, c, fr, QueueConsumerOptions{}, queueLayout(1, []int64{1, 2}, nil))
+			assert.Nil(t, q)
+			assert.ErrorIs(t, err, sentinel)
+			require.NotNil(t, fr.receiver(1), "segment 1 was subscribed")
+			assert.True(t, fr.receiver(1).isClosed(), "the segments already attached are closed")
+			c.mu.Lock()
+			children := len(c.children)
+			c.mu.Unlock()
+			assert.Zero(t, children, "the consumer left the client")
+		})
+	}
+}
+
+func TestQueueConsumerCloseReleasesLoops(t *testing.T) {
+	fr := newFakeReceivers()
+	c := newFakeQueueClient()
+	q, err := startQueueConsumer(t, c, fr, QueueConsumerOptions{ReceiverQueueSize: 1},
+		queueLayout(1, []int64{1, 2}, nil))
+	require.NoError(t, err)
+	assert.True(t, isChild(c, q), "the client owns the consumer")
+
+	// The queue holds one message, so the loop of segment 1 blocks in push with the second one,
+	// while the loop of segment 2 blocks in Receive.
+	fr.receiver(1).deliver(pulsar.NewMessageID(1, 1, -1, 0), "a")
+	fr.receiver(1).deliver(pulsar.NewMessageID(1, 2, -1, 0), "b")
+	require.Eventually(t, func() bool { return fr.receiver(1).undelivered() == 0 }, queueTestWait, time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- q.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(queueTestWait):
+		require.FailNow(t, "Close did not return")
+	}
+	assert.True(t, fr.receiver(1).isClosed())
+	assert.True(t, fr.receiver(2).isClosed())
+	assert.False(t, isChild(c, q), "a closed consumer leaves the client")
+	assert.NoError(t, q.Close(), "Close is idempotent")
+
+	ctx := testContext(t)
+	_, err = q.Receive(ctx)
+	assert.ErrorIs(t, err, ErrAlreadyClosed)
+	_, err = q.ReceiveBatch(ctx, 10)
+	assert.ErrorIs(t, err, ErrAlreadyClosed)
+	assert.ErrorIs(t, q.Ack(ctx, newMessageID(1, pulsar.NewMessageID(1, 1, -1, 0))), ErrAlreadyClosed)
+	q.Nack(newMessageID(1, pulsar.NewMessageID(1, 1, -1, 0)))
+	assert.Empty(t, fr.receiver(1).acked())
+	assert.Empty(t, fr.receiver(1).nacked())
+}
+
+func TestQueueConsumerResubscribesLostSegment(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+	lost := fr.receiver(1)
+
+	// v4 closes a consumer on its own when it gives up reconnecting it.
+	lost.Close()
+	require.Eventually(t, func() bool {
+		return fr.attempts(1) == 2 && slices.Equal([]int64{1}, attachedSegments(q))
+	}, queueTestWait, time.Millisecond, "the segment is subscribed again")
+
+	id := pulsar.NewMessageID(5, 5, -1, 0)
+	require.NoError(t, q.Ack(context.Background(), newMessageID(1, id)))
+	assert.Equal(t, []pulsar.MessageID{id}, fr.receiver(1).acked(), "acks go to the new consumer")
+	assert.Empty(t, lost.acked())
+}
+
+func TestQueueConsumerMessagesIterator(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+	for i := range 3 {
+		fr.receiver(1).deliver(pulsar.NewMessageID(1, int64(i), -1, 0), fmt.Sprintf("m%d", i))
+	}
+
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	var got []string
+	var errs []error
+	for m, err := range q.Messages(ctx) {
+		if err != nil {
+			errs = append(errs, err)
+			if len(errs) > 1 {
+				break
+			}
+			continue // the iterator stops by itself after the first error
+		}
+		v, verr := m.Value()
+		require.NoError(t, verr)
+		got = append(got, v)
+		if len(got) == 3 {
+			cancel()
+		}
+	}
+	assert.Equal(t, []string{"m0", "m1", "m2"}, got)
+	require.Len(t, errs, 1, "the iterator stops after the first error")
+	assert.ErrorIs(t, errs[0], context.Canceled)
+
+	batchCtx := testContext(t)
+	fr.receiver(1).deliver(pulsar.NewMessageID(1, 10, -1, 0), "b0")
+	fr.receiver(1).deliver(pulsar.NewMessageID(1, 11, -1, 0), "b1")
+	require.Eventually(t, func() bool { return fr.receiver(1).undelivered() == 0 }, queueTestWait, time.Millisecond)
+	var batch []string
+	for len(batch) < 2 {
+		ms, err := q.ReceiveBatch(batchCtx, 10)
+		require.NoError(t, err)
+		for _, m := range ms {
+			v, _ := m.Value()
+			batch = append(batch, v)
+		}
+	}
+	assert.Equal(t, []string{"b0", "b1"}, batch)
+}
+
+// constantNackBackoff is a NackBackoffPolicy that always returns the same delay.
+type constantNackBackoff time.Duration
+
+func (c constantNackBackoff) Next(uint32) time.Duration { return time.Duration(c) }
+
+// queueSegment returns segment id of the queue test topic. The hash range does not matter to a
+// queue consumer.
+func queueSegment(id int64) segment {
+	return segment{id: id, hashStart: 0, hashEnd: 0xffff,
+		attachTopic: fmt.Sprintf("segment://public/default/queue/0000-ffff-%d", id)}
+}
+
+// queueLayout returns a layout of the queue test topic with the given epoch, active and sealed
+// segments.
+func queueLayout(epoch uint64, active, sealed []int64) *segmentLayout {
+	l := &segmentLayout{epoch: epoch, topic: queueTestTopic}
+	for _, id := range active {
+		l.active = append(l.active, queueSegment(id))
+	}
+	for _, id := range sealed {
+		l.sealed = append(l.sealed, queueSegment(id))
+	}
+	return l
+}
+
+// newFakeQueueClient returns a client that is never connected, for consumers whose segment
+// consumers are fakes.
+func newFakeQueueClient() *Client {
+	return &Client{
+		internals: &v5bridge.ClientInternals{Logger: log.DefaultNopLogger(), OperationTimeout: time.Second},
+		children:  make(map[child]struct{}),
+	}
+}
+
+// startQueueConsumer starts a queue consumer of string values on c and the layout l, whose segment
+// consumers come from fr. Its DAG watch is never connected. A consumer that starts is closed when
+// the test ends.
+func startQueueConsumer(t *testing.T, c *Client, fr *fakeReceivers, o QueueConsumerOptions,
+	l *segmentLayout) (*QueueConsumer[string], error) {
+	t.Helper()
+	if o.Topic == "" {
+		o.Topic = queueTestTopic
+	}
+	if o.Subscription == "" {
+		o.Subscription = "sub"
+	}
+	q := newQueueConsumer(c, StringSchema(), o, fr.subscribe)
+	if err := q.start(testContext(t), l); err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = q.Close() })
+	return q, nil
+}
+
+// startFakeQueueConsumer is startQueueConsumer with the default options on a new fake client, and
+// fails the test if the consumer does not start.
+func startFakeQueueConsumer(t *testing.T, fr *fakeReceivers, l *segmentLayout) *QueueConsumer[string] {
+	t.Helper()
+	q, err := startQueueConsumer(t, newFakeQueueClient(), fr, QueueConsumerOptions{}, l)
+	require.NoError(t, err)
+	return q
+}
+
+// attachedSegments returns the ids of the segments with a working consumer, sorted.
+func attachedSegments[T any](q *QueueConsumer[T]) []int64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	ids := make([]int64, 0, len(q.segs))
+	for id, sc := range q.segs {
+		if sc.recv != nil && !sc.failed {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// fakeReceivers creates fakeReceivers as the consumers of segments.
+type fakeReceivers struct {
+	mu       sync.Mutex
+	bySeg    map[int64][]*fakeReceiver // the receivers created for each segment, in order
+	tries    map[int64]int             // the subscribes of each segment
+	failNext map[int64][]error         // the outcomes of the next subscribes of a segment
+}
+
+func newFakeReceivers() *fakeReceivers {
+	return &fakeReceivers{
+		bySeg:    make(map[int64][]*fakeReceiver),
+		tries:    make(map[int64]int),
+		failNext: make(map[int64][]error),
+	}
+}
+
+// fail makes the next subscribes of segment id fail with errs, in order.
+func (fr *fakeReceivers) fail(id int64, errs ...error) {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	fr.failNext[id] = append(fr.failNext[id], errs...)
+}
+
+func (fr *fakeReceivers) subscribe(seg segment) (segmentReceiver, error) {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	fr.tries[seg.id]++
+	if errs := fr.failNext[seg.id]; len(errs) > 0 {
+		fr.failNext[seg.id] = errs[1:]
+		return nil, errs[0]
+	}
+	r := &fakeReceiver{msgs: make(chan pulsar.Message, 16), closed: make(chan struct{})}
+	fr.bySeg[seg.id] = append(fr.bySeg[seg.id], r)
+	return r, nil
+}
+
+// receiver returns the last receiver created for segment id, or nil.
+func (fr *fakeReceivers) receiver(id int64) *fakeReceiver {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	if rs := fr.bySeg[id]; len(rs) > 0 {
+		return rs[len(rs)-1]
+	}
+	return nil
+}
+
+func (fr *fakeReceivers) attempts(id int64) int {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	return fr.tries[id]
+}
+
+// fakeReceiver is a segmentReceiver that delivers the messages passed to deliver and records the
+// acks and nacks.
+type fakeReceiver struct {
+	msgs chan pulsar.Message
+
+	mu        sync.Mutex
+	acks      []pulsar.MessageID
+	nacks     []pulsar.MessageID
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+var _ segmentReceiver = (*fakeReceiver)(nil)
+
+// deliver makes Receive return a message with the given id and payload.
+func (f *fakeReceiver) deliver(id pulsar.MessageID, payload string) {
+	f.msgs <- receivedMessage{fakeV4Message: &fakeV4Message{payload: []byte(payload)}, id: id}
+}
+
+// undelivered returns the number of messages that Receive has not returned yet.
+func (f *fakeReceiver) undelivered() int { return len(f.msgs) }
+
+// Receive returns the next message, or fails once the receiver is closed, as v4 does.
+func (f *fakeReceiver) Receive(ctx context.Context) (pulsar.Message, error) {
+	select {
+	case <-f.closed:
+		return nil, errors.New("consumer closed")
+	default:
+	}
+	select {
+	case m := <-f.msgs:
+		return m, nil
+	case <-f.closed:
+		return nil, errors.New("consumer closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// AckID records the ack of id. Like the v4 consumer of a segment, whose only partition consumer has
+// index 0, it fails for an id with another partition index.
+func (f *fakeReceiver) AckID(id pulsar.MessageID) error {
+	if p := id.PartitionIdx(); p != 0 {
+		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acks = append(f.acks, id)
+	return nil
+}
+
+// NackID records the nack of id. Like the v4 consumer of a segment, it drops an id whose partition
+// index is not 0.
+func (f *fakeReceiver) NackID(id pulsar.MessageID) {
+	if id.PartitionIdx() != 0 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nacks = append(f.nacks, id)
+}
+
+func (f *fakeReceiver) Close() { f.closeOnce.Do(func() { close(f.closed) }) }
+
+func (f *fakeReceiver) isClosed() bool {
+	select {
+	case <-f.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *fakeReceiver) acked() []pulsar.MessageID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.acks)
+}
+
+func (f *fakeReceiver) nacked() []pulsar.MessageID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.nacks)
+}
+
+// receivedMessage is a v4 message with an id, as a segment consumer returns it.
+type receivedMessage struct {
+	*fakeV4Message
+	id pulsar.MessageID
+}
+
+func (m receivedMessage) ID() pulsar.MessageID { return m.id }

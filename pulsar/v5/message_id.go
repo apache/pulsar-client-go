@@ -1,0 +1,305 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"cmp"
+	"encoding/binary"
+	"fmt"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+)
+
+// noSegment is the segment id carried by the earliest and latest sentinels.
+const noSegment int64 = -1
+
+// MessageID identifies a message on a scalable topic. It is opaque,
+// comparable within a segment, and serializable with Bytes. The byte layout is
+// byte-compatible with Java V5's MessageIdV5. The zero MessageID identifies no
+// message: Compare sorts it before every other id, and String returns
+// "MessageIdV5{}".
+type MessageID struct {
+	segmentID int64
+	v4        pulsar.MessageID
+	// positions is the per-segment position vector used for cumulative ack.
+	positions map[int64]pulsar.MessageID
+	// parentTopic is set only by multi-topic consumers; nil otherwise.
+	parentTopic *string
+	// multiTopic is the cross-topic position vector; nil when absent.
+	multiTopic map[string]map[int64]pulsar.MessageID
+}
+
+// EarliestMessageID returns the sentinel that positions at the start of a topic.
+func EarliestMessageID() MessageID {
+	return MessageID{segmentID: noSegment, v4: pulsar.EarliestMessageID()}
+}
+
+// LatestMessageID returns the sentinel that positions at the end of a topic.
+func LatestMessageID() MessageID {
+	return MessageID{segmentID: noSegment, v4: pulsar.LatestMessageID()}
+}
+
+func newMessageID(segmentID int64, v4 pulsar.MessageID) MessageID {
+	return MessageID{segmentID: segmentID, v4: v4}
+}
+
+// segment returns the id of the segment of the message.
+func (id MessageID) segment() int64 { return id.segmentID }
+
+// v4ID returns the id of the message in its segment, nil for the zero MessageID.
+func (id MessageID) v4ID() pulsar.MessageID { return id.v4 }
+
+// Bytes serializes the id. Sections 4 and 5 are always written, as -1 when absent.
+func (id MessageID) Bytes() []byte {
+	v4 := id.v4
+	if v4 == nil {
+		v4 = pulsar.EarliestMessageID()
+	}
+	buf := make([]byte, 0, 64)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(id.segmentID))
+	buf = appendBlock(buf, v4.Serialize())
+	buf = appendSegmentVector(buf, id.positions)
+	if id.parentTopic == nil {
+		buf = binary.BigEndian.AppendUint32(buf, ^uint32(0))
+	} else {
+		buf = appendBlock(buf, []byte(*id.parentTopic))
+	}
+	if id.multiTopic == nil {
+		buf = binary.BigEndian.AppendUint32(buf, ^uint32(0))
+	} else {
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(id.multiTopic)))
+		for topic, vec := range id.multiTopic {
+			buf = appendBlock(buf, []byte(topic))
+			buf = appendSegmentVector(buf, vec)
+		}
+	}
+	return buf
+}
+
+func appendBlock(buf, b []byte) []byte {
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(b)))
+	return append(buf, b...)
+}
+
+func appendSegmentVector(buf []byte, vec map[int64]pulsar.MessageID) []byte {
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(vec)))
+	for seg, mid := range vec {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(seg))
+		buf = appendBlock(buf, mid.Serialize())
+	}
+	return buf
+}
+
+// ParseMessageID decodes bytes produced by Bytes or by Java V5's
+// MessageIdV5.toByteArray. Malformed input yields ErrInvalidConfiguration.
+func ParseMessageID(b []byte) (MessageID, error) {
+	if len(b) < 12 {
+		return MessageID{}, malformedID("too short", nil)
+	}
+	r := idReader{b: b}
+	return r.readID()
+}
+
+func malformedID(msg string, cause error) error {
+	return newError(CategoryInvalidConfiguration, "invalid MessageID data: "+msg, cause)
+}
+
+type idReader struct {
+	b []byte
+}
+
+func (r *idReader) remaining() int { return len(r.b) }
+
+func (r *idReader) i64() (int64, error) {
+	if len(r.b) < 8 {
+		return 0, malformedID("truncated", nil)
+	}
+	v := int64(binary.BigEndian.Uint64(r.b))
+	r.b = r.b[8:]
+	return v, nil
+}
+
+func (r *idReader) i32() (int32, error) {
+	if len(r.b) < 4 {
+		return 0, malformedID("truncated", nil)
+	}
+	v := int32(binary.BigEndian.Uint32(r.b))
+	r.b = r.b[4:]
+	return v, nil
+}
+
+// block reads a 4-byte length followed by that many bytes.
+func (r *idReader) block(what string) ([]byte, error) {
+	n, err := r.i32()
+	if err != nil {
+		return nil, err
+	}
+	return r.take(n, what)
+}
+
+func (r *idReader) take(n int32, what string) ([]byte, error) {
+	if n < 0 || int(n) > len(r.b) {
+		return nil, malformedID("bad "+what+" length", nil)
+	}
+	out := r.b[:n]
+	r.b = r.b[n:]
+	return out, nil
+}
+
+func (r *idReader) v4ID(what string) (pulsar.MessageID, error) {
+	raw, err := r.block(what)
+	if err != nil {
+		return nil, err
+	}
+	mid, err := pulsar.DeserializeMessageID(raw)
+	if err != nil {
+		return nil, malformedID("bad "+what, err)
+	}
+	return mid, nil
+}
+
+func (r *idReader) segmentVector() (map[int64]pulsar.MessageID, error) {
+	count, err := r.i32()
+	if err != nil {
+		return nil, err
+	}
+	if count < 0 {
+		return nil, malformedID("bad segment count", nil)
+	}
+	out := make(map[int64]pulsar.MessageID)
+	for i := int32(0); i < count; i++ {
+		seg, err := r.i64()
+		if err != nil {
+			return nil, err
+		}
+		mid, err := r.v4ID("inner id")
+		if err != nil {
+			return nil, err
+		}
+		out[seg] = mid
+	}
+	return out, nil
+}
+
+// parentTopic reads section 4; nil means absent.
+func (r *idReader) parentTopic() (*string, error) {
+	n, err := r.i32()
+	if err != nil {
+		return nil, err
+	}
+	if n < -1 {
+		return nil, malformedID("bad parent-topic length", nil)
+	}
+	if n == -1 {
+		return nil, nil
+	}
+	raw, err := r.take(n, "parent-topic")
+	if err != nil {
+		return nil, err
+	}
+	s := string(raw)
+	return &s, nil
+}
+
+// multiTopicVector reads section 5; nil means absent.
+func (r *idReader) multiTopicVector() (map[string]map[int64]pulsar.MessageID, error) {
+	n, err := r.i32()
+	if err != nil {
+		return nil, err
+	}
+	if n < -1 {
+		return nil, malformedID("bad topic count", nil)
+	}
+	if n == -1 {
+		return nil, nil
+	}
+	out := make(map[string]map[int64]pulsar.MessageID)
+	for i := int32(0); i < n; i++ {
+		raw, err := r.block("topic")
+		if err != nil {
+			return nil, err
+		}
+		vec, err := r.segmentVector()
+		if err != nil {
+			return nil, err
+		}
+		out[string(raw)] = vec
+	}
+	return out, nil
+}
+
+func (r *idReader) readID() (MessageID, error) {
+	var id MessageID
+	var err error
+	if id.segmentID, err = r.i64(); err != nil {
+		return MessageID{}, err
+	}
+	if id.v4, err = r.v4ID("v4 id"); err != nil {
+		return MessageID{}, err
+	}
+	// Sections 3 to 5 are optional when reading; missing ones count as absent.
+	if r.remaining() > 0 {
+		if id.positions, err = r.segmentVector(); err != nil {
+			return MessageID{}, err
+		}
+	}
+	if r.remaining() > 0 {
+		if id.parentTopic, err = r.parentTopic(); err != nil {
+			return MessageID{}, err
+		}
+	}
+	if r.remaining() > 0 {
+		if id.multiTopic, err = r.multiTopicVector(); err != nil {
+			return MessageID{}, err
+		}
+	}
+	return id, nil
+}
+
+// Compare orders by segment id, then by ledger, entry and batch index. Within
+// one segment this matches publish order. The zero MessageID sorts before every
+// other id, and two zero ids compare equal.
+func (id MessageID) Compare(o MessageID) int {
+	switch {
+	case id.v4 == nil && o.v4 == nil:
+		return 0
+	case id.v4 == nil:
+		return -1
+	case o.v4 == nil:
+		return 1
+	}
+	if c := cmp.Compare(id.segmentID, o.segmentID); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(id.v4.LedgerID(), o.v4.LedgerID()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(id.v4.EntryID(), o.v4.EntryID()); c != 0 {
+		return c
+	}
+	return cmp.Compare(id.v4.BatchIdx(), o.v4.BatchIdx())
+}
+
+// String returns MessageIdV5{segment=<id>, id=<v4 id>, positions=<n>}, as Java
+// does, or MessageIdV5{} for the zero MessageID.
+func (id MessageID) String() string {
+	if id.v4 == nil {
+		return "MessageIdV5{}"
+	}
+	return fmt.Sprintf("MessageIdV5{segment=%d, id=%v, positions=%d}", id.segmentID, id.v4, len(id.positions))
+}
