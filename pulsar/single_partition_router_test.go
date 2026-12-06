@@ -52,8 +52,7 @@ func TestNewSinglePartitionRouterWithKey(t *testing.T) {
 		Payload: []byte("message 2"),
 		Key:     "my-key",
 	}, numPartitions)
-	// The Java client routes "my-key" to partition 2 of 3.
-	assert.Equal(t, 2, p)
+	assert.Equal(t, 1, p)
 
 	p2 := router(&ProducerMessage{
 		Key:     "my-key",

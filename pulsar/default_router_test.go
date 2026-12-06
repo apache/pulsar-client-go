@@ -113,8 +113,7 @@ func TestDefaultRouterNoRoutingBecausePartitionKeyIsSpecified(t *testing.T) {
 		Key:     "my-key",
 		Payload: []byte("message 1"),
 	}, 3)
-	// The Java client routes "my-key" to partition 2 of 3.
-	assert.Equal(t, 2, p1)
+	assert.Equal(t, 1, p1)
 
 	p2 := router(&ProducerMessage{
 		Key:     "my-key",
@@ -149,61 +148,48 @@ func TestDefaultRouterNoRoutingBecauseOnlyOnePartition(t *testing.T) {
 	assert.Equal(t, 0, p5)
 }
 
-func TestDefaultRouterRoutesKeysLikeJavaClient(t *testing.T) {
+func TestDefaultRouterKeepsPartitionsWithDefaultHashingScheme(t *testing.T) {
+	// The partitions are the ones a v0.21.0 producer picked on a topic with 7 partitions.
+	uuidKey := "9e3779b1-8d4a-4f6b-9e2c-000000009e37"
+	v0210Partitions := []struct {
+		scheme    HashingScheme
+		message   ProducerMessage
+		partition int
+	}{
+		{JavaStringHash, ProducerMessage{Key: "hello"}, 0},
+		{JavaStringHash, ProducerMessage{Key: "order-0"}, 4},
+		{JavaStringHash, ProducerMessage{Key: uuidKey}, 1},
+		{JavaStringHash, ProducerMessage{Key: "Ünïcødé-0"}, 0},
+		{JavaStringHash, ProducerMessage{Key: "order-0", OrderingKey: uuidKey}, 1},
+		{Murmur3_32Hash, ProducerMessage{Key: "order-0"}, 5},
+		{Murmur3_32Hash, ProducerMessage{Key: "order-0", OrderingKey: uuidKey}, 4},
+	}
+
+	for _, p := range v0210Partitions {
+		router := newDefaultRouterForScheme(p.scheme, 20, 100, oneHourPublishMaxDelay, false)
+		assert.Equal(t, p.partition, router(&p.message, 7), "scheme %d, message %+v", p.scheme, p.message)
+	}
+}
+
+func TestDefaultRouterRoutesLikeJavaClientWithJavaCompatibleStringHash(t *testing.T) {
 	// The partitions are the ones the Java client's default router in Pulsar 4.0.14 picks
-	// for these keys on a topic with 7 partitions.
+	// on a topic with 7 partitions. It routes by the key and ignores the ordering key.
+	uuidKey := "9e3779b1-8d4a-4f6b-9e2c-000000009e37"
 	javaPartitions := []struct {
-		key       string
+		message   ProducerMessage
 		partition int
 	}{
-		{"hello", 0},
-		{"test", 1},
-		{"order-0", 2},
-		{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 6},
-		{"Ünïcødé-0", 4},
-		{"key-😀", 5},
+		{ProducerMessage{Key: "hello"}, 0},
+		{ProducerMessage{Key: "test"}, 1},
+		{ProducerMessage{Key: "order-0"}, 2},
+		{ProducerMessage{Key: uuidKey}, 6},
+		{ProducerMessage{Key: "Ünïcødé-0"}, 4},
+		{ProducerMessage{Key: "key-😀"}, 5},
+		{ProducerMessage{Key: "order-0", OrderingKey: uuidKey}, 2},
 	}
 
-	router := NewDefaultRouter(getHashingFunction(JavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
+	router := newDefaultRouterForScheme(JavaCompatibleStringHash, 20, 100, oneHourPublishMaxDelay, false)
 	for _, p := range javaPartitions {
-		t.Run(p.key, func(t *testing.T) {
-			assert.Equal(t, p.partition, router(&ProducerMessage{Key: p.key}, 7))
-		})
+		assert.Equal(t, p.partition, router(&p.message, 7), "message %+v", p.message)
 	}
-}
-
-func TestDefaultRouterKeepsOldPartitionsWithLegacyJavaStringHash(t *testing.T) {
-	// The partitions are the ones a v0.21.0 producer with the default HashingScheme picked
-	// for these keys on a topic with 7 partitions.
-	legacyPartitions := []struct {
-		key       string
-		partition int
-	}{
-		{"hello", 0},
-		{"order-0", 4},
-		{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 1},
-		{"Ünïcødé-0", 0},
-	}
-
-	router := NewDefaultRouter(getHashingFunction(LegacyJavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
-	for _, p := range legacyPartitions {
-		t.Run(p.key, func(t *testing.T) {
-			assert.Equal(t, p.partition, router(&ProducerMessage{Key: p.key}, 7))
-		})
-	}
-}
-
-func TestDefaultRouterRoutesByKeyWhenOrderingKeyIsAlsoSet(t *testing.T) {
-	router := NewDefaultRouter(getHashingFunction(JavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
-
-	// The Java client's default router ignores the ordering key. It routes "order-0" to partition 2 of 7.
-	// It would route the ordering key, as a key, to partition 6.
-	assert.Equal(t, 2, router(&ProducerMessage{
-		Key:         "order-0",
-		OrderingKey: "9e3779b1-8d4a-4f6b-9e2c-000000009e37",
-	}, 7))
-
-	assert.Equal(t, 6, router(&ProducerMessage{
-		OrderingKey: "9e3779b1-8d4a-4f6b-9e2c-000000009e37",
-	}, 7))
 }

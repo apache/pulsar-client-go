@@ -27,14 +27,16 @@ import (
 type HashingScheme int
 
 const (
-	// JavaStringHash is the Java client's JavaStringHash. It is String.hashCode() over the key's
-	// UTF-16 code units, with the sign bit cleared.
+	// JavaStringHash is String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
+	// The Java client's JavaStringHash puts a key with a negative hashCode or a non-ASCII
+	// character in another partition. Use JavaCompatibleStringHash to match the Java client.
 	JavaStringHash HashingScheme = iota
 	// Murmur3_32Hash use Murmur3 hashing function
 	Murmur3_32Hash
-	// LegacyJavaStringHash is the hash that JavaStringHash used up to v0.21.0. It is
-	// String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
-	LegacyJavaStringHash
+	// JavaCompatibleStringHash is the Java client's JavaStringHash. It is String.hashCode() over
+	// the key's UTF-16 code units, with the sign bit cleared. With it, the default router routes
+	// a message with both Key and OrderingKey by its Key, as the Java client does.
+	JavaCompatibleStringHash
 )
 
 type CompressionType int
@@ -113,14 +115,13 @@ type ProducerOptions struct {
 	// HashingScheme is used to define the partition on where to publish a particular message.
 	// Standard hashing functions available are:
 	//
-	//  - `JavaStringHash` : Java String.hashCode() with the sign bit cleared, as in the Java client's
-	// 		`JavaStringHash`. A key goes to the same partition as with the Java client.
+	//  - `JavaStringHash` : Java String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
+	// 		The Java client can put the same key in another partition.
 	//  - `Murmur3_32Hash` : Use Murmur3 hashing function.
 	// 		https://en.wikipedia.org/wiki/MurmurHash">https://en.wikipedia.org/wiki/MurmurHash
-	//  - `LegacyJavaStringHash` : The hash that `JavaStringHash` used up to v0.21.0. Use it to keep
-	// 		the keys of an existing topic in the partitions those versions chose. A message with
-	// 		both `Key` and `OrderingKey` set is the exception. Those versions routed it by its
-	// 		`OrderingKey`. The default router now routes it by its `Key`, as the Java client does.
+	//  - `JavaCompatibleStringHash` : The Java client's `JavaStringHash`. A key goes to the same
+	// 		partition as with the Java client's default router. The default router routes a message
+	// 		with both `Key` and `OrderingKey` by its `Key`, as the Java client does.
 	//
 	// Default is `JavaStringHash`.
 	HashingScheme

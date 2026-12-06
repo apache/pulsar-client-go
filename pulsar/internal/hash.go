@@ -23,9 +23,20 @@ import (
 	"github.com/spaolacci/murmur3"
 )
 
-// JavaStringHash returns the hash that the Java client's JavaStringHash gives the same key.
-// It is String.hashCode() over the key's UTF-16 code units, with the sign bit cleared.
+// JavaStringHash is String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
+// The Java client's JavaStringHash differs for a key with a negative hashCode or a non-ASCII character.
 func JavaStringHash(s string) uint32 {
+	var h uint32
+	for i, size := 0, len(s); i < size; i++ {
+		h = 31*h + uint32(s[i])
+	}
+
+	return h
+}
+
+// JavaCompatibleStringHash returns the hash that the Java client's JavaStringHash gives the same key.
+// It is String.hashCode() over the key's UTF-16 code units, with the sign bit cleared.
+func JavaCompatibleStringHash(s string) uint32 {
 	var h uint32
 	for _, r := range s {
 		if r < 0x10000 {
@@ -38,17 +49,6 @@ func JavaStringHash(s string) uint32 {
 	}
 
 	return h & 0x7fffffff
-}
-
-// LegacyJavaStringHash returns the hash that JavaStringHash returned up to v0.21.0.
-// It is String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
-func LegacyJavaStringHash(s string) uint32 {
-	var h uint32
-	for i, size := 0, len(s); i < size; i++ {
-		h = 31*h + uint32(s[i])
-	}
-
-	return h
 }
 
 // Murmur3_32Hash use Murmur3 hashing function
