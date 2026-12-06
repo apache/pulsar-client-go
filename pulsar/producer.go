@@ -28,13 +28,13 @@ type HashingScheme int
 
 const (
 	// JavaStringHash is the Java client's JavaStringHash: String.hashCode() over the key's
-	// UTF-16 code units, with the sign bit cleared
+	// UTF-16 code units, with the sign bit cleared.
 	JavaStringHash HashingScheme = iota
 	// Murmur3_32Hash use Murmur3 hashing function
 	Murmur3_32Hash
-	// LegacyJavaStringHash is the hash that JavaStringHash used before it matched the Java client:
-	// over the key's UTF-8 bytes, with the sign bit kept. It keeps the keys of an existing topic
-	// in the partitions that earlier versions of this client chose
+	// LegacyJavaStringHash is the hash that JavaStringHash used up to v0.21.0: over the key's
+	// UTF-8 bytes, with the sign bit kept. It keeps the keys of an existing topic in the
+	// partitions those versions chose.
 	LegacyJavaStringHash
 )
 
@@ -114,13 +114,12 @@ type ProducerOptions struct {
 	// HashingScheme is used to define the partition on where to publish a particular message.
 	// Standard hashing functions available are:
 	//
-	//  - `JavaStringHash` : Java String.hashCode() equivalent. A key goes to the same partition
-	// 		as with the Java client's `JavaStringHash`.
+	//  - `JavaStringHash` : Java String.hashCode() with the sign bit cleared, as in the Java client's
+	// 		`JavaStringHash`. A key goes to the same partition as with the Java client.
 	//  - `Murmur3_32Hash` : Use Murmur3 hashing function.
 	// 		https://en.wikipedia.org/wiki/MurmurHash">https://en.wikipedia.org/wiki/MurmurHash
-	//  - `LegacyJavaStringHash` : The hash that `JavaStringHash` used before it matched the Java client.
-	// 		Use it to keep the keys of an existing topic in the partitions that earlier versions
-	// 		of this client chose.
+	//  - `LegacyJavaStringHash` : The hash that `JavaStringHash` used up to v0.21.0. Use it to keep
+	// 		the keys of an existing topic in the partitions those versions chose.
 	//
 	// Default is `JavaStringHash`.
 	HashingScheme

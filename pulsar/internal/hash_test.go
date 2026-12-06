@@ -43,6 +43,18 @@ var javaHashValues = []testProvider{
 	{"日本語", 0x18b8997},
 	// U+1F600 is a surrogate pair in UTF-16.
 	{"key-😀", 0x3c788791},
+	// A byte that is not valid UTF-8 hashes as U+FFFD, as in the Java client's makeHash(byte[]).
+	{"\xff", 0xfffd},
+}
+
+// Expected values come from JavaStringHash in v0.21.0.
+var legacyJavaHashValues = []testProvider{
+	{"", 0x0},
+	{"hello", 0x5e918d2},
+	{"order-0", 0xb80cf171},
+	{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 0xae530399},
+	{"Ünïcødé-0", 0x7e581736},
+	{"€", 0x360cc},
 }
 
 var murmurHashValues = []testProvider{
@@ -56,6 +68,15 @@ func TestJavaHash(t *testing.T) {
 		p := javaHashValue
 		t.Run(p.str, func(t *testing.T) {
 			assert.Equal(t, p.hash, JavaStringHash(p.str))
+		})
+	}
+}
+
+func TestLegacyJavaHash(t *testing.T) {
+	for _, legacyJavaHashValue := range legacyJavaHashValues {
+		p := legacyJavaHashValue
+		t.Run(p.str, func(t *testing.T) {
+			assert.Equal(t, p.hash, LegacyJavaStringHash(p.str))
 		})
 	}
 }

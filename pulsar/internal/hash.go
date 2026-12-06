@@ -40,8 +40,8 @@ func JavaStringHash(s string) uint32 {
 	return h & 0x7fffffff
 }
 
-// LegacyJavaStringHash returns the hash that JavaStringHash returned before it matched the Java client:
-// over the key's UTF-8 bytes, with the sign bit kept.
+// LegacyJavaStringHash returns the hash that JavaStringHash returned up to v0.21.0:
+// String.hashCode() over the key's UTF-8 bytes, without clearing the sign bit.
 func LegacyJavaStringHash(s string) uint32 {
 	var h uint32
 	for i, size := 0, len(s); i < size; i++ {
