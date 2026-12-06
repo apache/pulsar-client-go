@@ -854,8 +854,6 @@ func TestBatchSplitsUntypedAndTypedSchemaWithoutProducerSchema(t *testing.T) {
 	}
 }
 
-// TestMessageCarriesSchemaVersionWithAndWithoutBatching checks that a consumer can tell which
-// version of the topic's schema wrote a message, whether the producer batched the message or not.
 func TestMessageCarriesSchemaVersionWithAndWithoutBatching(t *testing.T) {
 	client := createClient()
 	defer client.Close()

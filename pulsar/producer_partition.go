@@ -1379,8 +1379,6 @@ func (p *partitionProducer) updateMetaData(sr *sendRequest) {
 	}
 
 	sr.mm = p.genMetadata(sr.msg, int(sr.uncompressedSize), deliverAt)
-	// A batch carries the schema version of its messages in its own metadata. A message sent
-	// outside a batch carries it here, set before updateChunkInfo sizes the chunks with sr.mm.
 	sr.mm.SchemaVersion = sr.schemaVersion
 
 	sr.sendAsBatch = !p.options.DisableBatching &&

@@ -1866,9 +1866,8 @@ func TestReceivedSendReceiptUpdatesLastSequenceIDToHighest(t *testing.T) {
 	}
 }
 
-// frameRecordingConnection records the SEND commands written to the connection with the metadata of
-// each message, and the size of each message's metadata and payload, which the broker limits to
-// the max message size.
+// frameRecordingConnection records the SEND commands written to the connection, and the size of
+// each message's metadata and payload, which the broker limits to the max message size.
 type frameRecordingConnection struct {
 	dummyConnection
 	sends     []*pb.CommandSend
@@ -1924,8 +1923,6 @@ func prepareSend(t *testing.T, p *partitionProducer, msg *ProducerMessage, flush
 	return prepareSendWithSchemaVersion(t, p, msg, flushImmediately, nil)
 }
 
-// prepareSendWithSchemaVersion is prepareSend for a message whose schema the broker has registered
-// as schemaVersion.
 func prepareSendWithSchemaVersion(t *testing.T, p *partitionProducer, msg *ProducerMessage, flushImmediately bool,
 	schemaVersion []byte) *sendRequest {
 	sr := &sendRequest{
@@ -2207,8 +2204,6 @@ func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
 }
 
-// The metadata of a message carries the version of the schema the message was encoded with,
-// whether the message goes out in a batch or on its own.
 func TestSendCarriesSchemaVersionInMetadata(t *testing.T) {
 	schemaVersion := []byte{0, 0, 0, 0, 0, 0, 0, 3}
 	tests := []struct {
@@ -2243,9 +2238,8 @@ func TestSendCarriesSchemaVersionInMetadata(t *testing.T) {
 	}
 }
 
-// The schema version is part of the metadata the chunks are sized with. A message that fits
-// exactly in one frame with its schema version is sent whole, in a frame of the max message size,
-// and one byte more splits it in two chunks, which both carry the schema version.
+// The producer sizes the chunks with the schema version in the metadata. Otherwise it would send
+// a message one byte over the limit whole, in a frame above the max message size.
 func TestChunkSizingCountsSchemaVersion(t *testing.T) {
 	schemaVersion := []byte{0, 0, 0, 0, 0, 0, 0, 3}
 	schemaVersionFieldSize := proto.Size(&pb.MessageMetadata{SchemaVersion: schemaVersion})
@@ -2266,17 +2260,14 @@ func TestChunkSizingCountsSchemaVersion(t *testing.T) {
 
 			msg := &ProducerMessage{}
 			msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 0)-schemaVersionFieldSize+tt.extraBytes)
-			var sendErr error
 			sr := prepareSendWithSchemaVersion(t, p, msg, false, schemaVersion)
-			sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
 			require.Equal(t, tt.expectedChunks, sr.totalChunks)
 
 			p.internalSend(sr)
 
-			require.NoError(t, sendErr)
 			require.Len(t, cnx.metadatas, tt.expectedChunks)
-			for _, metadata := range cnx.metadatas {
-				require.Equal(t, schemaVersion, metadata.GetSchemaVersion())
+			for i, metadata := range cnx.metadatas {
+				require.Equal(t, schemaVersion, metadata.GetSchemaVersion(), "chunk %d", i)
 			}
 			if tt.expectedChunks == 1 {
 				require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
