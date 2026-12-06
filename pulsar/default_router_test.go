@@ -192,3 +192,18 @@ func TestDefaultRouterKeepsOldPartitionsWithLegacyJavaStringHash(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultRouterRoutesByKeyWhenOrderingKeyIsAlsoSet(t *testing.T) {
+	router := NewDefaultRouter(getHashingFunction(JavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
+
+	// The Java client's default router ignores the ordering key: it routes "order-0" to partition 2 of 7,
+	// and would route the ordering key, as a key, to partition 6.
+	assert.Equal(t, 2, router(&ProducerMessage{
+		Key:         "order-0",
+		OrderingKey: "9e3779b1-8d4a-4f6b-9e2c-000000009e37",
+	}, 7))
+
+	assert.Equal(t, 6, router(&ProducerMessage{
+		OrderingKey: "9e3779b1-8d4a-4f6b-9e2c-000000009e37",
+	}, 7))
+}
