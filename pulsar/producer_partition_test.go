@@ -2242,3 +2242,45 @@ func TestSendCarriesSchemaVersionInMetadata(t *testing.T) {
 		})
 	}
 }
+
+// The schema version is part of the metadata the chunks are sized with. A message that fits
+// exactly in one frame with its schema version is sent whole, in a frame of the max message size,
+// and one byte more splits it in two chunks, which both carry the schema version.
+func TestChunkSizingCountsSchemaVersion(t *testing.T) {
+	schemaVersion := []byte{0, 0, 0, 0, 0, 0, 0, 3}
+	schemaVersionFieldSize := proto.Size(&pb.MessageMetadata{SchemaVersion: schemaVersion})
+
+	for _, tt := range []struct {
+		name           string
+		extraBytes     int
+		expectedChunks int
+	}{
+		{name: "fits exactly", extraBytes: 0, expectedChunks: 1},
+		{name: "one byte over", extraBytes: 1, expectedChunks: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := &frameRecordingConnection{}
+			p := newSequenceTestProducer(t, cnx)
+			p.options.EnableChunking = true
+			p.options.DisableBatching = true
+
+			msg := &ProducerMessage{}
+			msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 0)-schemaVersionFieldSize+tt.extraBytes)
+			var sendErr error
+			sr := prepareSendWithSchemaVersion(t, p, msg, false, schemaVersion)
+			sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+			require.Equal(t, tt.expectedChunks, sr.totalChunks)
+
+			p.internalSend(sr)
+
+			require.NoError(t, sendErr)
+			require.Len(t, cnx.metadatas, tt.expectedChunks)
+			for _, metadata := range cnx.metadatas {
+				require.Equal(t, schemaVersion, metadata.GetSchemaVersion())
+			}
+			if tt.expectedChunks == 1 {
+				require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+			}
+		})
+	}
+}
