@@ -135,7 +135,9 @@ type ProducerOptions struct {
 
 	// MessageRouter represents a custom message routing policy by passing an implementation of MessageRouter
 	// The router is a function that given a particular message and the topic metadata, returns the
-	// partition index where the message should be routed to
+	// partition index where the message should be routed to.
+	// The producer does not apply HashingScheme to a MessageRouter. NewSinglePartitionRouterWithHashingScheme
+	// takes the scheme as an argument.
 	MessageRouter func(*ProducerMessage, TopicMetadata) int
 
 	// DisableBatching controls whether automatic batching of messages is enabled for the producer. By default batching

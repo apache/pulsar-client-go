@@ -72,3 +72,12 @@ func TestNewSinglePartitionRouterWithHashingSchemeRoutesKeyByScheme(t *testing.T
 	assert.Equal(t, 3, NewSinglePartitionRouterWithHashingScheme(JavaStringHash)(message, numPartitions))
 	assert.Equal(t, 5, NewSinglePartitionRouterWithHashingScheme(Murmur3_32Hash)(message, numPartitions))
 }
+
+func TestNewSinglePartitionRouterHashesKeyWithJavaStringHash(t *testing.T) {
+	p := NewSinglePartitionRouter()(&ProducerMessage{
+		Payload: []byte("message"),
+		Key:     "key-a",
+	}, topicMetaData{7})
+	// JavaStringHash gives "key-a" partition 3 of 7 and Murmur3_32Hash gives it partition 5.
+	assert.Equal(t, 3, p)
+}
