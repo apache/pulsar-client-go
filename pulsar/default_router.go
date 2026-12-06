@@ -44,7 +44,6 @@ func NewDefaultRouter(
 	return newDefaultRouter(hashFunc, false, maxBatchingMessages, maxBatchingSize, maxBatchingDelay, disableBatching)
 }
 
-// newDefaultRouterForScheme returns the default router of a producer with the given HashingScheme.
 func newDefaultRouterForScheme(
 	scheme HashingScheme,
 	maxBatchingMessages uint,
@@ -55,6 +54,8 @@ func newDefaultRouterForScheme(
 		maxBatchingMessages, maxBatchingSize, maxBatchingDelay, disableBatching)
 }
 
+// newDefaultRouter returns the default router. With keyBeforeOrderingKey, it routes a message
+// that has both a Key and an OrderingKey by its Key.
 func newDefaultRouter(
 	hashFunc func(string) uint32,
 	keyBeforeOrderingKey bool,

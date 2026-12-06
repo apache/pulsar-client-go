@@ -121,7 +121,8 @@ type ProducerOptions struct {
 	// 		https://en.wikipedia.org/wiki/MurmurHash">https://en.wikipedia.org/wiki/MurmurHash
 	//  - `JavaCompatibleStringHash` : The Java client's `JavaStringHash`. A key goes to the same
 	// 		partition as with the Java client's default router. The default router routes a message
-	// 		with both `Key` and `OrderingKey` by its `Key`, as the Java client does.
+	// 		with both `Key` and `OrderingKey` by its `Key`, as the Java client does. It still routes
+	// 		a message with only an `OrderingKey` by the hash of that key.
 	//
 	// Default is `JavaStringHash`.
 	HashingScheme

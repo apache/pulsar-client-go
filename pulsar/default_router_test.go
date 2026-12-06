@@ -149,7 +149,6 @@ func TestDefaultRouterNoRoutingBecauseOnlyOnePartition(t *testing.T) {
 }
 
 func TestDefaultRouterKeepsPartitionsWithDefaultHashingScheme(t *testing.T) {
-	// The partitions are the ones a v0.21.0 producer picked on a topic with 7 partitions.
 	uuidKey := "9e3779b1-8d4a-4f6b-9e2c-000000009e37"
 	v0210Partitions := []struct {
 		scheme    HashingScheme
@@ -173,7 +172,7 @@ func TestDefaultRouterKeepsPartitionsWithDefaultHashingScheme(t *testing.T) {
 
 func TestDefaultRouterRoutesLikeJavaClientWithJavaCompatibleStringHash(t *testing.T) {
 	// The partitions are the ones the Java client's default router in Pulsar 4.0.14 picks
-	// on a topic with 7 partitions. It routes by the key and ignores the ordering key.
+	// on a topic with 7 partitions.
 	uuidKey := "9e3779b1-8d4a-4f6b-9e2c-000000009e37"
 	javaPartitions := []struct {
 		message   ProducerMessage
