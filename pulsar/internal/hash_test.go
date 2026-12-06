@@ -37,6 +37,12 @@ var javaHashValues = []testProvider{
 	// String.hashCode() of these keys is negative, so the Java client clears the sign bit.
 	{"order-0", 0x380cf171},
 	{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 0x2e530399},
+	// Java hashes UTF-16 code units, so a non-ASCII key does not hash by its UTF-8 bytes.
+	{"Ünïcødé-0", 0x27496e3a},
+	{"€", 0x20ac},
+	{"日本語", 0x18b8997},
+	// U+1F600 is a surrogate pair in UTF-16.
+	{"key-😀", 0x3c788791},
 }
 
 var murmurHashValues = []testProvider{

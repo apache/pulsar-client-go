@@ -160,6 +160,8 @@ func TestDefaultRouterRoutesKeysLikeJavaClient(t *testing.T) {
 		{"test", 1},
 		{"order-0", 2},
 		{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 6},
+		{"Ünïcødé-0", 4},
+		{"key-😀", 5},
 	}
 
 	router := NewDefaultRouter(getHashingFunction(JavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
