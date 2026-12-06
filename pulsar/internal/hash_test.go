@@ -43,7 +43,7 @@ var javaHashValues = []testProvider{
 	{"日本語", 0x18b8997},
 	// U+1F600 is a surrogate pair in UTF-16.
 	{"key-😀", 0x3c788791},
-	// A byte that is not valid UTF-8 hashes as U+FFFD, as in the Java client's makeHash(byte[]).
+	// A lone byte that is not valid UTF-8 hashes as U+FFFD, as in the Java client's makeHash(byte[]).
 	{"\xff", 0xfffd},
 }
 

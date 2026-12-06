@@ -33,8 +33,7 @@ const (
 	// Murmur3_32Hash use Murmur3 hashing function
 	Murmur3_32Hash
 	// LegacyJavaStringHash is the hash that JavaStringHash used up to v0.21.0: over the key's
-	// UTF-8 bytes, with the sign bit kept. It keeps the keys of an existing topic in the
-	// partitions those versions chose.
+	// UTF-8 bytes, with the sign bit kept.
 	LegacyJavaStringHash
 )
 
@@ -119,7 +118,9 @@ type ProducerOptions struct {
 	//  - `Murmur3_32Hash` : Use Murmur3 hashing function.
 	// 		https://en.wikipedia.org/wiki/MurmurHash">https://en.wikipedia.org/wiki/MurmurHash
 	//  - `LegacyJavaStringHash` : The hash that `JavaStringHash` used up to v0.21.0. Use it to keep
-	// 		the keys of an existing topic in the partitions those versions chose.
+	// 		the keys of an existing topic in the partitions those versions chose. A message with
+	// 		both `Key` and `OrderingKey` set is the exception: those versions routed it by its
+	// 		`OrderingKey`, and the default router now routes it by its `Key`, as the Java client does.
 	//
 	// Default is `JavaStringHash`.
 	HashingScheme
