@@ -17,16 +17,26 @@
 
 package internal
 
-import "github.com/spaolacci/murmur3"
+import (
+	"unicode/utf16"
 
-// JavaStringHash and Java String.hashCode() equivalent
+	"github.com/spaolacci/murmur3"
+)
+
+// JavaStringHash returns the hash that the Java client's JavaStringHash gives the same key:
+// String.hashCode() over the key's UTF-16 code units, with the sign bit cleared.
 func JavaStringHash(s string) uint32 {
 	var h uint32
-	for i, size := 0, len(s); i < size; i++ {
-		h = 31*h + uint32(s[i])
+	for _, r := range s {
+		if r < 0x10000 {
+			h = 31*h + uint32(r)
+			continue
+		}
+		high, low := utf16.EncodeRune(r)
+		h = 31*h + uint32(high)
+		h = 31*h + uint32(low)
 	}
 
-	// Maintain compatibility with values used in Java client
 	return h & 0x7fffffff
 }
 
