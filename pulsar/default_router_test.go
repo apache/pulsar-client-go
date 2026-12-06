@@ -147,3 +147,24 @@ func TestDefaultRouterNoRoutingBecauseOnlyOnePartition(t *testing.T) {
 	assert.Equal(t, 0, p4)
 	assert.Equal(t, 0, p5)
 }
+
+func TestDefaultRouterRoutesKeysLikeJavaClient(t *testing.T) {
+	// The partitions are the ones the Java client's default router (Pulsar 4.0.14) picks
+	// for these keys on a topic with 7 partitions.
+	javaPartitions := []struct {
+		key       string
+		partition int
+	}{
+		{"hello", 0},
+		{"test", 1},
+		{"order-0", 2},
+		{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 6},
+	}
+
+	router := NewDefaultRouter(getHashingFunction(JavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
+	for _, p := range javaPartitions {
+		t.Run(p.key, func(t *testing.T) {
+			assert.Equal(t, p.partition, router(&ProducerMessage{Key: p.key}, 7))
+		})
+	}
+}

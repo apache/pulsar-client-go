@@ -29,10 +29,14 @@ type testProvider struct {
 	hash uint32
 }
 
+// Expected values come from the Java client's JavaStringHash.makeHash (Pulsar 4.0.14).
 var javaHashValues = []testProvider{
 	{"", 0x0},
 	{"hello", 0x5e918d2},
 	{"test", 0x364492},
+	// String.hashCode() of these keys is negative, so the Java client clears the sign bit.
+	{"order-0", 0x380cf171},
+	{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 0x2e530399},
 }
 
 var murmurHashValues = []testProvider{
