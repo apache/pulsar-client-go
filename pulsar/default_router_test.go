@@ -113,7 +113,8 @@ func TestDefaultRouterNoRoutingBecausePartitionKeyIsSpecified(t *testing.T) {
 		Key:     "my-key",
 		Payload: []byte("message 1"),
 	}, 3)
-	assert.Equal(t, 1, p1)
+	// The Java client routes "my-key" to partition 2 of 3.
+	assert.Equal(t, 2, p1)
 
 	p2 := router(&ProducerMessage{
 		Key:     "my-key",
