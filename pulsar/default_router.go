@@ -53,14 +53,14 @@ func NewDefaultRouter(
 			return 0
 		}
 
-		if len(message.OrderingKey) != 0 {
-			// When an OrderingKey is specified, use the hash of that key
-			return int(hashFunc(message.OrderingKey) % numPartitions)
+		if len(message.Key) != 0 {
+			// When a key is specified, use the hash of that key, as the Java client does
+			return int(hashFunc(message.Key) % numPartitions)
 		}
 
-		if len(message.Key) != 0 {
-			// When a key is specified, use the hash of that key
-			return int(hashFunc(message.Key) % numPartitions)
+		if len(message.OrderingKey) != 0 {
+			// When only an OrderingKey is specified, use the hash of that key
+			return int(hashFunc(message.OrderingKey) % numPartitions)
 		}
 
 		// If there's no key, we do round-robin across partition. If no batching go to next partition.
