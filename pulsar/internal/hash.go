@@ -23,8 +23,8 @@ import (
 	"github.com/spaolacci/murmur3"
 )
 
-// JavaStringHash returns the hash that the Java client's JavaStringHash gives the same key:
-// String.hashCode() over the key's UTF-16 code units, with the sign bit cleared.
+// JavaStringHash returns the hash that the Java client's JavaStringHash gives the same key.
+// It is String.hashCode() over the key's UTF-16 code units, with the sign bit cleared.
 func JavaStringHash(s string) uint32 {
 	var h uint32
 	for _, r := range s {
@@ -40,8 +40,8 @@ func JavaStringHash(s string) uint32 {
 	return h & 0x7fffffff
 }
 
-// LegacyJavaStringHash returns the hash that JavaStringHash returned up to v0.21.0:
-// String.hashCode() over the key's UTF-8 bytes, without clearing the sign bit.
+// LegacyJavaStringHash returns the hash that JavaStringHash returned up to v0.21.0.
+// It is String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
 func LegacyJavaStringHash(s string) uint32 {
 	var h uint32
 	for i, size := 0, len(s); i < size; i++ {

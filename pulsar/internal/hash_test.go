@@ -29,7 +29,7 @@ type testProvider struct {
 	hash uint32
 }
 
-// Expected values come from the Java client's JavaStringHash.makeHash (Pulsar 4.0.14).
+// Expected values come from the Java client's JavaStringHash.makeHash in Pulsar 4.0.14.
 var javaHashValues = []testProvider{
 	{"", 0x0},
 	{"hello", 0x5e918d2},
