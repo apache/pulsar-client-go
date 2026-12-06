@@ -40,6 +40,17 @@ func JavaStringHash(s string) uint32 {
 	return h & 0x7fffffff
 }
 
+// LegacyJavaStringHash returns the hash that JavaStringHash returned before it matched the Java client:
+// over the key's UTF-8 bytes, with the sign bit kept.
+func LegacyJavaStringHash(s string) uint32 {
+	var h uint32
+	for i, size := 0, len(s); i < size; i++ {
+		h = 31*h + uint32(s[i])
+	}
+
+	return h
+}
+
 // Murmur3_32Hash use Murmur3 hashing function
 func Murmur3_32Hash(s string) uint32 {
 	h := murmur3.New32()

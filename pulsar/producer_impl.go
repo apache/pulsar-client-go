@@ -64,6 +64,8 @@ func getHashingFunction(s HashingScheme) func(string) uint32 {
 		return internal.JavaStringHash
 	case Murmur3_32Hash:
 		return internal.Murmur3_32Hash
+	case LegacyJavaStringHash:
+		return internal.LegacyJavaStringHash
 	default:
 		return internal.JavaStringHash
 	}

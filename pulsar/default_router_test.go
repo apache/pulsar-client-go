@@ -171,3 +171,24 @@ func TestDefaultRouterRoutesKeysLikeJavaClient(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultRouterKeepsOldPartitionsWithLegacyJavaStringHash(t *testing.T) {
+	// The partitions are the ones a v0.21.0 producer with the default HashingScheme picked
+	// for these keys on a topic with 7 partitions.
+	legacyPartitions := []struct {
+		key       string
+		partition int
+	}{
+		{"hello", 0},
+		{"order-0", 4},
+		{"9e3779b1-8d4a-4f6b-9e2c-000000009e37", 1},
+		{"Ünïcødé-0", 0},
+	}
+
+	router := NewDefaultRouter(getHashingFunction(LegacyJavaStringHash), 20, 100, oneHourPublishMaxDelay, false)
+	for _, p := range legacyPartitions {
+		t.Run(p.key, func(t *testing.T) {
+			assert.Equal(t, p.partition, router(&ProducerMessage{Key: p.key}, 7))
+		})
+	}
+}
