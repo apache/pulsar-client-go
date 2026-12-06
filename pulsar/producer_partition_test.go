@@ -1866,12 +1866,14 @@ func TestReceivedSendReceiptUpdatesLastSequenceIDToHighest(t *testing.T) {
 	}
 }
 
-// frameRecordingConnection records the SEND commands written to the connection, and the size of
-// each message's metadata and payload, which the broker limits to the max message size.
+// frameRecordingConnection records the SEND commands written to the connection with the metadata of
+// each message, and the size of each message's metadata and payload, which the broker limits to
+// the max message size.
 type frameRecordingConnection struct {
 	dummyConnection
-	sends    []*pb.CommandSend
-	msgSizes []int
+	sends     []*pb.CommandSend
+	metadatas []*pb.MessageMetadata
+	msgSizes  []int
 }
 
 func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Buffer) {
@@ -1884,6 +1886,13 @@ func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Bu
 	c.sends = append(c.sends, cmd.GetSend())
 	// [TOTAL_SIZE] [CMD_SIZE][CMD] [MAGIC_NUMBER][CHECKSUM] [METADATA_SIZE][METADATA] [PAYLOAD]
 	c.msgSizes = append(c.msgSizes, len(frame)-8-int(cmdSize)-2-4-4)
+	metadataStart := 8 + cmdSize + 2 + 4 + 4
+	metadataSize := binary.BigEndian.Uint32(frame[metadataStart-4 : metadataStart])
+	metadata := &pb.MessageMetadata{}
+	if err := proto.Unmarshal(frame[metadataStart:metadataStart+metadataSize], metadata); err != nil {
+		panic(err)
+	}
+	c.metadatas = append(c.metadatas, metadata)
 }
 
 func newSequenceTestProducer(t *testing.T, cnx internal.Connection) *partitionProducer {
@@ -1912,10 +1921,18 @@ func newSequenceTestProducer(t *testing.T, cnx internal.Connection) *partitionPr
 // prepareSend runs the part of SendAsync that happens on the caller's goroutine, before the
 // request is handed to the producer event loop.
 func prepareSend(t *testing.T, p *partitionProducer, msg *ProducerMessage, flushImmediately bool) *sendRequest {
+	return prepareSendWithSchemaVersion(t, p, msg, flushImmediately, nil)
+}
+
+// prepareSendWithSchemaVersion is prepareSend for a message whose schema the broker has registered
+// as schemaVersion.
+func prepareSendWithSchemaVersion(t *testing.T, p *partitionProducer, msg *ProducerMessage, flushImmediately bool,
+	schemaVersion []byte) *sendRequest {
 	sr := &sendRequest{
 		pool: &sync.Pool{}, msg: msg, producer: p, callbackOnce: &sync.Once{},
 		flushImmediately: flushImmediately, publishTime: time.Now(), chunkID: -1,
 		uncompressedPayload: msg.Payload, uncompressedSize: int64(len(msg.Payload)),
+		schemaVersion: schemaVersion,
 	}
 	p.updateMetaData(sr)
 	require.NoError(t, p.updateChunkInfo(sr))
@@ -2188,4 +2205,40 @@ func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
 	require.Len(t, cnx.sends, 1)
 	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+}
+
+// The metadata of a message carries the version of the schema the message was encoded with,
+// whether the message goes out in a batch or on its own.
+func TestSendCarriesSchemaVersionInMetadata(t *testing.T) {
+	schemaVersion := []byte{0, 0, 0, 0, 0, 0, 0, 3}
+	tests := []struct {
+		name    string
+		options func(*ProducerOptions)
+		msg     *ProducerMessage
+	}{
+		{name: "batched", msg: &ProducerMessage{Payload: []byte("m")}},
+		{
+			name:    "batching disabled",
+			options: func(o *ProducerOptions) { o.DisableBatching = true },
+			msg:     &ProducerMessage{Payload: []byte("m")},
+		},
+		{
+			name: "delayed delivery on a batching producer",
+			msg:  &ProducerMessage{Payload: []byte("m"), DeliverAfter: time.Minute},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := &frameRecordingConnection{}
+			p := newSequenceTestProducer(t, cnx)
+			if tt.options != nil {
+				tt.options(p.options)
+			}
+
+			p.internalSend(prepareSendWithSchemaVersion(t, p, tt.msg, true, schemaVersion))
+
+			require.Len(t, cnx.metadatas, 1)
+			require.Equal(t, schemaVersion, cnx.metadatas[0].GetSchemaVersion())
+		})
+	}
 }
