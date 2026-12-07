@@ -2189,3 +2189,227 @@ func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
 	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
 }
+
+// newTestPartitionedProducer returns a producer over the given partitions. Each partition runs its event loop, and its
+// batches fail to encrypt, so a flushed send fails on the send error callback queue of its partition.
+func newTestPartitionedProducer(t *testing.T, partitions ...*partitionProducer) *producer {
+	t.Helper()
+	producers := make([]Producer, 0, len(partitions))
+	for _, p := range partitions {
+		setTestBatchBuilder(t, p, DefaultBatchBuilder, &countingEncryptor{})
+		go p.runEventsLoop()
+		producers = append(producers, p)
+	}
+	pp := newTestTopLevelProducer(partitions[0])
+	pp.producers.Store(producers)
+	return pp
+}
+
+// failSendOffLoop sends a message on p and flushes it. The batch fails to encrypt, so cb runs on the send error
+// callback queue of p.
+func failSendOffLoop(p *partitionProducer, cb func(MessageID, *ProducerMessage, error)) {
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("fails")}, cb)
+	_ = p.Flush()
+}
+
+// Regression for #1616: a send error callback of partition 0 holds a lock and calls the public Close, while a send
+// error callback of partition 1 waits for that lock. Close must not wait for the callback of partition 1, which
+// cannot return before Close does.
+func TestSendErrorCallbackClosesProducerWhileOtherPartitionCallbackWaits(t *testing.T) {
+	p0, p1 := newClosableTestProducer(t, 4), newClosableTestProducer(t, 4)
+	pp := newTestPartitionedProducer(t, p0, p1)
+
+	var mu sync.Mutex
+	locked, otherEntered, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	otherDone := make(chan struct{})
+	failSendOffLoop(p0, func(_ MessageID, _ *ProducerMessage, _ error) {
+		mu.Lock()
+		defer mu.Unlock()
+		close(locked)
+		<-otherEntered
+		pp.Close()
+		close(closed)
+	})
+	awaitSignal(t, locked, "the callback of partition 0 to take the lock")
+	failSendOffLoop(p1, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(otherEntered)
+		mu.Lock()
+		mu.Unlock() //nolint:staticcheck // the callback only waits for the lock
+		close(otherDone)
+	})
+
+	awaitSignal(t, closed, "Close called from the callback of partition 0 to return")
+	awaitSignal(t, otherDone, "the callback of partition 1 to return")
+	require.Equal(t, producerState(producerClosed), p0.getProducerState())
+	require.Equal(t, producerState(producerClosed), p1.getProducerState())
+}
+
+// A Close that is not called from a send error callback still waits for the send error callbacks that run on every
+// partition, also when one of them runs on another partition than the others.
+func TestExternalCloseWaitsForSendErrorCallbacksOfAllPartitions(t *testing.T) {
+	p0, p1 := newClosableTestProducer(t, 4), newClosableTestProducer(t, 4)
+	pp := newTestPartitionedProducer(t, p0, p1)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	failSendOffLoop(p1, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(entered)
+		<-release
+	})
+	awaitSignal(t, entered, "the callback of partition 1 to run")
+
+	closeDone := runAsync(pp.Close)
+	// Close must not return while the callback runs. The bound only limits how long that is checked.
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned before the send error callback of partition 1")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.Equal(t, producerState(producerClosed), p0.getProducerState())
+	require.Equal(t, producerState(producerClosed), p1.getProducerState())
+
+	close(release)
+	awaitSignal(t, closeDone, "Close to return after the callback")
+}
+
+// A send error callback of partition 1 calls the public Close while an unrelated callback of partition 0 still runs.
+// Close returns without waiting for that callback, as a Close called from a callback of partition 0 itself does.
+func TestCloseFromSendErrorCallbackDoesNotWaitForOtherPartition(t *testing.T) {
+	p0, p1 := newClosableTestProducer(t, 4), newClosableTestProducer(t, 4)
+	pp := newTestPartitionedProducer(t, p0, p1)
+
+	entered0, release0, done0 := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	failSendOffLoop(p0, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(entered0)
+		<-release0
+		close(done0)
+	})
+	awaitSignal(t, entered0, "the callback of partition 0 to run")
+
+	nestedDone := make(chan struct{})
+	failSendOffLoop(p1, func(_ MessageID, _ *ProducerMessage, _ error) {
+		pp.Close()
+		close(nestedDone)
+	})
+	awaitSignal(t, nestedDone, "Close called from the callback of partition 1 to return")
+	require.Equal(t, producerState(producerClosed), p0.getProducerState())
+	require.Equal(t, producerState(producerClosed), p1.getProducerState())
+
+	close(release0)
+	awaitSignal(t, done0, "the callback of partition 0 to return")
+}
+
+// A send error callback that runs on the send timeout goroutine, not on the send error callback queue, calls the
+// public Close while a send error callback of another partition waits for a lock the caller holds. Close must not wait
+// for that callback either.
+func TestSendTimeoutCallbackClosesProducerWhileOtherPartitionCallbackWaits(t *testing.T) {
+	p0, p1 := newClosableTestProducer(t, 4), newClosableTestProducer(t, 4)
+	// The batches of p0 are written, but the dummy connection never acknowledges them, so they time out.
+	setTestBatchBuilder(t, p0, DefaultBatchBuilder, internalcrypto.NewNoopEncryptor())
+	p0.options.SendTimeout = 100 * time.Millisecond
+	setTestBatchBuilder(t, p1, DefaultBatchBuilder, &countingEncryptor{})
+	go p0.runEventsLoop()
+	go p1.runEventsLoop()
+	go p0.failTimeoutMessages()
+	pp := newTestTopLevelProducer(p0)
+	pp.producers.Store([]Producer{p0, p1})
+
+	var mu sync.Mutex
+	locked, otherEntered, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	otherDone := make(chan struct{})
+	p0.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("times out")},
+		func(_ MessageID, _ *ProducerMessage, err error) {
+			if !errors.Is(err, ErrSendTimeout) {
+				t.Errorf("callback error = %v, want %v", err, ErrSendTimeout)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			close(locked)
+			<-otherEntered
+			pp.Close()
+			close(closed)
+		})
+	// Flush writes the batch. It returns once the message fails, so it must not block the test.
+	go func() { _ = p0.Flush() }()
+	awaitSignal(t, locked, "the send timeout callback of partition 0 to take the lock")
+	failSendOffLoop(p1, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(otherEntered)
+		mu.Lock()
+		mu.Unlock() //nolint:staticcheck // the callback only waits for the lock
+		close(otherDone)
+	})
+
+	awaitSignal(t, closed, "Close called from the send timeout callback of partition 0 to return")
+	awaitSignal(t, otherDone, "the callback of partition 1 to return")
+	require.Equal(t, producerState(producerClosed), p0.getProducerState())
+	require.Equal(t, producerState(producerClosed), p1.getProducerState())
+}
+
+// A send error callback holds a lock and calls the public Close. The close fails a message that is still in the open
+// batch of the other partition, and that message's callback, run by the close, waits for the lock. Close must return
+// once the partitions are closed, without waiting for that callback.
+func TestCloseFromSendErrorCallbackDoesNotWaitForTeardownCallbackOfOtherPartition(t *testing.T) {
+	p0, p1 := newClosableTestProducer(t, 4), newClosableTestProducer(t, 4)
+	pp := newTestPartitionedProducer(t, p0, p1)
+
+	var mu sync.Mutex
+	teardownDone := make(chan struct{})
+	// The batch flush ticker never fires, so this message stays in p1's open batch until the close fails it.
+	p1.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("batched")},
+		func(_ MessageID, _ *ProducerMessage, err error) {
+			if !errors.Is(err, ErrProducerClosed) {
+				t.Errorf("callback error = %v, want %v", err, ErrProducerClosed)
+			}
+			mu.Lock()
+			mu.Unlock() //nolint:staticcheck // the callback only waits for the lock
+			close(teardownDone)
+		})
+
+	closed := make(chan struct{})
+	failSendOffLoop(p0, func(_ MessageID, _ *ProducerMessage, _ error) {
+		mu.Lock()
+		defer mu.Unlock()
+		pp.Close()
+		require.Equal(t, producerState(producerClosed), p0.getProducerState())
+		require.Equal(t, producerState(producerClosed), p1.getProducerState())
+		close(closed)
+	})
+
+	awaitSignal(t, closed, "Close called from the send error callback of partition 0 to return")
+	awaitSignal(t, teardownDone, "the callback of the message failed by the close of partition 1 to return")
+}
+
+// The same within one partition: the close fails a message still in the partition's open batch, and its callback
+// waits for the lock held by the send error callback that called Close.
+func TestCloseFromSendErrorCallbackDoesNotWaitForTeardownCallbackOfSamePartition(t *testing.T) {
+	p := newClosableTestProducer(t, 4)
+	pp := newTestPartitionedProducer(t, p)
+
+	var mu sync.Mutex
+	locked, batched := make(chan struct{}), make(chan struct{})
+	closed, teardownDone := make(chan struct{}), make(chan struct{})
+	failSendOffLoop(p, func(_ MessageID, _ *ProducerMessage, _ error) {
+		mu.Lock()
+		defer mu.Unlock()
+		close(locked)
+		<-batched
+		pp.Close()
+		close(closed)
+	})
+	awaitSignal(t, locked, "the send error callback to take the lock")
+
+	// This message stays in the open batch until the close fails it on the event loop.
+	p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("batched")},
+		func(_ MessageID, _ *ProducerMessage, err error) {
+			if !errors.Is(err, ErrProducerClosed) {
+				t.Errorf("callback error = %v, want %v", err, ErrProducerClosed)
+			}
+			mu.Lock()
+			mu.Unlock() //nolint:staticcheck // the callback only waits for the lock
+			close(teardownDone)
+		})
+	close(batched)
+
+	awaitSignal(t, closed, "Close called from the send error callback to return")
+	awaitSignal(t, teardownDone, "the callback of the message failed by the close to return")
+	require.Equal(t, producerState(producerClosed), p.getProducerState())
+}
