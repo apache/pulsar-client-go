@@ -46,6 +46,9 @@ import (
 var (
 	serviceURL = envOr("PULSAR_V5_SERVICE_URL", "pulsar://localhost:6650")
 	adminURL   = envOr("PULSAR_V5_ADMIN_URL", "http://localhost:8080")
+	// httpServiceURL is the broker's HTTP service URL, which the client can be given instead of
+	// serviceURL; PULSAR_V5_HTTP_SERVICE_URL overrides it, which is the admin URL by default.
+	httpServiceURL = envOr("PULSAR_V5_HTTP_SERVICE_URL", adminURL)
 	// adminTokenFile holds the token that authenticates the admin REST calls as a superuser of the
 	// CI broker, which has authorization on; the client connections stay anonymous.
 	// PULSAR_V5_ADMIN_TOKEN_FILE overrides it. The calls are anonymous when the file does not exist.

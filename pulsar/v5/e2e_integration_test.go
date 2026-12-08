@@ -32,6 +32,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestHTTPServiceURLProduceConsumeAcrossSegments publishes and consumes on a topic with two
+// segments through a client of the broker's HTTP service URL, which looks the segments up over
+// HTTP: the name of a segment has a slash in its local name, which the lookup must keep escaped.
+func TestHTTPServiceURLProduceConsumeAcrossSegments(t *testing.T) {
+	ctx := testContext(t)
+	c, err := NewClient(ClientOptions{URL: httpServiceURL, Logger: quietLogger()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	topic := newTopicName(t, "http-service-url")
+	createScalableTopic(t, topic, 2)
+
+	opts := QueueConsumerOptions{Topic: topic, Subscription: "http", InitialPosition: SubscriptionPositionEarliest}
+	q := subscribeStringQueue(ctx, t, c, opts)
+	want := sendValues(ctx, t, newStringProducer(ctx, t, c, topic), true, values("msg", 20)...)
+	segs := make(map[int64]bool)
+	for _, s := range want {
+		segs[s] = true
+	}
+	require.Len(t, segs, 2, "the keys cover both segments")
+	got := receiveValues(ctx, t, q, len(want))
+	for v, seg := range want {
+		assert.Equal(t, seg, got[v].ID().segment(), "the segment of %q", v)
+		require.NoError(t, q.Ack(ctx, got[v].ID()))
+	}
+}
+
 // TestProduceConsumeAcrossSplitAndMerge produces and consumes while the only segment of a topic
 // splits and its two children merge again: no send fails, neither consumer sees an error, every
 // message is received, and the acks of the messages received leave no backlog.

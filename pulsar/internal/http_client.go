@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/backoff"
@@ -106,7 +107,19 @@ func (c *httpClient) newRequest(method, path string) (*httpRequest, error) {
 		},
 		params: make(url.Values),
 	}
+	if hasEscapedSlash(u.RawPath) {
+		// An escaped slash belongs to a path segment, as in the local name "<parent>/<descriptor>"
+		// of a segment of a scalable topic: keep the path as it was escaped, or the slash would
+		// split the segment in two. Any other path is sent as before, re-escaped from Path. The
+		// URL ignores RawPath if it is not an encoding of Path.
+		req.url.RawPath = endpoint(base.EscapedPath(), u.RawPath)
+	}
 	return req, nil
+}
+
+// hasEscapedSlash reports whether the escaped path p contains an escaped slash.
+func hasEscapedSlash(p string) bool {
+	return strings.Contains(p, "%2F") || strings.Contains(p, "%2f")
 }
 
 func (c *httpClient) doRequest(r *httpRequest) (*http.Response, error) {
