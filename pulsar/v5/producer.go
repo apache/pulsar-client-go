@@ -53,17 +53,30 @@ const (
 	ProducerAccessModeExclusiveWithFencing
 	// ProducerAccessModeWaitForExclusive waits until the producer gets exclusive access.
 	// NewProducer waits for it until its ctx ends. The producer acquires the segments one at a
-	// time, in ascending segment id, as every producer of the topic does, and never waits for a
-	// segment while it holds one with a larger id, so that two producers never each hold a segment
-	// that the other waits for. That holds when NewProducer creates the producers of the segments,
-	// when the producer creates those of new segments, and when the producer of a segment
-	// reconnects: if it has to wait for exclusive access again, because another producer was
-	// granted the segment while it was disconnected, the producer withdraws that wait, releases the
-	// segment and those with larger ids, and acquires them again in ascending order. The sends to
-	// those segments wait meanwhile, for at most SendTimeout. If the ctx of NewProducer ends while
-	// it waits, NewProducer releases the segments it acquired, withdraws its wait for the next one,
-	// and returns the ctx error. The broker keeps a withdrawn producer in its queue for that
-	// segment, and closes it as soon as the segment is free.
+	// time, in ascending segment id, as every producer of the topic does, and does not keep waiting
+	// for a segment while it holds one with a larger id, so that two producers do not each hold a
+	// segment that the other waits for. That holds when NewProducer creates the producers of the
+	// segments, when the producer creates those of new segments, and when the producer of a segment
+	// reconnects: a reconnection that the broker queues for exclusive access, as when another
+	// producer was granted the segment meanwhile, is withdrawn as soon as the broker reports it, and
+	// the producer releases that segment and those with larger ids, and acquires them again in
+	// ascending order. The sends to those segments wait meanwhile, for at most SendTimeout. The
+	// broker also queues a reconnection behind the producer's own registration from a connection
+	// that it has not yet seen die (a half-open connection). The producer cannot tell that from
+	// another producer holding the segment, so it releases its segments from that one up until the
+	// broker drops the stale connection. If acquiring a released segment again fails for a
+	// transient reason, the next send to the segment tries again, as for the segments of a split.
+	// If the ctx of NewProducer ends while it waits, NewProducer releases the segments it acquired,
+	// withdraws its wait for the next one, and returns the ctx error. The broker keeps a withdrawn
+	// producer in its queue for that segment, and closes it as soon as the segment is free.
+	//
+	// Known limitations: a creation that waits for exclusive access to a segment is not withdrawn
+	// when a split or merge removes the segment from the layout: it ends once the broker answers or
+	// the producer closes, and the creations of the new segments wait behind it. And when v4
+	// closes the producer of a segment on its own, as when it is fenced, the producer checks the
+	// segment with a plain Exclusive producer, which does not wait: if another producer holds the
+	// segment, the producer is fenced; otherwise that Exclusive producer serves the segment, and a
+	// reconnection of it that finds the segment taken fences the producer instead of waiting.
 	ProducerAccessModeWaitForExclusive
 )
 

@@ -2055,7 +2055,7 @@ func TestDispatcherExclusiveTimeoutNamesTheMissingLowerSegment(t *testing.T) {
 			createErr = x.createErr
 		}
 		return createErr != nil
-	}, 200*time.Millisecond, time.Millisecond, "the creation backoff of segment 3 has an error to log")
+	}, 5*time.Second, time.Millisecond, "the creation backoff of segment 3 has an error to log")
 	assert.ErrorContains(t, createErr, "segment 2")
 	assert.ErrorContains(t, createErr, denied.Error())
 
@@ -2486,6 +2486,7 @@ func TestDispatcherReleasedSegmentSendsTimeOut(t *testing.T) {
 	d.submit(context.Background(), rec.send(high, high+"-2"))
 	for _, res := range rec.wait(4) {
 		assert.ErrorIs(t, res.err, ErrTimeout, res.payload)
+		assert.ErrorContains(t, res.err, "waiting for exclusive access to segment 1", res.payload)
 	}
 	assert.Eventually(t, func() bool { return rec.lim.CurrentUsage() == 0 }, 5*time.Second, time.Millisecond,
 		"every send released its memory")

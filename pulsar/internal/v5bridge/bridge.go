@@ -66,9 +66,11 @@ type SegmentProducerOptions struct {
 	// ExclusiveAccessLost, when set, is called when the producer, once created, reconnects and the
 	// broker answers that it must wait for exclusive access again (a ProducerSuccess that is not
 	// ready), as when another WaitForExclusive producer was granted the segment while it was
-	// disconnected, including after it dropped a stale topic epoch. It runs on the producer's
-	// reconnection goroutine, which then waits until the broker grants the access or the producer
-	// is closed, so it must not block, nor close the producer itself.
+	// disconnected, including after it dropped a stale topic epoch. The broker answers so as well
+	// when it still holds the producer's own registration from a connection that it has not yet
+	// seen die (a half-open connection): the producer cannot tell the two apart. It runs on the
+	// producer's reconnection goroutine, which then waits until the broker grants the access or the
+	// producer is closed, so it must not block, nor close the producer itself.
 	ExclusiveAccessLost func()
 }
 

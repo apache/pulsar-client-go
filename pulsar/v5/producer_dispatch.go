@@ -228,8 +228,9 @@ const (
 	// producer v4 closed because it was fenced or its topic deleted from one that was sealed.
 	createProbe
 	// createReacquire creates the producer of a segment again after the producer released it (see
-	// releaseFromLocked). Nobody waits for it, and a failure is logged. Like a probe, it may give
-	// a retiring segment its producer.
+	// releaseFromLocked). Nobody waits for it: a failure is logged, and the next send to the
+	// segment tries again, as for createEager. Like a probe, it may give a retiring segment its
+	// producer.
 	createReacquire
 )
 
@@ -347,6 +348,9 @@ type dispatcher struct {
 	// their turn, and acquiring is set while a goroutine runs them (see acquire).
 	acquireQueue []queuedCreation
 	acquiring    bool
+	// waitingFor is the segment whose creation acquire runs while that creation may wait for
+	// exclusive access (WaitForExclusive), or nil: the sends queued meanwhile wait for it.
+	waitingFor *segState
 	// installed holds the ids of the segments that have had a producer: every later producer of one
 	// of them is created as a recreation (see createOptions.recreated).
 	installed map[int64]struct{}
@@ -1012,10 +1016,12 @@ func (d *dispatcher) acquire() {
 			// The creation may wait for exclusive access: it must not hold a segment with a larger id
 			// meanwhile.
 			d.releaseFromLocked(q.x.seg.id + 1)
+			d.waitingFor = q.x
 		}
 		d.mu.Unlock()
 		d.runCreation(q.x, q.c)
 		d.mu.Lock()
+		d.waitingFor = nil
 		switch {
 		case q.x.sender != nil:
 			d.kickBlockedLocked(q.x)
@@ -1181,9 +1187,15 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		discard.Close()
 	}
 	deliver(out)
-	if err != nil && (c.kind == createEager || c.kind == createReacquire) && !closed {
-		d.log.WithError(err).WithField("segmentTopic", x.seg.attachTopic).
-			Warn("Failed to create the producer of a new segment")
+	if err != nil && !closed {
+		switch c.kind {
+		case createEager:
+			d.log.WithError(err).WithField("segmentTopic", x.seg.attachTopic).
+				Warn("Failed to create the producer of a new segment")
+		case createReacquire:
+			d.log.WithError(err).WithField("segmentTopic", x.seg.attachTopic).
+				Warn("Failed to acquire a released segment again: the next send to it tries again")
+		}
 	}
 }
 
@@ -1214,7 +1226,8 @@ func (d *dispatcher) accessLost(x *segState, c *creation) {
 }
 
 // releaseFromLocked releases the segments with an id of at least from that the producer holds, so
-// that a WaitForExclusive producer never waits for a segment while it holds one with a larger id.
+// that a WaitForExclusive producer does not keep waiting for a segment while it holds one with a
+// larger id.
 // Their producers are closed, which releases the segments on the broker, and withdraws a producer
 // that waits for exclusive access; and they are created again, in ascending id, after the
 // creations of the segments with smaller ids (see acquire). Meanwhile, the sends of those segments
@@ -1405,9 +1418,15 @@ func (d *dispatcher) expire(s *pendingSend) {
 	var out []completion
 	if !s.finished {
 		msg := fmt.Sprintf("the send did not complete within %v", d.cfg.sendTimeout)
-		if s.state == sendQueued && s.seg.createErr != nil {
+		switch {
+		case s.state != sendQueued:
+		case s.seg.createErr != nil:
 			// Its cause stays the last segment-gone failure, so the error has a single category.
 			msg += fmt.Sprintf(" (the producer of its segment could not be created: %v)", s.seg.createErr)
+		case s.seg.sender == nil && d.waitingFor != nil:
+			// Its segment was released, or lacks its producer, and is acquired after the segment
+			// whose creation waits for exclusive access.
+			msg += fmt.Sprintf(" (waiting for exclusive access to segment %d)", d.waitingFor.seg.id)
 		}
 		out = d.finishLocked(s, nil, noSegment, newError(CategoryTimeout, msg, s.lastErr))
 	}
