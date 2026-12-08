@@ -19,6 +19,7 @@ package internal
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -168,4 +169,61 @@ func TestEntryBucketBatcherSingleBucketStillStamps(t *testing.T) {
 	require.NotNil(t, md.EntryHashMin)
 	assert.Equal(t, uint32(0), md.GetEntryHashMin())
 	assert.Equal(t, uint32(0), md.GetEntryHashMax())
+}
+
+// closeCountingProvider is a compression provider that counts its Close calls and returns err
+// from each of them.
+type closeCountingProvider struct {
+	compression.Provider
+	closes int
+	err    error
+}
+
+func (p *closeCountingProvider) Close() error {
+	p.closes++
+	return p.err
+}
+
+// Each bucket batch has a compression provider of its own, which Close must close too: the
+// pure-Go Zstd provider releases its encoder and decoder in Close.
+func TestEntryBucketBatcherCloseClosesEveryBucketProvider(t *testing.T) {
+	newBatcher := func(t *testing.T) (*entryBucketBatchContainer, *closeCountingProvider, []*closeCountingProvider) {
+		b := newTestEntryBucketBatcher(t, []uint32{0x4000, 0x8000, 0xC000}).(*entryBucketBatchContainer)
+		seq := uint64(0)
+		addKeyed(t, b, &seq, "key-1") // bucket 0
+		addKeyed(t, b, &seq, "hello") // bucket 3
+		b.FlushBatches()
+		require.Nil(t, b.containers[1], "bucket 1 got no message")
+		require.Nil(t, b.containers[2], "bucket 2 got no message")
+		outer := &closeCountingProvider{Provider: b.compressionProvider}
+		b.compressionProvider = outer
+		var buckets []*closeCountingProvider
+		for _, c := range b.containers {
+			if c != nil {
+				p := &closeCountingProvider{Provider: c.compressionProvider}
+				c.compressionProvider = p
+				buckets = append(buckets, p)
+			}
+		}
+		require.Len(t, buckets, 2)
+		return b, outer, buckets
+	}
+
+	t.Run("closes every provider", func(t *testing.T) {
+		b, outer, buckets := newBatcher(t)
+		require.NoError(t, b.Close())
+		assert.Equal(t, 1, outer.closes, "the outer provider")
+		for i, p := range buckets {
+			assert.Equal(t, 1, p.closes, "the provider of bucket batch %d", i)
+		}
+	})
+
+	t.Run("returns the first error", func(t *testing.T) {
+		b, outer, buckets := newBatcher(t)
+		first, second := errors.New("first"), errors.New("second")
+		buckets[0].err, buckets[1].err, outer.err = first, second, errors.New("outer")
+		assert.Same(t, first, b.Close())
+		assert.Equal(t, 1, outer.closes, "a failure does not stop the others from closing")
+		assert.Equal(t, 1, buckets[1].closes, "a failure does not stop the others from closing")
+	})
 }

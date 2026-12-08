@@ -200,6 +200,20 @@ func (bc *entryBucketBatchContainer) Flush() *FlushBatch {
 	panic("multi batches container not support Flush(), please use FlushBatches() instead")
 }
 
+// Close closes the compression provider of every bucket batch that was created, in bucket order,
+// and then the outer one, and returns the first error.
 func (bc *entryBucketBatchContainer) Close() error {
-	return bc.compressionProvider.Close()
+	var first error
+	for _, container := range bc.containers {
+		if container == nil {
+			continue
+		}
+		if err := container.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	if err := bc.compressionProvider.Close(); err != nil && first == nil {
+		first = err
+	}
+	return first
 }
