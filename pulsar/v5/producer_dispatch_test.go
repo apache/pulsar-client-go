@@ -2067,7 +2067,7 @@ func TestFailQueuedAboveKeepsTheCauseOutOfTheCreationError(t *testing.T) {
 	gone := errors.Join(pulsar.ErrTopicTerminated, errors.New("the segment is sealed"))
 
 	d.mu.Lock()
-	d.failQueuedAboveLocked(2, gone)
+	d.failQueuedAboveLocked(&segState{seg: dispatchSegment(2, 0, 0xffff)}, gone)
 	d.mu.Unlock()
 	<-c.ready
 	assert.True(t, isRetriableCreationError(c.err), "a send that waits for the creation retries it after a backoff")
@@ -2129,6 +2129,47 @@ func TestDispatcherProbeIsNotOrderedBehindMissingLowerSegment(t *testing.T) {
 	assert.Equal(t, []ProducerAccessMode{ProducerAccessModeWaitForExclusive, ProducerAccessModeExclusive},
 		fs.creationModes(2), "the probe asks for plain exclusive access")
 	assert.Equal(t, creations1, fs.creationCount(1), "the probe does not create segment 1 first")
+}
+
+// TestDispatcherKicksWaiterWhenLowerSegmentGetsItsProducer covers a send whose segment waits, after
+// a creation backoff, for a segment with a smaller id that lacked its producer: once that segment
+// gets its producer, the producer of the waiting segment is created at once, instead of after the
+// backoff, which can last up to 30 seconds.
+func TestDispatcherKicksWaiterWhenLowerSegmentGetsItsProducer(t *testing.T) {
+	timeout := newError(CategoryTimeout, "the creation of the producer timed out", nil)
+	fs := newFakeSenders()
+	fs.failNext[2] = []error{timeout, timeout}
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeExclusive
+	cfg.createRetryInitial, cfg.createRetryMax = time.Minute, time.Minute
+	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+	require.NoError(t, d.attach(context.Background()))
+	// Segment 1 splits into 2 and 3, and the creation of the producer of 2 fails.
+	d.applyLayout(dispatchLayout(2, dispatchSegment(2, 0, 0x7fff), dispatchSegment(3, 0x8000, 0xffff)))
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return fs.creationCount(2) == 1 && !d.acquiring
+	}, 5*time.Second, time.Millisecond, "the creations after the split end")
+	rec := newRecorder(t)
+	low, high := lowAndHighKeys(t)
+
+	// A send to segment 3 waits for segment 2, whose creation fails again: segment 3 backs off.
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return fs.creationCount(2) == 2 && d.segs[3].createBackoff != nil
+	}, 5*time.Second, time.Millisecond, "segment 3 backs off")
+
+	// A send to segment 2 creates its producer: segment 3 does not wait out its backoff.
+	start := time.Now()
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	for _, res := range rec.wait(2) {
+		require.NoError(t, res.err, res.payload)
+	}
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.Equal(t, 1, fs.creationCount(3))
 }
 
 // TestDispatcherCloseEndsAttachWaitingForExclusiveAccess covers a producer that is closed, as by

@@ -168,7 +168,11 @@ type segState struct {
 	// that succeeds.
 	createBackoff *backoff
 	createErr     error
-	kick          chan struct{} // capacity 1: wakes the worker from a creation backoff, or a drain
+	// blockedBy is the segment with a smaller id that lacked its producer when the last creation of
+	// this one failed because of it (see failQueuedAboveLocked); its producer's creation wakes the
+	// worker from its backoff (see kickBlockedLocked).
+	blockedBy *segState
+	kick      chan struct{} // capacity 1: wakes the worker from a creation backoff, or a drain
 	// draining counts the producers of the segment that were released (see releaseFromLocked) and
 	// have not answered or returned all their sends yet: until none is left, the worker hands
 	// nothing off, since a returned send goes before the queued ones.
@@ -554,6 +558,12 @@ func (d *dispatcher) awaitCreationRetry(x *segState) {
 	}
 	if d.closed || len(x.queue) == 0 || x.terminal != nil || x.retiring || x.sender != nil ||
 		x.creation != nil || d.segs[x.seg.id] != x || !d.isActiveLocked(x.seg.id) {
+		d.mu.Unlock()
+		return
+	}
+	if b := x.blockedBy; b != nil && b.sender != nil {
+		// The segment that blocked the creation got its producer before this backoff started.
+		x.blockedBy = nil
 		d.mu.Unlock()
 		return
 	}
@@ -991,8 +1001,11 @@ func (d *dispatcher) acquire() {
 		d.mu.Unlock()
 		d.runCreation(q.x, q.c)
 		d.mu.Lock()
-		if !probe && d.missingLocked(q.x) {
-			d.failQueuedAboveLocked(q.x.seg.id, q.c.err)
+		switch {
+		case q.x.sender != nil:
+			d.kickBlockedLocked(q.x)
+		case !probe && d.missingLocked(q.x):
+			d.failQueuedAboveLocked(q.x, q.c.err)
 		}
 		d.mu.Unlock()
 	}
@@ -1024,23 +1037,35 @@ func (d *dispatcher) missingBelowLocked(id int64) *segState {
 	return lowest
 }
 
-// failQueuedAboveLocked fails the queued creations of the segments with an id larger than id,
+// failQueuedAboveLocked fails the queued creations of the segments with an id larger than that of m,
 // whose producer is missing (see missingLocked) because its creation failed with cause, in a way
 // that can be retried: a send waiting for one of them retries it after a backoff. The creations
 // fail with an error that has no cause, so that it can never look like a segment that is gone; the
 // same error, wrapping cause, is recorded as the last creation failure of each of their segments,
 // which the creation backoff logs, and which the timeout of a send that waits for it names.
-func (d *dispatcher) failQueuedAboveLocked(id int64, cause error) {
-	msg := fmt.Sprintf("waiting for the producer of segment %d, which has a smaller id, to be created", id)
+func (d *dispatcher) failQueuedAboveLocked(m *segState, cause error) {
+	msg := fmt.Sprintf("waiting for the producer of segment %d, which has a smaller id, to be created", m.seg.id)
 	err, withCause := newError(CategoryUnknown, msg, nil), newError(CategoryUnknown, msg, cause)
 	d.acquireQueue = slices.DeleteFunc(d.acquireQueue, func(q queuedCreation) bool {
-		if q.x.seg.id <= id {
+		if q.x.seg.id <= m.seg.id {
 			return false
 		}
-		q.x.createErr = withCause
+		q.x.createErr, q.x.blockedBy = withCause, m
 		d.failCreationLocked(q, err)
 		return true
 	})
+}
+
+// kickBlockedLocked wakes the workers of the segments whose last creation failed because x lacked
+// its producer, now that x has one: they create their producers at once, instead of after their
+// creation backoff, which can last up to createRetryMax.
+func (d *dispatcher) kickBlockedLocked(x *segState) {
+	for _, y := range d.segs {
+		if y.blockedBy == x {
+			y.blockedBy = nil
+			notify(y.kick)
+		}
+	}
 }
 
 // failCreationLocked fails the creation q, which has not started, with err.
@@ -1116,7 +1141,7 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		ctx, cancel := context.WithCancel(context.Background())
 		x.sender = &senderHandle{sender: sender, ctx: ctx, cancel: cancel, idle: make(chan struct{}),
 			inFlight: make(map[*pendingSend]struct{}), abandoned: make(map[*pendingSend]struct{}), origin: c}
-		x.createBackoff, x.createErr = nil, nil
+		x.createBackoff, x.createErr, x.blockedBy = nil, nil, nil
 		if x.retiring {
 			d.scheduleReleaseLocked()
 		}
