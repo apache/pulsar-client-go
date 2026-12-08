@@ -318,11 +318,238 @@ func TestSegmentProducerCreationEndsWithCreateCtx(t *testing.T) {
 	assert.Equal(t, []uint64{7}, rpc.closedProducers(), "the broker is told to close the producer")
 }
 
-// TestSegmentCreateCtx checks that only the producer of a segment that was given a CreateCtx bounds
-// its creation with it: a v4 producer has none.
-func TestSegmentCreateCtx(t *testing.T) {
-	assert.Nil(t, segmentCreateCtx(&ProducerOptions{}), "a v4 producer")
-	assert.Nil(t, segmentCreateCtx(&ProducerOptions{segment: &v5bridge.SegmentProducerOptions{}}))
-	ctx := context.Background()
-	assert.Equal(t, ctx, segmentCreateCtx(&ProducerOptions{segment: &v5bridge.SegmentProducerOptions{CreateCtx: ctx}}))
+// TestSegmentConnectHooks checks what bounds and observes the connections of a producer: a v4
+// producer has nothing, while it is created and when it reconnects. A segment producer is bounded
+// by its CreateCtx, if any, while it is created, and reports nothing then; when it reconnects, it is
+// bounded by its own ctx, which Close ends, and reports a lost exclusive access with
+// ExclusiveAccessLost, if any.
+func TestSegmentConnectHooks(t *testing.T) {
+	producerCtx := context.WithValue(context.Background(), struct{}{}, "producer")
+	newProducer := func(seg *v5bridge.SegmentProducerOptions, created bool) *partitionProducer {
+		return &partitionProducer{ctx: producerCtx, created: created,
+			options: &ProducerOptions{ProducerAccessMode: ProducerAccessModeWaitForExclusive, segment: seg}}
+	}
+	for _, created := range []bool{false, true} {
+		ctx, _, onNotReady := newProducer(nil, created).segmentConnectHooks()
+		assert.Nil(t, ctx, "a v4 producer, created %v", created)
+		assert.Nil(t, onNotReady, "a v4 producer, created %v", created)
+	}
+
+	createCtx := context.WithValue(context.Background(), struct{}{}, "create")
+	lost := 0
+	seg := &v5bridge.SegmentProducerOptions{CreateCtx: createCtx, ExclusiveAccessLost: func() { lost++ }}
+	ctx, reason, onNotReady := newProducer(seg, false).segmentConnectHooks()
+	assert.Equal(t, createCtx, ctx, "the creation of a segment producer")
+	assert.Contains(t, reason, "creation")
+	assert.Nil(t, onNotReady, "the creation reports nothing")
+
+	ctx, reason, onNotReady = newProducer(seg, true).segmentConnectHooks()
+	assert.Equal(t, producerCtx, ctx, "a reconnection of a segment producer")
+	assert.Contains(t, reason, "closed")
+	require.NotNil(t, onNotReady)
+	onNotReady()
+	assert.Equal(t, 1, lost)
+
+	ctx, _, onNotReady = newProducer(&v5bridge.SegmentProducerOptions{}, false).segmentConnectHooks()
+	assert.Nil(t, ctx, "a segment producer without a CreateCtx")
+	assert.Nil(t, onNotReady)
+	ctx, _, onNotReady = newProducer(&v5bridge.SegmentProducerOptions{}, true).segmentConnectHooks()
+	assert.Equal(t, producerCtx, ctx, "a reconnection of a segment producer without ExclusiveAccessLost")
+	assert.Nil(t, onNotReady)
+}
+
+// reconnectingProducerRPC accepts the first PRODUCER command of a producer at once. It answers each
+// later one, a reconnection, as the broker answers a WaitForExclusive producer whose segment
+// another producer holds: with a ProducerSuccess that is not ready, which it reports to onNotReady
+// when the request is sent with RequestProducerOnCnx, and then with nothing, until the connection
+// fails the request with CloseRequest or the test releases it. It records the CLOSE_PRODUCER
+// commands.
+type reconnectingProducerRPC struct {
+	closeTestRPC
+	cnx     *cancellingConnection
+	nextID  atomic.Uint64
+	release chan struct{} // closing it ends the reconnections that wait
+	waiting chan uint64   // receives the request id of each reconnection, once it waits
+	ended   chan error    // receives the outcome of each reconnection
+
+	mu        sync.Mutex
+	producers int // the PRODUCER commands
+	notifying int // the PRODUCER commands sent with RequestProducerOnCnx
+	closed    []uint64
+}
+
+func newReconnectingProducerRPC(cnx *cancellingConnection) *reconnectingProducerRPC {
+	return &reconnectingProducerRPC{cnx: cnx, release: make(chan struct{}), waiting: make(chan uint64, 4),
+		ended: make(chan error, 4)}
+}
+
+func (r *reconnectingProducerRPC) NewRequestID() uint64  { return r.nextID.Add(1) }
+func (r *reconnectingProducerRPC) NewProducerID() uint64 { return 7 }
+
+func (r *reconnectingProducerRPC) LookupService(_ string) (internal.LookupService, error) {
+	u, _ := url.Parse("pulsar://localhost:6650")
+	return &grabConnMockLookup{result: &internal.LookupResult{LogicalAddr: u, PhysicalAddr: u}}, nil
+}
+
+func (r *reconnectingProducerRPC) RequestOnCnx(_ internal.Connection, id uint64, cmd pb.BaseCommand_Type,
+	msg proto.Message) (*internal.RPCResult, error) {
+	switch cmd {
+	case pb.BaseCommand_PRODUCER:
+		return r.producer(id, false, nil)
+	case pb.BaseCommand_CLOSE_PRODUCER:
+		r.mu.Lock()
+		r.closed = append(r.closed, msg.(*pb.CommandCloseProducer).GetProducerId())
+		r.mu.Unlock()
+		return &internal.RPCResult{Response: &pb.BaseCommand{Type: pb.BaseCommand_SUCCESS.Enum()}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected command %v", cmd)
+	}
+}
+
+func (r *reconnectingProducerRPC) RequestProducerOnCnx(_ internal.Connection, id uint64, _ *pb.CommandProducer,
+	onNotReady func()) (*internal.RPCResult, error) {
+	return r.producer(id, true, onNotReady)
+}
+
+func (r *reconnectingProducerRPC) producer(id uint64, notifying bool, onNotReady func()) (*internal.RPCResult, error) {
+	r.mu.Lock()
+	r.producers++
+	first := r.producers == 1
+	if notifying {
+		r.notifying++
+	}
+	r.mu.Unlock()
+	if first {
+		return &internal.RPCResult{Cnx: r.cnx, Response: &pb.BaseCommand{
+			Type: pb.BaseCommand_PRODUCER_SUCCESS.Enum(),
+			ProducerSuccess: &pb.CommandProducerSuccess{RequestId: proto.Uint64(id),
+				ProducerName: proto.String("segment-producer"), ProducerReady: proto.Bool(true)},
+		}}, nil
+	}
+	if onNotReady != nil {
+		onNotReady()
+	}
+	r.waiting <- id
+	var err error
+	select {
+	case cr := <-r.cnx.closed:
+		err = cr.err
+		if cr.id != id {
+			err = fmt.Errorf("request %d was closed instead of the PRODUCER request %d", cr.id, id)
+		}
+	case <-r.release:
+		err = errors.New("released by the test")
+	}
+	r.ended <- err
+	return nil, err
+}
+
+func (r *reconnectingProducerRPC) counts() (producers, notifying int, closed []uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.producers, r.notifying, slices.Clone(r.closed)
+}
+
+func newReconnectTestClient(rpc *reconnectingProducerRPC) *client {
+	return &client{
+		rpcClient: rpc,
+		cnxPool:   &roundRobinMockPool{grabConnMockPool{cnx: rpc.cnx}},
+		log:       log.DefaultNopLogger(),
+		memLimit:  internal.NewMemoryLimitController(1<<20, 0),
+		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+	}
+}
+
+// TestSegmentProducerReconnectWaitEndsOnClose covers a WaitForExclusive segment producer that
+// reconnects and must wait for exclusive access again, as when another producer was granted its
+// segment while it was disconnected: it reports that it lost the access, and closing it ends the
+// wait, which fails the PRODUCER request and tells the broker to close the producer. Its creation
+// reports nothing.
+func TestSegmentProducerReconnectWaitEndsOnClose(t *testing.T) {
+	rpc := newReconnectingProducerRPC(&cancellingConnection{closed: make(chan closedRequest, 4)})
+	defer close(rpc.release)
+	cl := newReconnectTestClient(rpc)
+	lost := make(chan struct{}, 4)
+	topic := "segment://public/default/t/0000-ffff-0"
+	opts := &ProducerOptions{Topic: topic, DisableBatching: true, segment: &v5bridge.SegmentProducerOptions{
+		AccessMode:          pb.ProducerAccessMode_WaitForExclusive,
+		ExclusiveAccessLost: func() { lost <- struct{}{} },
+	}}
+	p, err := newPartitionProducer(cl, topic, opts, 0, cl.metrics.GetLeveledMetrics(topic))
+	require.NoError(t, err)
+	assert.Empty(t, lost, "the creation reports nothing")
+
+	p.ConnectionClosed(nil)
+	select {
+	case <-lost:
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "the reconnection did not report that it must wait for exclusive access again")
+	}
+	var requestID uint64
+	select {
+	case requestID = <-rpc.waiting:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the producer did not reconnect")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Close did not return")
+	}
+	select {
+	case err := <-rpc.ended:
+		assert.ErrorIs(t, err, context.Canceled, "closing the producer failed the PRODUCER request %d", requestID)
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "closing the producer did not end its wait for exclusive access")
+	}
+	// The reconnection tells the broker to close the producer once its request has failed.
+	assert.Eventually(t, func() bool {
+		_, _, closedProducers := rpc.counts()
+		return slices.Equal(closedProducers, []uint64{7, 7})
+	}, 5*time.Second, time.Millisecond, "the broker is told to close the producer that waited, and the producer")
+	producers, notifying, _ := rpc.counts()
+	assert.Equal(t, 2, producers)
+	assert.Equal(t, 1, notifying, "only the reconnection reports the answers that are not ready")
+}
+
+// TestV4ProducerReconnectWaitIsUnchanged covers a v4 WaitForExclusive producer under the same
+// conditions as TestSegmentProducerReconnectWaitEndsOnClose: it sends its PRODUCER commands as
+// before, and closing it does not end the reconnection that waits for exclusive access.
+func TestV4ProducerReconnectWaitIsUnchanged(t *testing.T) {
+	rpc := newReconnectingProducerRPC(&cancellingConnection{closed: make(chan closedRequest, 4)})
+	cl := newReconnectTestClient(rpc)
+	topic := "persistent://public/default/t"
+	opts := &ProducerOptions{Topic: topic, DisableBatching: true,
+		ProducerAccessMode: ProducerAccessModeWaitForExclusive}
+	p, err := newPartitionProducer(cl, topic, opts, 0, cl.metrics.GetLeveledMetrics(topic))
+	require.NoError(t, err)
+
+	p.ConnectionClosed(nil)
+	select {
+	case <-rpc.waiting:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the producer did not reconnect")
+	}
+	p.Close()
+	select {
+	case err := <-rpc.ended:
+		assert.Fail(t, "closing a v4 producer ended its reconnection", "%v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(rpc.release)
+	select {
+	case <-rpc.ended:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the reconnection did not end once released")
+	}
+	producers, notifying, closedProducers := rpc.counts()
+	assert.Equal(t, 2, producers)
+	assert.Zero(t, notifying, "a v4 producer sends its PRODUCER commands with RequestOnCnx")
+	assert.Equal(t, []uint64{7}, closedProducers, "only Close tells the broker to close the producer")
 }

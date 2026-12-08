@@ -150,9 +150,9 @@ type partitionProducer struct {
 	ctx                  context.Context
 	cancelFunc           context.CancelFunc
 	backOffPolicyFunc    func() backoff.Policy
-	// createCtx, set only while newPartitionProducer connects a segment producer that was given
-	// one, ends the wait for the broker to accept the producer (see grabCnx).
-	createCtx context.Context
+	// created is set once newPartitionProducer has connected the producer: every later grabCnx is a
+	// reconnection. It is written before the event loop starts, and only read after.
+	created bool
 }
 
 type schemaCache struct {
@@ -250,11 +250,7 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 		p.userProvidedProducerName = false
 	}
 	p.setProducerState(producerConnecting)
-	// Only the first connection is bounded by the creation ctx of a segment producer; nil for a v4
-	// producer.
-	p.createCtx = segmentCreateCtx(options)
 	err := p.grabCnx("")
-	p.createCtx = nil
 	if err != nil {
 		p.batchFlushTicker.Stop()
 		logger.WithError(err).Error("Failed to create producer at newPartitionProducer")
@@ -267,6 +263,7 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 	})
 
 	p.log.WithField("cnx", p._getConn().ID()).Info("Created producer")
+	p.created = true
 	p.setProducerState(producerReady)
 
 	if p.options.SendTimeout > 0 {
@@ -366,15 +363,15 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 
 	cancelled := false
 	var stopCancel func() bool
-	if createCtx := p.createCtx; createCtx != nil {
-		// A segment producer whose creation ctx ends while the broker has not accepted it, as while
-		// it waits for exclusive access, fails the request, and tells the broker to close it.
-		stopCancel = context.AfterFunc(createCtx, func() {
-			cnx.CloseRequest(id, fmt.Errorf("the creation of the producer was cancelled: %w",
-				context.Cause(createCtx)))
+	waitCtx, waitEnd, onNotReady := p.segmentConnectHooks()
+	if waitCtx != nil {
+		// A segment producer whose wait ends while the broker has not accepted it, as while it waits
+		// for exclusive access, fails the request, and tells the broker to close it.
+		stopCancel = context.AfterFunc(waitCtx, func() {
+			cnx.CloseRequest(id, fmt.Errorf("%s: %w", waitEnd, context.Cause(waitCtx)))
 		})
 	}
-	res, err := p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
+	res, err := p.requestProducer(cnx, id, cmdProducer, onNotReady)
 	if stopCancel != nil {
 		cancelled = !stopCancel()
 	}
@@ -2434,13 +2431,34 @@ func producerAccessModeFor(o *ProducerOptions) pb.ProducerAccessMode {
 	return toProtoProducerAccessMode(o.ProducerAccessMode)
 }
 
-// segmentCreateCtx returns the ctx that bounds the creation of a segment producer, or nil: a v4
-// producer has none.
-func segmentCreateCtx(o *ProducerOptions) context.Context {
-	if o.segment == nil {
-		return nil
+// segmentConnectHooks returns what bounds and observes the connection in progress of a segment
+// producer: the ctx whose end fails the PRODUCER request, and makes the producer tell the broker to
+// close it, with the reason the request then fails with; and the function to call when the broker
+// answers that the producer must wait for exclusive access. While newPartitionProducer creates the
+// producer, that ctx is its creation ctx, if any, and there is no such function: that wait is the
+// creation's. On a reconnection, that ctx is the producer's, which Close ends, and the function is
+// ExclusiveAccessLost, if any. A v4 producer has none of them, and connects as before.
+func (p *partitionProducer) segmentConnectHooks() (ctx context.Context, reason string, onNotReady func()) {
+	seg := p.options.segment
+	switch {
+	case seg == nil:
+		return nil, "", nil
+	case !p.created:
+		return seg.CreateCtx, "the creation of the producer was cancelled", nil
+	default:
+		return p.ctx, "the producer was closed while it reconnected", seg.ExclusiveAccessLost
 	}
-	return o.segment.CreateCtx
+}
+
+// requestProducer sends cmd, the PRODUCER command with request id id, on cnx. onNotReady, when set,
+// is called each time the broker answers that the producer is not ready yet (see
+// internal.ProducerRequester); a producer without it sends the command with RequestOnCnx.
+func (p *partitionProducer) requestProducer(cnx internal.Connection, id uint64, cmd *pb.CommandProducer,
+	onNotReady func()) (*internal.RPCResult, error) {
+	if r, ok := p.client.rpcClient.(internal.ProducerRequester); ok && onNotReady != nil {
+		return r.RequestProducerOnCnx(cnx, id, cmd, onNotReady)
+	}
+	return p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_PRODUCER, cmd)
 }
 
 // initialSequenceIDGenerator returns the sequence id generator for a segment producer

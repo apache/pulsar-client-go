@@ -39,7 +39,10 @@ type ClientInternals struct {
 	OperationTimeout time.Duration
 }
 
-// SegmentProducerOptions customizes a v4 producer that publishes to one segment.
+// SegmentProducerOptions customizes a v4 producer that publishes to one segment. When such a
+// producer is closed while it reconnects and waits for the broker to accept it, as while it waits
+// for exclusive access again, its PRODUCER request fails, the broker is told to close the
+// producer, and the reconnection ends.
 type SegmentProducerOptions struct {
 	// AccessMode overrides ProducerOptions.ProducerAccessMode.
 	AccessMode pb.ProducerAccessMode
@@ -57,8 +60,16 @@ type SegmentProducerOptions struct {
 	// CreateCtx, when set, bounds the wait for the broker to accept the producer when it is created,
 	// as while a WaitForExclusive producer waits for exclusive access. Once it ends, the PRODUCER
 	// request fails with an error that wraps its cause, the broker is told to close the producer,
-	// and the creation fails. It does not apply to the reconnections of the producer.
+	// and the creation fails. It does not apply to the reconnections of the producer, which end
+	// when the producer is closed.
 	CreateCtx context.Context
+	// ExclusiveAccessLost, when set, is called when the producer, once created, reconnects and the
+	// broker answers that it must wait for exclusive access again (a ProducerSuccess that is not
+	// ready), as when another WaitForExclusive producer was granted the segment while it was
+	// disconnected, including after it dropped a stale topic epoch. It runs on the producer's
+	// reconnection goroutine, which then waits until the broker grants the access or the producer
+	// is closed, so it must not block, nor close the producer itself.
+	ExclusiveAccessLost func()
 }
 
 // SegmentConsumerOptions customizes a v4 consumer that subscribes to one segment.
