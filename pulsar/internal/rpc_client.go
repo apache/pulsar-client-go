@@ -70,8 +70,15 @@ type RPCClient interface {
 	Request(logicalAddr *url.URL, physicalAddr *url.URL, requestID uint64,
 		cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error)
 
+	// RequestOnCnxNoWait does not apply a client-side timeout: it returns
+	// context.Cause(ctx) when ctx is cancelled.
 	RequestOnCnxNoWait(ctx context.Context, cnx Connection, cmdType pb.BaseCommand_Type, message proto.Message) error
 
+	// RequestOnCnx derives a client-side timeout from ctx with c.requestTimeout.
+	// Caller cancellation or a shorter caller deadline returns context.Cause(ctx);
+	// an expired client-side timeout returns ErrRequestTimeOut. A ProducerReady=false
+	// response disables the client-side timeout, leaving only caller cancellation
+	// able to interrupt the wait.
 	RequestOnCnx(ctx context.Context, cnx Connection, requestID uint64,
 		cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error)
 
@@ -173,6 +180,11 @@ func (c *rpcClient) RequestWithCnxKeySuffix(logicalAddr *url.URL, physicalAddr *
 	return c.RequestOnCnx(context.Background(), cnx, requestID, cmdType, message)
 }
 
+// RequestOnCnx derives a client-side timeout from ctx with c.requestTimeout.
+// Caller cancellation or a shorter caller deadline returns context.Cause(ctx);
+// an expired client-side timeout while the caller ctx is still active returns
+// ErrRequestTimeOut. A ProducerReady=false response disables the client-side
+// timeout, leaving only caller cancellation able to interrupt the wait.
 func (c *rpcClient) RequestOnCnx(ctx context.Context, cnx Connection, requestID uint64,
 	cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error) {
 	if err := context.Cause(ctx); err != nil {
@@ -265,6 +277,8 @@ func (c *rpcClient) RequestOnCnx(ctx context.Context, cnx Connection, requestID 
 	}
 }
 
+// RequestOnCnxNoWait does not apply a client-side timeout: it returns
+// context.Cause(ctx) when ctx is cancelled.
 func (c *rpcClient) RequestOnCnxNoWait(
 	ctx context.Context, cnx Connection, cmdType pb.BaseCommand_Type, message proto.Message,
 ) error {

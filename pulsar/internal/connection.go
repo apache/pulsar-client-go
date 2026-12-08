@@ -78,7 +78,16 @@ type ConnectionListener interface {
 
 // Connection is a interface of client cnx.
 type Connection interface {
+	// SendRequest reports the outcome through callback. It does not apply a
+	// client-side timeout: ctx is only observed before and while enqueueing,
+	// in which case the callback receives context.Cause(ctx). Once enqueued,
+	// cancellation does not remove the pending request. A closed connection
+	// yields ErrConnectionClosed.
 	SendRequest(ctx context.Context, requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error))
+	// SendRequestNoWait does not apply a client-side timeout: ctx is only
+	// observed before and while enqueueing, in which case it returns
+	// context.Cause(ctx). Once enqueued, cancellation has no effect.
+	// A closed connection yields ErrConnectionClosed.
 	SendRequestNoWait(ctx context.Context, req *pb.BaseCommand) error
 	CloseRequest(requestID uint64, err error)
 	WriteData(ctx context.Context, data Buffer)
@@ -690,6 +699,11 @@ func (c *connection) registerIncomingRequest() bool {
 	return true
 }
 
+// SendRequest enqueues a request and reports the outcome through callback.
+// It does not apply a client-side timeout: ctx is only observed before and
+// while enqueueing, in which case the callback receives context.Cause(ctx).
+// Once enqueued, cancellation does not remove the pending request. A closed
+// connection yields ErrConnectionClosed.
 func (c *connection) SendRequest(ctx context.Context, requestID uint64, req *pb.BaseCommand,
 	callback func(command *pb.BaseCommand, err error)) {
 	if err := context.Cause(ctx); err != nil {
@@ -715,6 +729,10 @@ func (c *connection) SendRequest(ctx context.Context, requestID uint64, req *pb.
 	}
 }
 
+// SendRequestNoWait enqueues a request without waiting for a response.
+// It does not apply a client-side timeout: ctx is only observed before and
+// while enqueueing, in which case it returns context.Cause(ctx). Once enqueued,
+// cancellation has no effect. A closed connection yields ErrConnectionClosed.
 func (c *connection) SendRequestNoWait(ctx context.Context, req *pb.BaseCommand) error {
 	if err := context.Cause(ctx); err != nil {
 		return err

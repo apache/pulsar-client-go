@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
@@ -122,27 +123,60 @@ func TestRequestOnCnx_CancelledReturnsCauseAndCleansPending(t *testing.T) {
 }
 
 func TestRequestOnCnx_TimeoutCleansPending(t *testing.T) {
-	c := newTestConnection()
-	c.setStateReady()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestConnection()
+		c.setStateReady()
 
-	go func() {
-		req := <-c.incomingRequestsCh
-		c.pendingLock.Lock()
-		c.pendingReqs[*req.id] = req
-		c.pendingLock.Unlock()
-	}()
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		registered := make(chan struct{})
+		go func() {
+			select {
+			case req := <-c.incomingRequestsCh:
+				c.pendingLock.Lock()
+				c.pendingReqs[*req.id] = req
+				c.pendingLock.Unlock()
+				close(registered)
+			case <-stopCh:
+			}
+		}()
 
-	rpc := newTestRPCClient(40 * time.Millisecond)
-	reqID := uint64(9)
-	_, err := rpc.RequestOnCnx(context.Background(), c, reqID, pb.BaseCommand_PRODUCER, &pb.CommandProducer{
-		Topic:      proto.String("persistent://public/default/test"),
-		ProducerId: proto.Uint64(1),
-		RequestId:  proto.Uint64(reqID),
+		rpc := newTestRPCClient(40 * time.Millisecond)
+		// The caller ctx must be cancellable so a failed assertion can unblock
+		// RequestOnCnx and let the helper goroutine exit.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		reqID := uint64(9)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := rpc.RequestOnCnx(ctx, c, reqID, pb.BaseCommand_PRODUCER, &pb.CommandProducer{
+				Topic:      proto.String("persistent://public/default/test"),
+				ProducerId: proto.Uint64(1),
+				RequestId:  proto.Uint64(reqID),
+			})
+			errCh <- err
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-registered:
+		default:
+			cancel()
+			t.Fatal("timed out request was not registered before the request timeout")
+		}
+		if _, ok := c.findPendingRequest(reqID); !ok {
+			cancel()
+			t.Fatal("timed out request was not in pendingReqs before the request timeout")
+		}
+
+		err := <-errCh
+		require.ErrorIs(t, err, ErrRequestTimeOut)
+
+		_, ok := c.findPendingRequest(reqID)
+		assert.False(t, ok, "timed out request should be removed from pendingReqs")
 	})
-	require.ErrorIs(t, err, ErrRequestTimeOut)
-
-	_, ok := c.findPendingRequest(reqID)
-	assert.False(t, ok, "timed out request should be removed from pendingReqs")
 }
 
 func TestRequestOnCnx_AlreadyCancelledSkipsSend(t *testing.T) {
@@ -164,63 +198,88 @@ func TestRequestOnCnx_AlreadyCancelledSkipsSend(t *testing.T) {
 }
 
 func TestRequestOnCnx_ProducerNotReadyCancelledByContext(t *testing.T) {
-	c := newTestConnection()
-	c.setStateReady()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestConnection()
+		c.setStateReady()
 
-	notReadyDelivered := make(chan struct{})
-	go func() {
-		req := <-c.incomingRequestsCh
-		c.pendingLock.Lock()
-		c.pendingReqs[*req.id] = req
-		c.pendingLock.Unlock()
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		notReadyDelivered := make(chan struct{})
+		go func() {
+			select {
+			case req := <-c.incomingRequestsCh:
+				c.pendingLock.Lock()
+				c.pendingReqs[*req.id] = req
+				c.pendingLock.Unlock()
 
-		// Deliver ProducerReady=false (WaitForExclusive queued response), which leaves
-		// the request in pendingReqs and disables the request timeout.
-		c.receivedCommand(&pb.BaseCommand{
-			Type: pb.BaseCommand_PRODUCER_SUCCESS.Enum(),
-			ProducerSuccess: &pb.CommandProducerSuccess{
-				RequestId:     proto.Uint64(*req.id),
-				ProducerName:  proto.String("queued-producer"),
-				ProducerReady: proto.Bool(false),
-			},
-		}, nil)
-		close(notReadyDelivered)
-	}()
+				// Deliver ProducerReady=false (WaitForExclusive queued response), which leaves
+				// the request in pendingReqs and disables the request timeout.
+				c.receivedCommand(&pb.BaseCommand{
+					Type: pb.BaseCommand_PRODUCER_SUCCESS.Enum(),
+					ProducerSuccess: &pb.CommandProducerSuccess{
+						RequestId:     proto.Uint64(*req.id),
+						ProducerName:  proto.String("queued-producer"),
+						ProducerReady: proto.Bool(false),
+					},
+				}, nil)
+				close(notReadyDelivered)
+			case <-stopCh:
+			}
+		}()
 
-	rpc := newTestRPCClient(40 * time.Millisecond)
-	cancelCause := errors.New("broker closed while queued")
-	ctx, cancel := context.WithCancelCause(context.Background())
+		rpc := newTestRPCClient(40 * time.Millisecond)
+		cancelCause := errors.New("broker closed while queued")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
-	reqID := uint64(13)
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := rpc.RequestOnCnx(ctx, c, reqID, pb.BaseCommand_PRODUCER, &pb.CommandProducer{
-			Topic:      proto.String("persistent://public/default/test"),
-			ProducerId: proto.Uint64(1),
-			RequestId:  proto.Uint64(reqID),
-		})
-		errCh <- err
-	}()
+		reqID := uint64(13)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := rpc.RequestOnCnx(ctx, c, reqID, pb.BaseCommand_PRODUCER, &pb.CommandProducer{
+				Topic:      proto.String("persistent://public/default/test"),
+				ProducerId: proto.Uint64(1),
+				RequestId:  proto.Uint64(reqID),
+			})
+			errCh <- err
+		}()
 
-	<-notReadyDelivered
-	// Wait past requestTimeout to verify timeout was disabled after ProducerReady=false.
-	time.Sleep(80 * time.Millisecond)
-	select {
-	case err := <-errCh:
-		t.Fatalf("expected queued producer request to keep waiting, got %v", err)
-	default:
-	}
+		synctest.Wait()
 
-	cancel(cancelCause)
-	select {
-	case err := <-errCh:
+		// synctest.Wait only guarantees other goroutines are durably blocked; it does
+		// not guarantee the not-ready response was delivered. Check without blocking.
+		select {
+		case <-notReadyDelivered:
+		default:
+			cancel(cancelCause)
+			t.Fatal("ProducerReady=false response was not delivered before the request timeout")
+		}
+		select {
+		case err := <-errCh:
+			cancel(cancelCause)
+			t.Fatalf("request returned before the not-ready response was consumed: %v", err)
+		default:
+		}
+		if _, ok := c.findPendingRequest(reqID); !ok {
+			cancel(cancelCause)
+			t.Fatal("queued producer request was not in pendingReqs")
+		}
+
+		// The sleep uses virtual time: if the internal timeout were still active,
+		// errCh would already hold ErrRequestTimeOut at this point.
+		time.Sleep(80 * time.Millisecond)
+		select {
+		case err := <-errCh:
+			t.Fatalf("expected queued producer request to keep waiting, got %v", err)
+		default:
+		}
+
+		cancel(cancelCause)
+		err := <-errCh
 		require.ErrorIs(t, err, cancelCause)
-	case <-time.After(time.Second):
-		t.Fatal("queued producer request did not return on context cancel")
-	}
 
-	_, ok := c.findPendingRequest(reqID)
-	assert.False(t, ok, "queued producer request should be cleaned from pendingReqs on cancel")
+		_, ok := c.findPendingRequest(reqID)
+		assert.False(t, ok, "queued producer request should be cleaned from pendingReqs on cancel")
+	})
 }
 
 func TestRequestOnCnx_CancelWhileResponseBufferFullDoesNotDeadlock(t *testing.T) {
@@ -337,34 +396,61 @@ func TestRequestOnCnx_TimeoutWhileSendQueueFull(t *testing.T) {
 }
 
 func TestRequestOnCnx_CallerShorterDeadline(t *testing.T) {
-	c := newTestConnection()
-	c.setStateReady()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestConnection()
+		c.setStateReady()
 
-	registered := make(chan struct{})
-	go func() {
-		req := <-c.incomingRequestsCh
-		c.pendingLock.Lock()
-		c.pendingReqs[*req.id] = req
-		c.pendingLock.Unlock()
-		close(registered)
-	}()
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		registered := make(chan struct{})
+		go func() {
+			select {
+			case req := <-c.incomingRequestsCh:
+				c.pendingLock.Lock()
+				c.pendingReqs[*req.id] = req
+				c.pendingLock.Unlock()
+				close(registered)
+			case <-stopCh:
+			}
+		}()
 
-	rpc := newTestRPCClient(5 * time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
+		rpc := newTestRPCClient(5 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
 
-	reqID := uint64(202)
-	_, err := rpc.RequestOnCnx(ctx, c, reqID, pb.BaseCommand_PRODUCER, &pb.CommandProducer{
-		Topic:      proto.String("persistent://public/default/test"),
-		ProducerId: proto.Uint64(1),
-		RequestId:  proto.Uint64(reqID),
+		reqID := uint64(202)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := rpc.RequestOnCnx(ctx, c, reqID, pb.BaseCommand_PRODUCER, &pb.CommandProducer{
+				Topic:      proto.String("persistent://public/default/test"),
+				ProducerId: proto.Uint64(1),
+				RequestId:  proto.Uint64(reqID),
+			})
+			errCh <- err
+		}()
+
+		synctest.Wait()
+
+		// Wait does not guarantee registration: if the request returned early the
+		// helper is still blocked on incomingRequestsCh. Check without blocking.
+		select {
+		case <-registered:
+		default:
+			cancel()
+			t.Fatal("request was not registered before the caller deadline")
+		}
+		if _, ok := c.findPendingRequest(reqID); !ok {
+			cancel()
+			t.Fatal("request was not in pendingReqs before the caller deadline")
+		}
+
+		err := <-errCh
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotErrorIs(t, err, ErrRequestTimeOut)
+
+		_, ok := c.findPendingRequest(reqID)
+		assert.False(t, ok, "request cancelled by caller deadline should be removed from pendingReqs")
 	})
-	<-registered
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.NotErrorIs(t, err, ErrRequestTimeOut)
-
-	_, ok := c.findPendingRequest(reqID)
-	assert.False(t, ok, "request cancelled by caller deadline should be removed from pendingReqs")
 }
 
 func TestRequestOnCnxNoWait_CancelWhileSendQueueFull(t *testing.T) {
