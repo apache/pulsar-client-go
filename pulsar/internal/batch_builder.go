@@ -102,7 +102,8 @@ type batchContainer struct {
 	callbacks   []interface{}
 
 	// Sequence id of the last message added to the batch. The batch's sequence_id is the
-	// first message's, so this is what the broker needs as highest_sequence_id.
+	// first message's, so this is what the broker needs as highest_sequence_id. An entry-bucket
+	// batch is sent with this id as its sequence_id instead (see entryBucketBatchContainer).
 	highestSequenceID uint64
 	// Whether Flush writes highestSequenceID to the SEND command and message metadata. Only the
 	// default builder does: key-based sub-batches can interleave sequence ids, so advertising a
