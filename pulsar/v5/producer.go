@@ -499,8 +499,9 @@ func toV4Message[T any](s *Schema[T], m *ProducerMessage[T]) (*pulsar.ProducerMe
 
 // Flush sends the batched messages of every segment and waits until every send issued before the
 // call has completed, and its SendAsync callback has returned, or until ctx ends. It returns the
-// joined errors of flushing the segments, and ctx's error if ctx ended first. The outcome of each
-// send is reported to the send itself.
+// joined errors of flushing the segments, and ctx's error if ctx ended first, also when the only
+// sends left are sends that timed out but that the producer of a segment still holds. The outcome
+// of each send is reported to the send itself.
 func (p *Producer[T]) Flush(ctx context.Context) error {
 	if p.closed.Load() {
 		return errProducerClosed

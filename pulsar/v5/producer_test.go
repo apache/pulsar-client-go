@@ -271,6 +271,13 @@ func newFakeProducer(t *testing.T, fs *fakeSenders, operationTimeout time.Durati
 func newFakeProducerOf[T any](t *testing.T, fs *fakeSenders, s *Schema[T],
 	operationTimeout time.Duration) *Producer[T] {
 	t.Helper()
+	return newFakeProducerWith(t, fs, s, operationTimeout, ProducerOptions{})
+}
+
+// newFakeProducerWith is newFakeProducerOf for a producer with options o.
+func newFakeProducerWith[T any](t *testing.T, fs *fakeSenders, s *Schema[T],
+	operationTimeout time.Duration, o ProducerOptions) *Producer[T] {
+	t.Helper()
 	nop := log.DefaultNopLogger()
 	c := &Client{
 		internals: &v5bridge.ClientInternals{
@@ -280,7 +287,7 @@ func newFakeProducerOf[T any](t *testing.T, fs *fakeSenders, s *Schema[T],
 		},
 		children: make(map[child]struct{}),
 	}
-	p := &Producer[T]{client: c, schema: s, initialSequenceID: -1, log: nop}
+	p := &Producer[T]{client: c, schema: s, opts: o, initialSequenceID: -1, log: nop}
 	p.dispatch = newDispatcher(&p.router, fs.create, producerDispatcherConfig(p.opts, operationTimeout, nop))
 	p.watch = newDagWatch(dagWatchDeps{logger: nop}, "topic://public/default/t", true, p.dispatch.applyLayout)
 	p.dispatch.applyLayout(dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
@@ -383,6 +390,36 @@ func TestProducerCloseGivesUpOnPendingSends(t *testing.T) {
 	default:
 		require.FailNow(t, "Close returned before the pending send got its callback")
 	}
+}
+
+// TestProducerFlushAndCloseReportCtxEndWhileSegmentHoldsTimedOutSend covers a send that timed out
+// while the producer of its segment still holds it: Flush, whose ctx ends before that producer
+// flushes, returns ctx's error, and Close reports that it timed out.
+func TestProducerFlushAndCloseReportCtxEndWhileSegmentHoldsTimedOutSend(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) { f.hold, f.flushWaitsForHeld = true, true } // never acknowledged
+	p := newFakeProducerWith(t, fs, StringSchema(), 50*time.Millisecond,
+		ProducerOptions{SendTimeout: 100 * time.Millisecond})
+
+	done := make(chan error, 1)
+	p.SendAsync(context.Background(), &ProducerMessage[string]{Value: "v"},
+		func(_ MessageID, _ *ProducerMessage[string], err error) { done <- err })
+	require.Eventually(t, func() bool { return fs.get(1) != nil && fs.get(1).heldCount() == 1 },
+		5*time.Second, time.Millisecond)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrTimeout)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the send did not time out")
+	}
+	require.Equal(t, 1, fs.get(1).heldCount(), "the producer of the segment still holds the send")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, p.Flush(ctx), context.DeadlineExceeded)
+	err := p.Close()
+	assert.ErrorIs(t, err, ErrTimeout, "Close did not complete within the operation timeout")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestProducerCloseReturnsWhenSegmentCloseHangs(t *testing.T) {

@@ -1208,7 +1208,8 @@ func (d *dispatcher) attach(ctx context.Context) error {
 // flush flushes the producer of every segment, and waits until every send submitted before the
 // call has completed, and its done callback has returned, or until ctx ends. A send that is not
 // handed off yet flushes its producer once it is. It returns the flush failures, joined, except
-// those of a segment that is gone, whose sends are retried; and the ctx error if ctx ended first.
+// those of a segment that is gone, whose sends are retried; and ctx's error, once, if ctx ended
+// before the sends completed or before a segment producer flushed.
 func (d *dispatcher) flush(ctx context.Context) error {
 	d.mu.Lock()
 	if d.closed {
@@ -1240,6 +1241,7 @@ func (d *dispatcher) flush(ctx context.Context) error {
 		}()
 	}
 	wg.Wait()
+	ended := false
 	if w != nil {
 		select {
 		case <-w.done:
@@ -1247,13 +1249,27 @@ func (d *dispatcher) flush(ctx context.Context) error {
 			d.mu.Lock()
 			d.waiters = slices.DeleteFunc(d.waiters, func(o *flushWaiter) bool { return o == w })
 			d.mu.Unlock()
-			errs = append(errs, ctx.Err())
+			ended = true
 		}
+	}
+	// The flush of every segment producer that ctx ended reports ctx's error: report it once, after
+	// the other failures.
+	errs = slices.DeleteFunc(errs, func(err error) bool {
+		if err != nil && errors.Is(err, ctx.Err()) {
+			ended = true
+			return true
+		}
+		return false
+	})
+	if ended {
+		errs = append(errs, ctx.Err())
 	}
 	return errors.Join(errs...)
 }
 
-// flushSender flushes h, on which an op was started, until ctx ends or h is dropped.
+// flushSender flushes h, on which an op was started, until ctx ends or h is dropped. It returns
+// ctx's error if ctx ended before h flushed: h may still hold a send that the dispatcher completed
+// already, as when it timed out, which no flush waiter then reports.
 func (d *dispatcher) flushSender(ctx context.Context, h *senderHandle) error {
 	fctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(h.ctx, cancel)
@@ -1264,10 +1280,16 @@ func (d *dispatcher) flushSender(ctx context.Context, h *senderHandle) error {
 	dropped := h.dropped
 	d.endOpLocked(h)
 	d.mu.Unlock()
-	if err == nil || dropped || ctx.Err() != nil || isSegmentGone(err) {
+	switch {
+	case err == nil:
 		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case dropped || isSegmentGone(err):
+		return nil
+	default:
+		return fromV4Error(err)
 	}
-	return fromV4Error(err)
 }
 
 // lastSequenceID returns the largest LastSequenceID of the segment producers, open or dropped, or

@@ -58,6 +58,9 @@ type fakeSender struct {
 	closed    bool          // Close was called
 	nextID    int64         // the entry id of the next successful send
 	sentCh    chan struct{} // receives a value for each send, when set
+	// flushWaitsForHeld makes FlushWithCtx wait until no send is held, or until its ctx ends, when
+	// it returns the ctx error, as v4's flush waits for the pending requests.
+	flushWaitsForHeld bool
 }
 
 type fakeSend struct {
@@ -97,11 +100,18 @@ func (f *fakeSender) newIDLocked() pulsar.MessageID {
 	return pulsar.NewMessageID(f.seg.id, f.nextID, -1, 0)
 }
 
-func (f *fakeSender) FlushWithCtx(context.Context) error {
+func (f *fakeSender) FlushWithCtx(ctx context.Context) error {
 	f.mu.Lock()
 	f.flushes++
-	err := f.flushErr
+	err, wait := f.flushErr, f.flushWaitsForHeld
 	f.mu.Unlock()
+	for wait && f.heldCount() > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
 	return err
 }
 
@@ -840,6 +850,41 @@ func TestDispatcherTimedOutSendReleasesMemoryWhenSenderClosed(t *testing.T) {
 	rec.assertNoMoreResults()
 	assert.Zero(t, lim.CurrentUsage())
 	assert.EqualValues(t, 1, lim.releases.Load(), "the memory was released once")
+}
+
+// TestDispatcherFlushReportsCtxEndWhileProducerHoldsTimedOutSend covers a flush whose ctx ends
+// while a segment producer still holds a send that timed out: no send is left for the flush to
+// wait for, but the flush of the segment producer did not complete, so the flush returns ctx's
+// error, once.
+func TestDispatcherFlushReportsCtxEndWhileProducerHoldsTimedOutSend(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) { f.hold, f.flushWaitsForHeld = true, true }
+	cfg := testDispatcherConfig()
+	cfg.sendTimeout = 200 * time.Millisecond
+	l := dispatchLayout(1, dispatchSegment(1, 0, 0x7fff), dispatchSegment(2, 0x8000, 0xffff))
+	d := newTestDispatcher(t, fs, cfg, l)
+	rec := newRecorder(t)
+
+	d.submit(context.Background(), rec.send("", "x-1")) // seg1
+	d.submit(context.Background(), rec.send("", "x-2")) // seg2
+	require.Eventually(t, func() bool {
+		return fs.get(1) != nil && fs.get(1).heldCount() == 1 && fs.get(2) != nil && fs.get(2).heldCount() == 1
+	}, cfg.sendTimeout, time.Millisecond, "the sends are handed to the segment producers before they time out")
+	for _, res := range rec.wait(2) {
+		require.ErrorIs(t, res.err, ErrTimeout)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := d.flush(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the segment producers did not flush before ctx ended")
+	assert.Equal(t, context.DeadlineExceeded.Error(), err.Error(), "ctx's error is reported once")
+
+	fs.get(1).completeHeld()
+	fs.get(2).completeHeld()
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	assert.NoError(t, d.flush(ctx), "the segment producers flush once they answered their sends")
 }
 
 func TestDispatcherSyncSendFlushesAfterHandoff(t *testing.T) {
