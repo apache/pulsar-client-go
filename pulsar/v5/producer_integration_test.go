@@ -513,8 +513,28 @@ type sequencedMessage struct {
 	key, value string
 }
 
-// sendInOneFlush sends msgs with SendAsync, then flushes the producer, so that the messages of a
-// bucket of a segment go in one batch, and returns the id of each message by value.
+// awaitHandedOff waits until p has handed every send submitted so far to the producer of its
+// segment. A Flush then sends them in one batch per bucket of each segment, since the producer of a
+// segment adds the messages it has to its batch before it flushes; whereas a send that the
+// dispatcher hands off after Flush has started flushes its segment producer on its own.
+func awaitHandedOff(t *testing.T, p *Producer[string]) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		d := p.dispatch
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, x := range d.segs {
+			if len(x.queue) > 0 || (x.sender != nil && x.sender.ops > 0) {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, time.Millisecond, "the sends are handed to the producers of their segments")
+}
+
+// sendInOneFlush sends msgs with SendAsync, waits until they are handed to the producers of their
+// segments, then flushes the producer, so that the messages of a bucket of a segment go in one
+// batch, and returns the id of each message by value.
 func sendInOneFlush(ctx context.Context, t *testing.T, p *Producer[string],
 	msgs ...sequencedMessage) map[string]MessageID {
 	t.Helper()
@@ -529,6 +549,7 @@ func sendInOneFlush(ctx context.Context, t *testing.T, p *Producer[string],
 				mu.Unlock()
 			})
 	}
+	awaitHandedOff(t, p)
 	// Flush returns once the callbacks of the sends before it have returned.
 	require.NoError(t, p.Flush(ctx))
 	mu.Lock()

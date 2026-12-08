@@ -246,7 +246,7 @@ func TestQueueConsumerAcksOneMessageOfBatch(t *testing.T) {
 				InitialPosition: SubscriptionPositionEarliest}
 			q := subscribeStringQueue(ctx, t, c, opts)
 
-			// The messages wait in the batch until Flush sends it.
+			// The messages wait in the batch until Flush sends it, once they are all in it.
 			p, err := NewProducer(ctx, c, StringSchema(),
 				ProducerOptions{Topic: topic, BatchingMaxPublishDelay: time.Minute})
 			require.NoError(t, err)
@@ -255,6 +255,7 @@ func TestQueueConsumerAcksOneMessageOfBatch(t *testing.T) {
 				p.SendAsync(ctx, &ProducerMessage[string]{Key: "k", Value: v},
 					func(_ MessageID, _ *ProducerMessage[string], err error) { assert.NoError(t, err) })
 			}
+			awaitHandedOff(t, p)
 			require.NoError(t, p.Flush(ctx))
 
 			got := receiveValues(ctx, t, q, len(tc.batch))
