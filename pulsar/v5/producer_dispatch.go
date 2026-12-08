@@ -1162,6 +1162,9 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 			inFlight: make(map[*pendingSend]struct{}), abandoned: make(map[*pendingSend]struct{}), origin: c}
 		d.installed[x.seg.id] = struct{}{}
 		x.createBackoff, x.createErr, x.blockedBy = nil, nil, nil
+		// The worker of x may back off a creation of its own that failed, as when this one was made
+		// for a segment with a larger id: it hands its queue off at once.
+		notify(x.kick)
 		if x.retiring {
 			d.scheduleReleaseLocked()
 		}

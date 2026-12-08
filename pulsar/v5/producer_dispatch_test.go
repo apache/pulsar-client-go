@@ -2184,6 +2184,49 @@ func TestDispatcherKicksWaiterWhenLowerSegmentGetsItsProducer(t *testing.T) {
 	assert.Equal(t, 1, fs.creationCount(3))
 }
 
+// TestDispatcherWakesSegmentWhoseProducerIsCreatedForAnother covers a segment whose own worker backs
+// off after its creation failed, when the creation of a segment with a larger id creates its
+// producer first, as it lacks one: the worker of the segment hands its send off at once, instead of
+// after its backoff, which can last up to 30 seconds.
+func TestDispatcherWakesSegmentWhoseProducerIsCreatedForAnother(t *testing.T) {
+	timeout := newError(CategoryTimeout, "the creation of the producer timed out", nil)
+	fs := newFakeSenders()
+	fs.failNext[2] = []error{timeout, timeout}
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeExclusive
+	cfg.createRetryInitial, cfg.createRetryMax = time.Minute, time.Minute
+	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+	require.NoError(t, d.attach(context.Background()))
+	// Segment 1 splits into 2 and 3, and the creation of the producer of 2 fails.
+	d.applyLayout(dispatchLayout(2, dispatchSegment(2, 0, 0x7fff), dispatchSegment(3, 0x8000, 0xffff)))
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return fs.creationCount(2) == 1 && !d.acquiring
+	}, 5*time.Second, time.Millisecond, "the creations after the split end")
+	rec := newRecorder(t)
+	low, high := lowAndHighKeys(t)
+
+	// A send to segment 2 fails to create its producer again: segment 2 backs off.
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return fs.creationCount(2) == 2 && d.segs[2].createBackoff != nil
+	}, 5*time.Second, time.Millisecond, "segment 2 backs off")
+
+	// A send to segment 3 creates the producer of segment 2 first: segment 2 does not wait out its
+	// backoff.
+	start := time.Now()
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	for _, res := range rec.wait(2) {
+		require.NoError(t, res.err, res.payload)
+	}
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.Equal(t, 3, fs.creationCount(2))
+	assert.Equal(t, 1, fs.creationCount(3))
+}
+
 // TestDispatcherCloseEndsAttachWaitingForExclusiveAccess covers a producer that is closed, as by
 // its client, while NewProducer waits for exclusive access: the wait ends at once, and attach
 // reports that the producer is closed.
