@@ -52,12 +52,19 @@ const (
 	// a later split creates.
 	ProducerAccessModeExclusiveWithFencing
 	// ProducerAccessModeWaitForExclusive waits until the producer gets exclusive access.
-	// NewProducer waits for it until its ctx ends. The producer acquires the segments one at a
-	// time, in ascending segment id, as every producer of the topic does, so that two waiting
+	// NewProducer waits for it until its ctx ends. NewProducer, and the producer when it creates
+	// the producers of new segments, acquire the segments one at a time, in ascending segment id,
+	// as every producer of the topic does, so that two producers that create their segment
 	// producers never each hold a segment that the other waits for. If ctx ends meanwhile,
 	// NewProducer releases the segments it acquired, withdraws its wait for the next one, and
 	// returns the ctx error. The broker keeps the withdrawn producer in its queue for that segment,
 	// and closes it as soon as the segment is free.
+	//
+	// Known limitation: that order does not govern the reconnection of the producer of a segment.
+	// One that reconnects and finds that the topic epoch has moved, because another producer was
+	// granted the segment meanwhile, waits for exclusive access to it again, while the producer
+	// keeps its other segments. If the other producer, still in NewProducer, then waits for one of
+	// those, each holds a segment that the other waits for, until the ctx of that NewProducer ends.
 	ProducerAccessModeWaitForExclusive
 )
 
@@ -103,6 +110,12 @@ type ProducerOptions struct {
 	// <Name>-seg-<segment id>.
 	Name string
 	// AccessMode is the kind of access to the topic the producer requires. The default is Shared.
+	// With an exclusive access mode, the producers of the segments are created one at a time, in
+	// ascending segment id, with a round trip to the broker each, so NewProducer and the creations
+	// after a split take longer as the topic has more segments. A send that needs the producer of
+	// its segment to be created waits while the producer of a segment with a smaller id cannot be
+	// created and, with WaitForExclusive, while the creation of another segment's producer waits
+	// for exclusive access.
 	AccessMode ProducerAccessMode
 	// SendTimeout bounds the time from a send until the broker acknowledges it, including the time
 	// the send waits for a new layout when its segment is gone, and for the producer of its segment
