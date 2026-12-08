@@ -1296,8 +1296,8 @@ func (d *dispatcher) flushSender(ctx context.Context, h *senderHandle) error {
 // floor if that is larger. Dropping a producer does not lower it: a split or a merge drops the
 // producers of the old segments, and the producers of their successors start their sequence again.
 // An open producer's value can still go back, with sequence ids that the application sets. v4
-// records the sequence id of the first message of each acknowledged entry, so with batching it lags
-// the last message acknowledged.
+// records the sequence id of each acknowledged entry, which for a batch of a segment producer is
+// the sequence id of its last message; it writes the batches of a flush in the order of these ids.
 func (d *dispatcher) lastSequenceID(floor int64) int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()

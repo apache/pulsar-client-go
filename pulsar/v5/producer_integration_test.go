@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
@@ -419,6 +420,120 @@ func TestProducerInitialSequenceID(t *testing.T) {
 	seq, ok := v5bridge.MessageSequenceID(msgs[0])
 	require.True(t, ok)
 	assert.Equal(t, int64(101), seq)
+}
+
+// sequencedMessage is a message with a key and a sequence id.
+type sequencedMessage struct {
+	seq        int64
+	key, value string
+}
+
+// sendInOneFlush sends msgs with SendAsync, then flushes the producer, so that the messages of a
+// bucket of a segment go in one batch, and returns the id of each message by value.
+func sendInOneFlush(ctx context.Context, t *testing.T, p *Producer[string], msgs ...sequencedMessage) map[string]MessageID {
+	t.Helper()
+	var mu sync.Mutex
+	ids := make(map[string]MessageID, len(msgs))
+	for _, m := range msgs {
+		p.SendAsync(ctx, &ProducerMessage[string]{Key: m.key, Value: m.value, SequenceID: ptr(m.seq)},
+			func(id MessageID, _ *ProducerMessage[string], err error) {
+				assert.NoError(t, err, m.value)
+				mu.Lock()
+				ids[m.value] = id
+				mu.Unlock()
+			})
+	}
+	// Flush returns once the callbacks of the sends before it have returned.
+	require.NoError(t, p.Flush(ctx))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, ids, len(msgs))
+	return ids
+}
+
+// TestProducerDeduplicatesBucketBatches covers entry-bucket batches with broker deduplication on.
+// A batch is sent with the sequence id of its last message, so the broker knows the highest
+// sequence id it carries, and deduplicates a recreated producer that sends that id again; and the
+// batches of the buckets of a segment, whose sequence ids interleave, are written in the order of
+// these ids, so the broker drops none of them as a duplicate.
+func TestProducerDeduplicatesBucketBatches(t *testing.T) {
+	ensureDedupNamespace(t)
+
+	t.Run("replay", func(t *testing.T) {
+		ctx := testContext(t)
+		c := newTestClient(t)
+		topic := newTopicNameIn(t, dedupNamespace, "dedup-replay")
+		createScalableTopic(t, topic, 1)
+		opts := ProducerOptions{Topic: topic, Name: "dedup-replay", BatchingMaxPublishDelay: time.Minute}
+
+		p, err := NewProducer(ctx, c, StringSchema(), opts)
+		require.NoError(t, err)
+		ids := sendInOneFlush(ctx, t, p, sequencedMessage{0, "k", "v0"}, sequencedMessage{1, "k", "v1"})
+		require.Equal(t, ids["v0"].v4ID().EntryID(), ids["v1"].v4ID().EntryID(), "both messages are in one batch")
+		require.NoError(t, p.Close())
+
+		// The same producer, recreated, sends sequence id 1 again: the broker deduplicates it.
+		again, err := NewProducer(ctx, c, StringSchema(), opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = again.Close() })
+		_, err = again.Send(ctx, &ProducerMessage[string]{Key: "k", Value: "v1-replay", SequenceID: ptr(int64(1))})
+		require.NoError(t, err)
+
+		q := subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+			Topic: topic, Subscription: "dedup", InitialPosition: SubscriptionPositionEarliest,
+		})
+		got := receiveValues(ctx, t, q, 2)
+		assert.Contains(t, got, "v0")
+		assert.Contains(t, got, "v1")
+		quiet, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		m, err := q.Receive(quiet)
+		if m != nil {
+			v, _ := m.Value()
+			assert.Fail(t, "the broker published a replayed sequence id", "%q", v)
+		}
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("interleaved buckets", func(t *testing.T) {
+		ctx := testContext(t)
+		c := newTestClient(t)
+		topic := newTopicNameIn(t, dedupNamespace, "dedup-interleaved")
+		createScalableTopic(t, topic, 1)
+		active := scalableMetadata(t, topic).active()
+		require.Len(t, active, 1)
+		// The two keys go to different buckets of the only segment.
+		const keyA, keyB = "key-1", "a"
+		_, hashA := internal.ScalableKeyHashes(keyA)
+		_, hashB := internal.ScalableKeyHashes(keyB)
+		splits := active[0].EntryBucketSplits
+		require.NotEqual(t, internal.BucketOf(splits, hashA), internal.BucketOf(splits, hashB),
+			"the keys are in different buckets of %v", splits)
+
+		p, err := NewProducer(ctx, c, StringSchema(),
+			ProducerOptions{Topic: topic, Name: "dedup-interleaved", BatchingMaxPublishDelay: time.Minute})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = p.Close() })
+		// A(0, 2) and B(1).
+		ids := sendInOneFlush(ctx, t, p,
+			sequencedMessage{0, keyA, "a0"}, sequencedMessage{1, keyB, "b1"}, sequencedMessage{2, keyA, "a2"})
+		for v, id := range ids {
+			assert.GreaterOrEqual(t, id.v4ID().EntryID(), int64(0), "%s was published, not deduplicated", v)
+		}
+		assert.Equal(t, ids["a0"].v4ID().EntryID(), ids["a2"].v4ID().EntryID(), "A is one batch")
+		assert.NotEqual(t, ids["a0"].v4ID().EntryID(), ids["b1"].v4ID().EntryID(), "B is another")
+		assert.Equal(t, int64(2), p.LastSequenceID())
+
+		q := subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+			Topic: topic, Subscription: "dedup", InitialPosition: SubscriptionPositionEarliest,
+		})
+		receiveValues(ctx, t, q, 3)
+		quiet, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		m, err := q.Receive(quiet)
+		assert.Nil(t, m)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
 
 // TestProducerLastSequenceIDAfterSplit checks LastSequenceID after a split has closed the producer

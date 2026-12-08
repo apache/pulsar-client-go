@@ -513,10 +513,9 @@ func (p *Producer[T]) Flush(ctx context.Context) error {
 // acknowledged, over the producers of all the segments the producer has published to, including
 // those closed since, as when a split or a merge sealed their segment, or InitialSequenceID (-1
 // when unset) if that is larger. It never decreases while the producer assigns the sequence ids;
-// when ProducerMessage.SequenceID sets them and they go back, it can go back with them. The
-// producer of a segment records the sequence id of the first message of each entry the broker
-// acknowledges, so with batching the result can be lower than the sequence id of the last message
-// acknowledged, by up to the size of a batch.
+// when ProducerMessage.SequenceID sets them and they go back, it can go back with them. With
+// batching, the producer of a segment records a batch that the broker acknowledges with the
+// sequence id of its last message.
 func (p *Producer[T]) LastSequenceID() int64 {
 	return p.dispatch.lastSequenceID(p.initialSequenceID)
 }

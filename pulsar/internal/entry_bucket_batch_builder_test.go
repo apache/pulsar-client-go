@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal/compression"
+	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
@@ -77,18 +78,70 @@ func newTestEntryBucketBatcher(t *testing.T, splits []uint32) BatchBuilder {
 		&bufferPoolImpl{},
 		NewMetricsProvider(2, map[string]string{}, prometheus.DefaultRegisterer),
 		log.NewLoggerWithLogrus(logrus.StandardLogger()),
-		&mockEncryptor{},
+		crypto.NewNoopEncryptor(), // keeps the payload, which readBatchSequenceIDs reads
 	)
 	require.NoError(t, err)
 	return b
 }
 
+// addKeyed adds a message with key to b, with the next sequence id of seq, which the producer sets
+// on every message of a batch.
 func addKeyed(t *testing.T, b BatchBuilder, seq *uint64, key string) {
-	md := &pb.SingleMessageMetadata{PayloadSize: proto.Int32(0)}
+	addKeyedWithSequenceID(t, b, seq, key, GetAndAdd(seq, 1))
+}
+
+// addKeyedWithSequenceID adds a message with key and sequence id id to b.
+func addKeyedWithSequenceID(t *testing.T, b BatchBuilder, seq *uint64, key string, id uint64) {
+	md := &pb.SingleMessageMetadata{PayloadSize: proto.Int32(int32(len("test"))), SequenceId: proto.Uint64(id)}
 	if key != "" {
 		md.PartitionKey = proto.String(key)
 	}
 	require.True(t, b.Add(md, seq, []byte("test"), nil, nil, time.Now(), nil, false, false, 0, 0))
+}
+
+// readFlushedSend parses the SEND command out of a serialized frame: totalSize, cmdSize, cmd.
+func readFlushedSend(t *testing.T, b *FlushBatch) *pb.CommandSend {
+	data := b.BatchData.ReadableSlice()
+	cmdSize := int(binary.BigEndian.Uint32(data[4:]))
+	cmd := &pb.BaseCommand{}
+	require.NoError(t, proto.Unmarshal(data[8:8+cmdSize], cmd))
+	require.Equal(t, pb.BaseCommand_SEND, cmd.GetType())
+	return cmd.GetSend()
+}
+
+// readBatchSequenceIDs returns the sequence ids of the messages of a flushed batch, in order.
+func readBatchSequenceIDs(t *testing.T, b *FlushBatch) []uint64 {
+	data := b.BatchData.ReadableSlice()
+	off := 4
+	cmdSize := int(binary.BigEndian.Uint32(data[off:]))
+	off += 4 + cmdSize + 2 + 4
+	mdSize := int(binary.BigEndian.Uint32(data[off:]))
+	off += 4
+	md := &pb.MessageMetadata{}
+	require.NoError(t, proto.Unmarshal(data[off:off+mdSize], md))
+	off += mdSize
+	ids := make([]uint64, 0, md.GetNumMessagesInBatch())
+	for range md.GetNumMessagesInBatch() {
+		smmSize := int(binary.BigEndian.Uint32(data[off:]))
+		off += 4
+		smm := &pb.SingleMessageMetadata{}
+		require.NoError(t, proto.Unmarshal(data[off:off+smmSize], smm))
+		off += smmSize + int(smm.GetPayloadSize())
+		ids = append(ids, smm.GetSequenceId())
+	}
+	return ids
+}
+
+// assertBatchSequenceID checks that the flushed batch b has sequence id want in the SEND command,
+// in the message metadata and for the pending item, without highest_sequence_id.
+func assertBatchSequenceID(t *testing.T, b *FlushBatch, want uint64) {
+	t.Helper()
+	assert.Equal(t, want, b.SequenceID, "the sequence id that the receipt is matched with")
+	send, md := readFlushedSend(t, b), readFlushedMetadata(t, b)
+	assert.Equal(t, want, send.GetSequenceId(), "the sequence id of the SEND command")
+	assert.Equal(t, want, md.GetSequenceId(), "the sequence id of the message metadata")
+	assert.Nil(t, send.HighestSequenceId, "the SEND command has no highest_sequence_id")
+	assert.Nil(t, md.HighestSequenceId, "the message metadata has no highest_sequence_id")
 }
 
 // readFlushedMetadata parses the message metadata out of a serialized frame:
@@ -111,25 +164,59 @@ func TestEntryBucketBatcherGroupsByBucketAndStamps(t *testing.T) {
 	b := newTestEntryBucketBatcher(t, []uint32{0x8000})
 	assert.True(t, b.IsMultiBatches())
 	seq := uint64(0)
-	addKeyed(t, b, &seq, "key-1") // 5536
-	addKeyed(t, b, &seq, "hello") // 64071
-	addKeyed(t, b, &seq, "a")     // 27058
+	addKeyed(t, b, &seq, "key-1") // 5536, sequence id 0
+	addKeyed(t, b, &seq, "hello") // 64071, sequence id 1
+	addKeyed(t, b, &seq, "a")     // 27058, sequence id 2
 
+	// Each batch takes the sequence id of its last message, and the batches are ordered by it: the
+	// batch of bucket 1 (1) comes before the batch of bucket 0 (0 and 2).
 	batches := b.FlushBatches()
 	require.Len(t, batches, 2)
 	md0 := readFlushedMetadata(t, batches[0])
-	assert.Equal(t, int32(2), md0.GetNumMessagesInBatch())
-	assert.Equal(t, uint32(5536), md0.GetEntryHashMin())
-	assert.Equal(t, uint32(27058), md0.GetEntryHashMax())
+	assert.Equal(t, int32(1), md0.GetNumMessagesInBatch())
+	assert.Equal(t, uint32(64071), md0.GetEntryHashMin())
+	assert.Equal(t, uint32(64071), md0.GetEntryHashMax())
+	assertBatchSequenceID(t, batches[0], 1)
 	md1 := readFlushedMetadata(t, batches[1])
-	assert.Equal(t, uint32(64071), md1.GetEntryHashMin())
-	assert.Equal(t, uint32(64071), md1.GetEntryHashMax())
-	assert.Less(t, batches[0].SequenceID, batches[1].SequenceID)
-	// Bucket batches interleave sequence ids (0 and 2 in the first batch, 1 in the second), so, as
-	// for key-based batches, none may advertise highest_sequence_id: the broker would drop the
-	// second batch as a duplicate of the first one's highest id.
-	assert.Nil(t, md0.HighestSequenceId)
-	assert.Nil(t, md1.HighestSequenceId)
+	assert.Equal(t, int32(2), md1.GetNumMessagesInBatch())
+	assert.Equal(t, uint32(5536), md1.GetEntryHashMin())
+	assert.Equal(t, uint32(27058), md1.GetEntryHashMax())
+	assertBatchSequenceID(t, batches[1], 2)
+}
+
+// The buckets interleave sequence ids, as A(0, 2) and B(1). As in Java's EntryBucketBatchContainer,
+// each bucket batch takes the sequence id of its last message, without highest_sequence_id, and the
+// batches are written in the order of these ids: B(1), then A(2). With deduplication, the broker
+// then takes neither for a duplicate, and knows every id each batch carries, so a producer that
+// sends one of them again is deduplicated. The messages keep their own sequence ids.
+func TestEntryBucketBatcherInterleavedBucketsTakeTheirLastSequenceID(t *testing.T) {
+	b := newTestEntryBucketBatcher(t, []uint32{0x4000, 0x8000, 0xC000})
+	seq := uint64(100)
+	addKeyedWithSequenceID(t, b, &seq, "key-1", 0) // bucket 0 (5536): A
+	addKeyedWithSequenceID(t, b, &seq, "a", 1)     // bucket 1 (27058): B
+	addKeyedWithSequenceID(t, b, &seq, "key-1", 2) // A
+
+	batches := b.FlushBatches()
+	require.Len(t, batches, 2)
+	assertBatchSequenceID(t, batches[0], 1)
+	assert.Equal(t, []uint64{1}, readBatchSequenceIDs(t, batches[0]), "B is written first")
+	assertBatchSequenceID(t, batches[1], 2)
+	assert.Equal(t, []uint64{0, 2}, readBatchSequenceIDs(t, batches[1]), "then A")
+
+	// Three buckets: A(3, 6), B(4), C(5, 7) are written B(4), A(6), C(7).
+	addKeyedWithSequenceID(t, b, &seq, "key-1", 3) // A
+	addKeyedWithSequenceID(t, b, &seq, "a", 4)     // B
+	addKeyedWithSequenceID(t, b, &seq, "hello", 5) // bucket 3 (64071): C
+	addKeyedWithSequenceID(t, b, &seq, "key-1", 6) // A
+	addKeyedWithSequenceID(t, b, &seq, "hello", 7) // C
+	batches = b.FlushBatches()
+	require.Len(t, batches, 3)
+	assertBatchSequenceID(t, batches[0], 4)
+	assert.Equal(t, []uint64{4}, readBatchSequenceIDs(t, batches[0]))
+	assertBatchSequenceID(t, batches[1], 6)
+	assert.Equal(t, []uint64{3, 6}, readBatchSequenceIDs(t, batches[1]))
+	assertBatchSequenceID(t, batches[2], 7)
+	assert.Equal(t, []uint64{5, 7}, readBatchSequenceIDs(t, batches[2]))
 }
 
 // Discard is how a producer that closes itself takes back the messages of its open batch, to fail

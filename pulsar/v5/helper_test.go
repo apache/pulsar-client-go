@@ -79,7 +79,27 @@ func newTestClient(t *testing.T) *Client {
 // newTopicName returns a unique scalable topic name in public/default.
 func newTopicName(t *testing.T, prefix string) string {
 	t.Helper()
-	return fmt.Sprintf("topic://public/default/%s-%d", prefix, time.Now().UnixNano())
+	return newTopicNameIn(t, "public/default", prefix)
+}
+
+// newTopicNameIn returns a unique scalable topic name in the namespace ns (tenant/namespace).
+func newTopicNameIn(t *testing.T, ns, prefix string) string {
+	t.Helper()
+	return fmt.Sprintf("topic://%s/%s-%d", ns, prefix, time.Now().UnixNano())
+}
+
+// dedupNamespace is a namespace with deduplication enabled, for the tests that need it: the
+// segments of a scalable topic follow the policies of its namespace.
+const dedupNamespace = "public/v5-dedup"
+
+// ensureDedupNamespace creates dedupNamespace if it does not exist, and enables deduplication on
+// it.
+func ensureDedupNamespace(t *testing.T) {
+	t.Helper()
+	status, body := adminRequest(t, http.MethodPut, "/admin/v2/namespaces/"+dedupNamespace, nil)
+	require.Contains(t, []int{http.StatusNoContent, http.StatusConflict}, status,
+		"creating namespace %s: %s", dedupNamespace, body)
+	adminDo(t, http.MethodPost, "/admin/v2/namespaces/"+dedupNamespace+"/deduplication", true, http.StatusNoContent)
 }
 
 var adminClient = &http.Client{Timeout: 30 * time.Second}
@@ -96,6 +116,15 @@ var adminToken = sync.OnceValues(func() (string, error) {
 // adminDo sends a request to the admin REST API, with body encoded as JSON unless it is nil, and
 // returns the response body. It fails the test unless the response status is want.
 func adminDo(t *testing.T, method, path string, body any, want int) []byte {
+	t.Helper()
+	status, data := adminRequest(t, method, path, body)
+	require.Equal(t, want, status, "%s %s: %s", method, path, data)
+	return data
+}
+
+// adminRequest sends a request to the admin REST API, with body encoded as JSON unless it is nil,
+// and returns the response status and body.
+func adminRequest(t *testing.T, method, path string, body any) (int, []byte) {
 	t.Helper()
 	var r io.Reader
 	if body != nil {
@@ -118,8 +147,7 @@ func adminDo(t *testing.T, method, path string, body any, want int) []byte {
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	require.Equal(t, want, resp.StatusCode, "%s %s: %s", method, path, data)
-	return data
+	return resp.StatusCode, data
 }
 
 // localName returns the escaped local name of topic, which must be a topic in public/default
@@ -131,10 +159,14 @@ func localName(t *testing.T, topic, scheme string) string {
 	return url.PathEscape(local)
 }
 
-// scalableTopicPath returns the admin API path of a topic:// topic in public/default.
+// scalableTopicPath returns the admin API path of a topic:// topic.
 func scalableTopicPath(t *testing.T, topic string) string {
 	t.Helper()
-	return "/admin/v2/scalable/public/default/" + localName(t, topic, topicScheme)
+	name, ok := strings.CutPrefix(topic, topicScheme)
+	require.True(t, ok, "%q is not a %s topic", topic, topicScheme)
+	parts := strings.SplitN(name, "/", 3)
+	require.Len(t, parts, 3, "%q has no tenant, namespace and local name", topic)
+	return fmt.Sprintf("/admin/v2/scalable/%s/%s/%s", parts[0], parts[1], url.PathEscape(parts[2]))
 }
 
 // createScalableTopic creates a scalable topic with n initial segments.
@@ -158,7 +190,8 @@ type segmentMetadata struct {
 		Start uint16 `json:"start"`
 		End   uint16 `json:"end"` // inclusive
 	} `json:"hashRange"`
-	State string `json:"state"` // ACTIVE or SEALED
+	State             string   `json:"state"`             // ACTIVE or SEALED
+	EntryBucketSplits []uint32 `json:"entryBucketSplits"` // the bounds of its entry buckets
 }
 
 // scalableMetadata returns the metadata of a scalable topic.

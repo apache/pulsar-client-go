@@ -171,7 +171,15 @@ func (bc *entryBucketBatchContainer) Discard() []interface{} {
 	return callbacks
 }
 
-// FlushBatches flushes the non-empty bucket batches, ordered by sequence id.
+// FlushBatches flushes the non-empty bucket batches. As in Java's EntryBucketBatchContainer, each
+// batch takes the sequence id of its last message, in the SEND command and in the message
+// metadata, without highest_sequence_id, and the batches are ordered by that id. The buckets
+// interleave sequence ids, as A(0, 2) and B(1): with the first id and the last one as
+// highest_sequence_id, the broker's deduplication would drop B, written after A, as a duplicate;
+// with the first id alone, it would not learn that A carries 2, and would accept 2 again from a
+// recreated producer. Written B(1), then A(2), neither is a duplicate, and a replay of 1 or 2 is.
+// Per-key order holds, since a key always maps to one bucket; the order across buckets follows
+// these ids.
 func (bc *entryBucketBatchContainer) FlushBatches() []*FlushBatch {
 	if bc.numMessages == 0 {
 		return nil
@@ -184,13 +192,15 @@ func (bc *entryBucketBatchContainer) FlushBatches() []*FlushBatch {
 		}
 		container.msgMetadata.EntryHashMin = proto.Uint32(uint32(bc.hashMin[i]))
 		container.msgMetadata.EntryHashMax = proto.Uint32(uint32(bc.hashMax[i]))
+		container.msgMetadata.SequenceId = proto.Uint64(container.highestSequenceID)
+		container.cmdSend.Send.SequenceId = proto.Uint64(container.highestSequenceID)
 		if batch := container.Flush(); batch != nil {
 			flushBatches = append(flushBatches, batch)
 		}
 	}
 
 	bc.reset()
-	sort.Slice(flushBatches, func(i, j int) bool {
+	sort.SliceStable(flushBatches, func(i, j int) bool {
 		return flushBatches[i].SequenceID < flushBatches[j].SequenceID
 	})
 	return flushBatches
