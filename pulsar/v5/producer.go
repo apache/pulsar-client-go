@@ -52,10 +52,12 @@ const (
 	// a later split creates.
 	ProducerAccessModeExclusiveWithFencing
 	// ProducerAccessModeWaitForExclusive waits until the producer gets exclusive access.
-	// NewProducer waits for it until its ctx ends. The wait on the broker cannot be cancelled: if
-	// ctx ends or the producer is closed meanwhile, NewProducer returns at once, but the wait
-	// continues in the background until exclusivity is acquired, when the acquired segment
-	// producer is closed at once and releases it, or until the client is closed.
+	// NewProducer waits for it until its ctx ends. The producer acquires the segments one at a
+	// time, in ascending segment id, as every producer of the topic does, so that two waiting
+	// producers never each hold a segment that the other waits for. If ctx ends meanwhile,
+	// NewProducer releases the segments it acquired, withdraws its wait for the next one, and
+	// returns the ctx error. The broker keeps the withdrawn producer in its queue for that segment,
+	// and closes it as soon as the segment is free.
 	ProducerAccessModeWaitForExclusive
 )
 
@@ -186,10 +188,10 @@ type Producer[T any] struct {
 // NewProducer creates a producer for o.Topic and creates the topic if it does not exist. It
 // returns once the topic is resolved; the producer of each segment is created on the first send
 // to the segment. ctx bounds the call; when it has no deadline, the client's operation timeout
-// applies. With an exclusive access mode it also creates the producers of all active segments
-// before returning. If ctx ends while it waits for exclusive access (WaitForExclusive), it returns
-// the ctx error at once, but the underlying wait continues in the background until exclusivity is
-// acquired (the producer is then closed at once) or the client is closed.
+// applies. With an exclusive access mode it also creates the producers of all active segments,
+// one at a time in ascending segment id, before returning. If ctx ends while it waits for
+// exclusive access (WaitForExclusive), it closes the producers of the segments it acquired,
+// withdraws its wait, and returns the ctx error.
 func NewProducer[T any](ctx context.Context, c *Client, s *Schema[T], o ProducerOptions) (*Producer[T], error) {
 	switch {
 	case c == nil:
@@ -244,7 +246,8 @@ func NewProducer[T any](ctx context.Context, c *Client, s *Schema[T], o Producer
 	}
 	if p.exclusive() {
 		// Attach to every active segment now, so that a conflict fails NewProducer. A wait for
-		// exclusive access ends only with ctx.
+		// exclusive access ends only with ctx; Close then closes the producers of the segments
+		// acquired and cancels the creation that waits.
 		if err := p.dispatch.attach(ctx); err != nil {
 			_ = p.Close()
 			return nil, err
@@ -366,8 +369,9 @@ func (p *Producer[T]) sendAsync(ctx context.Context, m *ProducerMessage[T], flus
 }
 
 // newSegmentSender creates the producer of seg with access mode mode, for the dispatcher.
-func (p *Producer[T]) newSegmentSender(seg segment, mode ProducerAccessMode) (segmentSender, error) {
-	producer, err := p.newSegmentProducer(seg, mode)
+func (p *Producer[T]) newSegmentSender(ctx context.Context, seg segment,
+	mode ProducerAccessMode) (segmentSender, error) {
+	producer, err := p.newSegmentProducer(ctx, seg, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -375,9 +379,13 @@ func (p *Producer[T]) newSegmentSender(seg segment, mode ProducerAccessMode) (se
 }
 
 // newSegmentProducer creates the v4 producer of seg with access mode mode. It blocks until the
-// broker accepts the producer.
-func (p *Producer[T]) newSegmentProducer(seg segment, mode ProducerAccessMode) (pulsar.Producer, error) {
+// broker accepts the producer, or until ctx ends while the broker has not answered, as while the
+// producer waits for exclusive access: the creation then fails, and the broker is told to drop the
+// producer.
+func (p *Producer[T]) newSegmentProducer(ctx context.Context, seg segment,
+	mode ProducerAccessMode) (pulsar.Producer, error) {
 	opts, segOpts := p.segmentOptionsFor(seg, mode)
+	segOpts.CreateCtx = ctx
 	v, err := v5bridge.CreateSegmentProducer(p.client.v4, opts, segOpts)
 	if err != nil {
 		return nil, fromV4Error(err)

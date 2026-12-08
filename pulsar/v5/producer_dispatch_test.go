@@ -242,7 +242,7 @@ func newFakeSenders() *fakeSenders {
 	}
 }
 
-func (fs *fakeSenders) create(seg segment, mode ProducerAccessMode) (segmentSender, error) {
+func (fs *fakeSenders) create(_ context.Context, seg segment, mode ProducerAccessMode) (segmentSender, error) {
 	fs.mu.Lock()
 	fs.creations[seg.id]++
 	fs.modes[seg.id] = append(fs.modes[seg.id], mode)
@@ -1631,6 +1631,240 @@ func TestDispatcherExclusiveProducerFencedWhenCreationFindsHolder(t *testing.T) 
 	}
 	assert.Equal(t, 1, fs.creationCount(1), "a fenced producer does not retry the creation")
 	assert.Zero(t, fs.creationCount(2))
+}
+
+// exclusiveBroker models how the broker grants exclusive access to segments: a segment has at most
+// one producer; a WaitForExclusive creation waits, in arrival order, until the segment is free or
+// its ctx ends, and any other creation of a held segment fails with ProducerBusy.
+type exclusiveBroker struct {
+	mu      sync.Mutex
+	holder  map[int64]string // the owner of the producer of each segment that has one
+	waiting map[int64][]*exclusiveWaiter
+}
+
+type exclusiveWaiter struct {
+	owner   string
+	granted chan struct{} // closed once the waiter holds the segment
+}
+
+func newExclusiveBroker() *exclusiveBroker {
+	return &exclusiveBroker{holder: make(map[int64]string), waiting: make(map[int64][]*exclusiveWaiter)}
+}
+
+// creator returns the create function of a dispatcher whose producers belong to owner. gate, when
+// set, runs before each creation, with the id of its segment.
+func (b *exclusiveBroker) creator(owner string,
+	gate func(segmentID int64)) func(context.Context, segment, ProducerAccessMode) (segmentSender, error) {
+	return func(ctx context.Context, seg segment, mode ProducerAccessMode) (segmentSender, error) {
+		if gate != nil {
+			gate(seg.id)
+		}
+		b.mu.Lock()
+		if _, held := b.holder[seg.id]; !held {
+			b.holder[seg.id] = owner
+			b.mu.Unlock()
+			return b.sender(owner, seg), nil
+		}
+		if mode != ProducerAccessModeWaitForExclusive {
+			b.mu.Unlock()
+			return nil, newError(CategoryProducerBusy, "the segment is held by another producer", nil)
+		}
+		w := &exclusiveWaiter{owner: owner, granted: make(chan struct{})}
+		b.waiting[seg.id] = append(b.waiting[seg.id], w)
+		b.mu.Unlock()
+		select {
+		case <-w.granted:
+			return b.sender(owner, seg), nil
+		case <-ctx.Done():
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			select {
+			case <-w.granted: // granted meanwhile: give the segment back
+				b.releaseLocked(seg.id, owner)
+			default:
+				b.waiting[seg.id] = slices.DeleteFunc(b.waiting[seg.id], func(o *exclusiveWaiter) bool { return o == w })
+			}
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// sender returns the producer of seg that owner holds: it sends at once, and closing it releases the
+// segment.
+func (b *exclusiveBroker) sender(owner string, seg segment) segmentSender {
+	return &exclusiveSender{fakeSender: &fakeSender{seg: seg}, b: b, owner: owner}
+}
+
+// releaseLocked frees seg if owner holds it, and grants it to the oldest waiter.
+func (b *exclusiveBroker) releaseLocked(seg int64, owner string) {
+	if b.holder[seg] != owner {
+		return
+	}
+	delete(b.holder, seg)
+	if ws := b.waiting[seg]; len(ws) > 0 {
+		b.waiting[seg] = ws[1:]
+		b.holder[seg] = ws[0].owner
+		close(ws[0].granted)
+	}
+}
+
+// holderOf returns the owner of the producer of seg, or "".
+func (b *exclusiveBroker) holderOf(seg int64) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.holder[seg]
+}
+
+// waitersOf returns the owners waiting for seg, in arrival order.
+func (b *exclusiveBroker) waitersOf(seg int64) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	owners := make([]string, 0, len(b.waiting[seg]))
+	for _, w := range b.waiting[seg] {
+		owners = append(owners, w.owner)
+	}
+	return owners
+}
+
+type exclusiveSender struct {
+	*fakeSender
+	b     *exclusiveBroker
+	owner string
+}
+
+func (s *exclusiveSender) Close() {
+	s.fakeSender.Close()
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	s.b.releaseLocked(s.seg.id, s.owner)
+}
+
+// awaitAttach returns the outcome of an attach that reports on ch, or fails the test after timeout.
+func awaitAttach(t *testing.T, ch <-chan error, timeout time.Duration, msg string) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(timeout):
+		require.FailNow(t, msg)
+		return nil
+	}
+}
+
+// TestDispatcherWaitForExclusiveAcquiresSegmentsInOrder covers two WaitForExclusive producers that
+// contend for the two segments of a topic, with their creations timed so that each would take a
+// different segment first if they created their segment producers at once: then each would wait
+// for the segment the other holds, forever. Since every producer acquires the segments one at a
+// time, in ascending segment id, one of them takes both, and the other waits for the first one, and
+// takes both once the first is closed.
+func TestDispatcherWaitForExclusiveAcquiresSegmentsInOrder(t *testing.T) {
+	b := newExclusiveBroker()
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeWaitForExclusive
+	l := dispatchLayout(1, dispatchSegment(1, 0, 0x7fff), dispatchSegment(2, 0x8000, 0xffff))
+	// awaitHolder waits until owner holds seg, or for 300 ms at most.
+	awaitHolder := func(seg int64, owner string) {
+		for deadline := time.Now().Add(300 * time.Millisecond); time.Now().Before(deadline); {
+			if b.holderOf(seg) == owner {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// p1 creates the producer of segment 2 once p2 holds it, and p2 the producer of segment 1 once
+	// p1 holds it.
+	d1 := newDispatcher(&segmentRouter{}, b.creator("p1", func(seg int64) {
+		if seg == 2 {
+			awaitHolder(2, "p2")
+		}
+	}), cfg)
+	d2 := newDispatcher(&segmentRouter{}, b.creator("p2", func(seg int64) {
+		if seg == 1 {
+			awaitHolder(1, "p1")
+		}
+	}), cfg)
+	d1.applyLayout(l)
+	d2.applyLayout(l)
+	t.Cleanup(d1.close)
+	t.Cleanup(d2.close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	attached1, attached2 := make(chan error, 1), make(chan error, 1)
+	go func() { attached1 <- d1.attach(ctx) }()
+	require.Eventually(t, func() bool { return b.holderOf(1) == "p1" }, 5*time.Second, time.Millisecond)
+	go func() { attached2 <- d2.attach(ctx) }()
+
+	require.NoError(t, awaitAttach(t, attached1, 5*time.Second, "p1 did not attach"), "p1 takes both segments")
+	assert.Equal(t, "p1", b.holderOf(1))
+	assert.Equal(t, "p1", b.holderOf(2))
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p2"}) },
+		5*time.Second, time.Millisecond, "p2 waits for the first segment")
+	assert.Empty(t, b.waitersOf(2), "p2 waits for no other segment meanwhile")
+	select {
+	case err := <-attached2:
+		require.FailNow(t, "p2 attached while p1 holds the segments", "%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	d1.close()
+	require.NoError(t, awaitAttach(t, attached2, 5*time.Second, "p2 did not attach after p1 closed"),
+		"p2 takes both segments once p1 is closed")
+	assert.Equal(t, "p2", b.holderOf(1))
+	assert.Equal(t, "p2", b.holderOf(2))
+}
+
+// TestDispatcherClosingWaiterReleasesSegments covers a WaitForExclusive producer whose attach ends
+// with its ctx while it holds the first segment and waits for the second: closing it, as
+// NewProducer does, releases the segment it holds and withdraws its wait for the other one.
+func TestDispatcherClosingWaiterReleasesSegments(t *testing.T) {
+	b := newExclusiveBroker()
+	b.holder[2] = "blocker"
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeWaitForExclusive
+	d := newDispatcher(&segmentRouter{}, b.creator("p", nil), cfg)
+	d.applyLayout(dispatchLayout(1, dispatchSegment(1, 0, 0x7fff), dispatchSegment(2, 0x8000, 0xffff)))
+	t.Cleanup(d.close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, d.attach(ctx), context.DeadlineExceeded)
+	assert.Equal(t, "p", b.holderOf(1), "the producer took the first segment")
+	assert.Equal(t, []string{"p"}, b.waitersOf(2), "and waits for the second")
+
+	d.close()
+	assert.Empty(t, b.holderOf(1), "closing released the segment it held")
+	require.Eventually(t, func() bool { return len(b.waitersOf(2)) == 0 }, 5*time.Second, time.Millisecond,
+		"closing withdrew the wait for the segment it did not hold")
+	b.mu.Lock()
+	b.releaseLocked(2, "blocker")
+	b.mu.Unlock()
+	assert.Empty(t, b.holderOf(2), "nobody takes the segment that the blocker released")
+}
+
+// TestDispatcherCloseEndsAttachWaitingForExclusiveAccess covers a producer that is closed, as by
+// its client, while NewProducer waits for exclusive access: the wait ends at once, and attach
+// reports that the producer is closed.
+func TestDispatcherCloseEndsAttachWaitingForExclusiveAccess(t *testing.T) {
+	b := newExclusiveBroker()
+	b.holder[1] = "blocker"
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeWaitForExclusive
+	d := newDispatcher(&segmentRouter{}, b.creator("p", nil), cfg)
+	d.applyLayout(dispatchLayout(1, dispatchSegment(1, 0, 0x7fff), dispatchSegment(2, 0x8000, 0xffff)))
+	t.Cleanup(d.close)
+
+	attached := make(chan error, 1)
+	go func() { attached <- d.attach(context.Background()) }()
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p"}) },
+		5*time.Second, time.Millisecond, "the producer waits for the first segment")
+	assert.Empty(t, b.waitersOf(2), "and for no other one meanwhile")
+	assert.Empty(t, b.holderOf(2), "nor holds any other one")
+
+	d.close()
+	assert.ErrorIs(t, awaitAttach(t, attached, 5*time.Second, "attach did not return after close"), ErrAlreadyClosed)
+	assert.Empty(t, b.waitersOf(1), "closing withdrew the wait")
+	assert.Empty(t, b.holderOf(2))
 }
 
 func TestDispatcherSettings(t *testing.T) {

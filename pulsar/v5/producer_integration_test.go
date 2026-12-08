@@ -300,6 +300,91 @@ func TestProducerWaitForExclusiveHonorsContext(t *testing.T) {
 	requireEventuallyCreates(t, c, topic, "the abandoned waiter released exclusivity")
 }
 
+// TestProducerWaitForExclusiveWaitersTakeTurns starts two WaitForExclusive producers of a topic with
+// two segments at once: they acquire the segments in the same order, so one of them gets both, and
+// the other gets both once the first is closed, instead of each holding one segment and waiting for
+// the other.
+func TestProducerWaitForExclusiveWaitersTakeTurns(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "producer-wait-turns")
+	createScalableTopic(t, topic, 2)
+
+	type created struct {
+		p   *Producer[string]
+		err error
+	}
+	results := make(chan created, 2)
+	for range 2 {
+		go func() {
+			p, err := newModeProducer(ctx, c, topic, ProducerAccessModeWaitForExclusive)
+			if p != nil {
+				t.Cleanup(func() { _ = p.Close() })
+			}
+			results <- created{p, err}
+		}()
+	}
+	var first created
+	select {
+	case first = <-results:
+		require.NoError(t, first.err, "one of the producers gets exclusive access")
+	case <-ctx.Done():
+		require.FailNow(t, "neither producer got exclusive access")
+	}
+	select {
+	case second := <-results:
+		require.FailNow(t, "both producers got exclusive access", "%v", second.err)
+	case <-time.After(time.Second):
+	}
+	_, err := first.p.Send(ctx, &ProducerMessage[string]{Value: "first"})
+	require.NoError(t, err)
+
+	require.NoError(t, first.p.Close())
+	select {
+	case second := <-results:
+		require.NoError(t, second.err, "the other producer gets exclusive access once the first is closed")
+		_, err = second.p.Send(ctx, &ProducerMessage[string]{Value: "second"})
+		require.NoError(t, err)
+	case <-ctx.Done():
+		require.FailNow(t, "the other producer did not get exclusive access after the first was closed")
+	}
+}
+
+// TestProducerWaitForExclusiveCancelReleasesSegments covers a WaitForExclusive producer whose ctx
+// ends while it holds the first segment of a topic and waits for the second, which another producer
+// holds: NewProducer returns the ctx error, after closing the producer of the first segment.
+func TestProducerWaitForExclusiveCancelReleasesSegments(t *testing.T) {
+	c := newTestClient(t)
+	topic := newTopicName(t, "producer-wait-cancel")
+	createScalableTopic(t, topic, 2)
+	active := scalableMetadata(t, topic).active()
+	require.Len(t, active, 2)
+	first, second := active[0], active[1]
+	if second.SegmentID < first.SegmentID {
+		first, second = second, first
+	}
+
+	v, err := v5bridge.CreateSegmentProducer(c.v4, pulsar.ProducerOptions{
+		Topic: second.topicName(t, topic),
+	}, v5bridge.SegmentProducerOptions{AccessMode: pb.ProducerAccessMode_Exclusive})
+	require.NoError(t, err)
+	blocker, ok := v.(pulsar.Producer)
+	require.True(t, ok)
+	t.Cleanup(blocker.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	p, err := NewProducer(ctx, c, StringSchema(), ProducerOptions{
+		Topic: topic, Name: "waiter", AccessMode: ProducerAccessModeWaitForExclusive,
+	})
+	assert.Nil(t, p)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, segmentProducerNames(t, topic, first.SegmentID), "the producer of the first segment is closed")
+
+	blocker.Close()
+	requireEventuallyCreates(t, c, topic, "nothing holds the segments once the blocker is closed")
+}
+
 func TestProducerExclusivePartialFailureCleansUp(t *testing.T) {
 	ctx := testContext(t)
 	c := newTestClient(t)

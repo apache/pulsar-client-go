@@ -86,9 +86,10 @@ type dispatcherConfig struct {
 	// closeTimeout bounds the wait for a segment producer to close; past it, the sends it did not
 	// answer are retried or failed as if it had closed. 0 waits without a bound.
 	closeTimeout time.Duration
-	// accessMode is the producer's access mode. With an exclusive one, the producers of the
-	// segments that a new layout makes active are created at once (a failure is logged and the next
-	// send tries again), and the producer is fenced as a whole once a segment reports ProducerBusy.
+	// accessMode is the producer's access mode. With an exclusive one, the segment producers are
+	// created one at a time, in ascending segment id (see acquire), the producers of the segments
+	// that a new layout makes active are created at once (a failure is logged and the next send
+	// tries again), and the producer is fenced as a whole once a segment reports ProducerBusy.
 	accessMode ProducerAccessMode
 	log        log.Logger // nil discards the logs
 	// createRetryInitial and createRetryMax bound the backoff between the creations of a segment
@@ -267,13 +268,17 @@ func deliver(cs []completion) {
 // and wakes a worker.
 type dispatcher struct {
 	router *segmentRouter
-	create func(segment, ProducerAccessMode) (segmentSender, error)
+	create func(context.Context, segment, ProducerAccessMode) (segmentSender, error)
 	cfg    dispatcherConfig
 	log    log.Logger
 
 	nextOrder atomic.Uint64
 	closing   chan struct{}  // closed by close
 	closers   sync.WaitGroup // goroutines closing dropped producers
+	// createCtx is the ctx of the creations of segment producers, which close cancels: a creation
+	// in progress then gives up, as one that waits for exclusive access.
+	createCtx    context.Context
+	cancelCreate context.CancelFunc
 
 	mu     sync.Mutex
 	closed bool
@@ -293,11 +298,22 @@ type dispatcher struct {
 	// recorded when each is dropped and again once it is closed, since a dropped producer can still
 	// be acknowledged meanwhile; math.MinInt64 until one is dropped.
 	droppedLastSeq int64
+	// acquireQueue holds the creations of a producer with an exclusive access mode that wait for
+	// their turn, and acquiring is set while a goroutine runs them (see acquire).
+	acquireQueue []queuedCreation
+	acquiring    bool
+}
+
+// queuedCreation is a creation of the producer of x that waits in the acquire queue.
+type queuedCreation struct {
+	x *segState
+	c *creation
 }
 
 // newDispatcher returns a dispatcher whose segment producers are created by create, with the
-// access mode it is given.
-func newDispatcher(r *segmentRouter, create func(segment, ProducerAccessMode) (segmentSender, error),
+// access mode it is given. The ctx that create is given ends when the dispatcher closes: create
+// then gives up on a creation in progress, as one that waits for exclusive access.
+func newDispatcher(r *segmentRouter, create func(context.Context, segment, ProducerAccessMode) (segmentSender, error),
 	cfg dispatcherConfig) *dispatcher {
 	l := cfg.log
 	if l == nil {
@@ -309,12 +325,15 @@ func newDispatcher(r *segmentRouter, create func(segment, ProducerAccessMode) (s
 	if cfg.createRetryMax <= 0 {
 		cfg.createRetryMax = createRetryMax
 	}
+	createCtx, cancelCreate := context.WithCancel(context.Background())
 	return &dispatcher{
 		router:         r,
 		create:         create,
 		cfg:            cfg,
 		log:            l,
 		closing:        make(chan struct{}),
+		createCtx:      createCtx,
+		cancelCreate:   cancelCreate,
 		segs:           make(map[int64]*segState),
 		droppedLastSeq: math.MinInt64,
 	}
@@ -812,7 +831,8 @@ func (d *dispatcher) release() {
 
 // ensureCreationLocked returns the creation of the producer of x and starts one of kind if none is
 // in progress. A fenced producer, or a terminal segment, creates nothing: the creation it returns
-// has failed already.
+// has failed already. With an exclusive access mode, the creation waits for its turn in the
+// acquire queue.
 func (d *dispatcher) ensureCreationLocked(x *segState, kind creationKind) *creation {
 	if x.creation != nil {
 		return x.creation
@@ -824,8 +844,67 @@ func (d *dispatcher) ensureCreationLocked(x *segState, kind creationKind) *creat
 		return c
 	}
 	x.creation = c
-	go d.runCreation(x, c)
+	if !d.cfg.exclusive() {
+		go d.runCreation(x, c)
+		return c
+	}
+	d.acquireQueue = append(d.acquireQueue, queuedCreation{x: x, c: c})
+	if !d.acquiring {
+		d.acquiring = true
+		go d.acquire()
+	}
 	return c
+}
+
+// acquire runs the creations in the acquire queue one at a time, the one of the segment with the
+// smallest id first, until the queue is empty. A producer with an exclusive access mode thus
+// acquires the segments in the order that every producer of the topic shares: while it waits for
+// a segment, as with WaitForExclusive, it holds no segment with a larger id, so two producers
+// cannot each hold a segment that the other waits for. A creation whose turn comes after the
+// dispatcher closed, or once its segment is no longer active or usable, fails without creating
+// anything.
+func (d *dispatcher) acquire() {
+	for {
+		d.mu.Lock()
+		if len(d.acquireQueue) == 0 {
+			d.acquiring = false
+			d.mu.Unlock()
+			return
+		}
+		next := 0
+		for i, q := range d.acquireQueue {
+			if q.x.seg.id < d.acquireQueue[next].x.seg.id {
+				next = i
+			}
+		}
+		q := d.acquireQueue[next]
+		d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
+		var err error
+		switch {
+		case d.closed:
+			err = errProducerClosed
+		case q.x.terminal != nil:
+			err = q.x.terminal
+		case d.segs[q.x.seg.id] != q.x || !d.isActiveLocked(q.x.seg.id):
+			err = errSegmentNotActive
+		}
+		if err != nil {
+			d.failCreationLocked(q, err)
+			d.mu.Unlock()
+			continue
+		}
+		d.mu.Unlock()
+		d.runCreation(q.x, q.c)
+	}
+}
+
+// failCreationLocked fails the creation q, which has not started, with err.
+func (d *dispatcher) failCreationLocked(q queuedCreation, err error) {
+	if q.x.creation == q.c {
+		q.x.creation = nil
+	}
+	q.c.err = err
+	close(q.c.ready)
 }
 
 // creationMode returns the access mode a segment producer is created with. A probe of a producer
@@ -850,7 +929,7 @@ func (d *dispatcher) creationMode(kind creationKind) ProducerAccessMode {
 // segment terminal, and any other probe failure leaves the segment waiting for a new layout. A
 // probe that succeeds releases the parked sends onto the new producer.
 func (d *dispatcher) runCreation(x *segState, c *creation) {
-	sender, err := d.create(x.seg, d.creationMode(c.kind))
+	sender, err := d.create(d.createCtx, x.seg, d.creationMode(c.kind))
 	d.mu.Lock()
 	if x.creation == c {
 		x.creation = nil
@@ -1189,6 +1268,9 @@ func (d *dispatcher) attach(ctx context.Context) error {
 			case c.err == nil:
 			case errors.Is(c.err, errSegmentNotActive):
 				dropped = true
+			case d.isClosed():
+				// Closing cancelled the creation.
+				return errProducerClosed
 			default:
 				return fromV4Error(c.err)
 			}
@@ -1310,6 +1392,13 @@ func (d *dispatcher) lastSequenceID(floor int64) int64 {
 	return last
 }
 
+// isClosed reports whether close was called.
+func (d *dispatcher) isClosed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closed
+}
+
 // waitingCount returns how many sends are parked or held.
 func (d *dispatcher) waitingCount() int {
 	d.mu.Lock()
@@ -1323,8 +1412,9 @@ func (d *dispatcher) waitingCount() int {
 
 // close fails the sends that are held, parked or queued, including those waiting for a producer
 // to be created, with ErrAlreadyClosed. It then closes the segment producers, and the sends in
-// flight on them fail as the producers close. It does not wait for a producer still being created,
-// which is closed once it is. It is idempotent.
+// flight on them fail as the producers close. It cancels the creations in progress, as one that
+// waits for exclusive access, and fails those waiting for their turn, but does not wait for a
+// creation to end: a producer created nevertheless is closed once it is. It is idempotent.
 func (d *dispatcher) close() {
 	d.mu.Lock()
 	if d.closed {
@@ -1333,6 +1423,11 @@ func (d *dispatcher) close() {
 	}
 	d.closed = true
 	close(d.closing)
+	d.cancelCreate()
+	for _, q := range d.acquireQueue {
+		d.failCreationLocked(q, errProducerClosed)
+	}
+	d.acquireQueue = nil
 	waiting := d.held
 	d.held = nil
 	type drop struct {

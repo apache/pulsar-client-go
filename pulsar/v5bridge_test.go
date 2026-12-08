@@ -19,13 +19,19 @@ package pulsar
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
@@ -193,4 +199,130 @@ func TestSegmentProducerLeavesMemoryToCaller(t *testing.T) {
 	assert.Equal(t, int64(100), memLimit.CurrentUsage(), "a v4 producer reserves the memory")
 	sr.done(nil, nil)
 	assert.Zero(t, memLimit.CurrentUsage(), "a v4 producer releases the memory")
+}
+
+// closedRequest is a request that a connection failed with CloseRequest.
+type closedRequest struct {
+	id  uint64
+	err error
+}
+
+// cancellingConnection reports the requests that are failed with CloseRequest.
+type cancellingConnection struct {
+	dummyConnection
+	closed chan closedRequest
+}
+
+func (c *cancellingConnection) CloseRequest(requestID uint64, err error) {
+	c.closed <- closedRequest{id: requestID, err: err}
+}
+
+// roundRobinMockPool is grabConnMockPool with the round-robin index that a new producer takes.
+type roundRobinMockPool struct {
+	grabConnMockPool
+}
+
+func (*roundRobinMockPool) GenerateRoundRobinIndex() int32 { return 0 }
+
+// waitingProducerRPC answers the PRODUCER command as the broker does for a producer that waits for
+// exclusive access: it does not answer until the connection fails the request with CloseRequest,
+// or for 5 seconds. It records the CLOSE_PRODUCER commands.
+type waitingProducerRPC struct {
+	closeTestRPC
+	cnx          *cancellingConnection
+	nextID       atomic.Uint64
+	producerSent chan uint64 // receives the request id of each PRODUCER command
+	mu           sync.Mutex
+	closed       []uint64 // the producer ids of the CLOSE_PRODUCER commands
+}
+
+func (r *waitingProducerRPC) NewRequestID() uint64  { return r.nextID.Add(1) }
+func (r *waitingProducerRPC) NewProducerID() uint64 { return 7 }
+
+func (r *waitingProducerRPC) LookupService(_ string) (internal.LookupService, error) {
+	u, _ := url.Parse("pulsar://localhost:6650")
+	return &grabConnMockLookup{result: &internal.LookupResult{LogicalAddr: u, PhysicalAddr: u}}, nil
+}
+
+func (r *waitingProducerRPC) RequestOnCnx(_ internal.Connection, id uint64, cmd pb.BaseCommand_Type,
+	msg proto.Message) (*internal.RPCResult, error) {
+	switch cmd {
+	case pb.BaseCommand_PRODUCER:
+		r.producerSent <- id
+		select {
+		case cr := <-r.cnx.closed:
+			if cr.id != id {
+				return nil, fmt.Errorf("request %d was closed instead of the PRODUCER request %d", cr.id, id)
+			}
+			return nil, cr.err
+		case <-time.After(5 * time.Second):
+			return nil, errors.New("the PRODUCER request was never closed")
+		}
+	case pb.BaseCommand_CLOSE_PRODUCER:
+		r.mu.Lock()
+		r.closed = append(r.closed, msg.(*pb.CommandCloseProducer).GetProducerId())
+		r.mu.Unlock()
+		return &internal.RPCResult{Response: &pb.BaseCommand{Type: pb.BaseCommand_SUCCESS.Enum()}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected command %v", cmd)
+	}
+}
+
+func (r *waitingProducerRPC) closedProducers() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.closed)
+}
+
+// TestSegmentProducerCreationEndsWithCreateCtx covers the creation of a segment producer that waits
+// for the broker, as a WaitForExclusive producer waits for exclusive access, when its CreateCtx
+// ends: the PRODUCER request is failed, the broker is told to close the producer, and the creation
+// fails with the cause of the ctx.
+func TestSegmentProducerCreationEndsWithCreateCtx(t *testing.T) {
+	conn := &cancellingConnection{closed: make(chan closedRequest, 1)}
+	rpc := &waitingProducerRPC{cnx: conn, producerSent: make(chan uint64, 1)}
+	cl := &client{
+		rpcClient: rpc,
+		cnxPool:   &roundRobinMockPool{grabConnMockPool{cnx: conn}},
+		log:       log.DefaultNopLogger(),
+		memLimit:  internal.NewMemoryLimitController(1<<20, 0),
+		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	topic := "segment://public/default/t/0000-ffff-0"
+	opts := &ProducerOptions{Topic: topic, DisableBatching: true, segment: &v5bridge.SegmentProducerOptions{
+		AccessMode: pb.ProducerAccessMode_WaitForExclusive,
+		CreateCtx:  ctx,
+	}}
+	created := make(chan error, 1)
+	go func() {
+		_, err := newPartitionProducer(cl, topic, opts, 0, cl.metrics.GetLeveledMetrics(topic))
+		created <- err
+	}()
+
+	var requestID uint64
+	select {
+	case requestID = <-rpc.producerSent:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the PRODUCER request was not sent")
+	}
+	cancel()
+	select {
+	case err := <-created:
+		assert.ErrorIs(t, err, context.Canceled, "the creation fails with the cause of the ctx")
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the creation did not end")
+	}
+	assert.NotZero(t, requestID)
+	assert.Equal(t, []uint64{7}, rpc.closedProducers(), "the broker is told to close the producer")
+}
+
+// TestSegmentCreateCtx checks that only the producer of a segment that was given a CreateCtx bounds
+// its creation with it: a v4 producer has none.
+func TestSegmentCreateCtx(t *testing.T) {
+	assert.Nil(t, segmentCreateCtx(&ProducerOptions{}), "a v4 producer")
+	assert.Nil(t, segmentCreateCtx(&ProducerOptions{segment: &v5bridge.SegmentProducerOptions{}}))
+	ctx := context.Background()
+	assert.Equal(t, ctx, segmentCreateCtx(&ProducerOptions{segment: &v5bridge.SegmentProducerOptions{CreateCtx: ctx}}))
 }

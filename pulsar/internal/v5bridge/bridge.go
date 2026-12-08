@@ -21,6 +21,7 @@
 package v5bridge
 
 import (
+	"context"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
@@ -53,6 +54,11 @@ type SegmentProducerOptions struct {
 	// messages. The pending-message semaphore still applies, so callers must not call SendAsync
 	// from a send callback or connection goroutine.
 	MemoryAdmittedUpstream bool
+	// CreateCtx, when set, bounds the wait for the broker to accept the producer when it is created,
+	// as while a WaitForExclusive producer waits for exclusive access. Once it ends, the PRODUCER
+	// request fails with an error that wraps its cause, the broker is told to close the producer,
+	// and the creation fails. It does not apply to the reconnections of the producer.
+	CreateCtx context.Context
 }
 
 // SegmentConsumerOptions customizes a v4 consumer that subscribes to one segment.

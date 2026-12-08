@@ -150,6 +150,9 @@ type partitionProducer struct {
 	ctx                  context.Context
 	cancelFunc           context.CancelFunc
 	backOffPolicyFunc    func() backoff.Policy
+	// createCtx, set only while newPartitionProducer connects a segment producer that was given
+	// one, ends the wait for the broker to accept the producer (see grabCnx).
+	createCtx context.Context
 }
 
 type schemaCache struct {
@@ -247,7 +250,11 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 		p.userProvidedProducerName = false
 	}
 	p.setProducerState(producerConnecting)
+	// Only the first connection is bounded by the creation ctx of a segment producer; nil for a v4
+	// producer.
+	p.createCtx = segmentCreateCtx(options)
 	err := p.grabCnx("")
+	p.createCtx = nil
 	if err != nil {
 		p.batchFlushTicker.Stop()
 		logger.WithError(err).Error("Failed to create producer at newPartitionProducer")
@@ -357,11 +364,24 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 		p.log.WithError(err).Errorf("Failed to register listener: {%d}", p.producerID)
 	}
 
+	cancelled := false
+	var stopCancel func() bool
+	if createCtx := p.createCtx; createCtx != nil {
+		// A segment producer whose creation ctx ends while the broker has not accepted it, as while
+		// it waits for exclusive access, fails the request, and tells the broker to close it.
+		stopCancel = context.AfterFunc(createCtx, func() {
+			cnx.CloseRequest(id, fmt.Errorf("the creation of the producer was cancelled: %w",
+				context.Cause(createCtx)))
+		})
+	}
 	res, err := p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
+	if stopCancel != nil {
+		cancelled = !stopCancel()
+	}
 	if err != nil {
 		p._getConn().UnregisterListener(p.producerID)
 		p.log.WithError(err).Error("Failed to create producer at send PRODUCER request")
-		if errors.Is(err, internal.ErrRequestTimeOut) {
+		if errors.Is(err, internal.ErrRequestTimeOut) || cancelled {
 			id := p.client.rpcClient.NewRequestID()
 			_, _ = p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_CLOSE_PRODUCER,
 				&pb.CommandCloseProducer{
@@ -2411,6 +2431,15 @@ func producerAccessModeFor(o *ProducerOptions) pb.ProducerAccessMode {
 		return o.segment.AccessMode
 	}
 	return toProtoProducerAccessMode(o.ProducerAccessMode)
+}
+
+// segmentCreateCtx returns the ctx that bounds the creation of a segment producer, or nil: a v4
+// producer has none.
+func segmentCreateCtx(o *ProducerOptions) context.Context {
+	if o.segment == nil {
+		return nil
+	}
+	return o.segment.CreateCtx
 }
 
 // initialSequenceIDGenerator returns the sequence id generator for a segment producer
