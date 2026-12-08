@@ -860,9 +860,13 @@ func (d *dispatcher) ensureCreationLocked(x *segState, kind creationKind) *creat
 // smallest id first, until the queue is empty. A producer with an exclusive access mode thus
 // acquires the segments in the order that every producer of the topic shares: while it waits for
 // a segment, as with WaitForExclusive, it holds no segment with a larger id, so two producers
-// cannot each hold a segment that the other waits for. A creation whose turn comes after the
-// dispatcher closed, or once its segment is no longer active or usable, fails without creating
-// anything.
+// cannot each hold a segment that the other waits for.
+//
+// To keep that so when a creation fails, a segment is never acquired while one with a smaller id
+// lacks its producer (see missingLocked): the creations of the larger ids that are queued then fail
+// as well, in a way that can be retried, and when one of them is queued again, the producer of the
+// smaller id is created first. A creation whose turn comes after the dispatcher closed, or once its
+// segment is no longer active or usable, fails without creating anything.
 func (d *dispatcher) acquire() {
 	for {
 		d.mu.Lock()
@@ -878,7 +882,6 @@ func (d *dispatcher) acquire() {
 			}
 		}
 		q := d.acquireQueue[next]
-		d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
 		var err error
 		switch {
 		case d.closed:
@@ -888,14 +891,70 @@ func (d *dispatcher) acquire() {
 		case d.segs[q.x.seg.id] != q.x || !d.isActiveLocked(q.x.seg.id):
 			err = errSegmentNotActive
 		}
-		if err != nil {
+		switch m := d.missingBelowLocked(q.x.seg.id); {
+		case err != nil:
+			d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
 			d.failCreationLocked(q, err)
 			d.mu.Unlock()
 			continue
+		case m != nil:
+			// The producer lacks the producer of a segment with a smaller id, whose creation failed:
+			// create it first, and q after.
+			c := &creation{kind: createEager, ready: make(chan struct{})}
+			m.creation = c
+			q = queuedCreation{x: m, c: c}
+		default:
+			d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
 		}
 		d.mu.Unlock()
 		d.runCreation(q.x, q.c)
+		d.mu.Lock()
+		if d.missingLocked(q.x) {
+			d.failQueuedAboveLocked(q.x.seg.id)
+		}
+		d.mu.Unlock()
 	}
+}
+
+// missingLocked reports whether x is a segment of the current layout whose producer the producer
+// needs and lacks, and is not creating: active, neither terminal nor retiring, and without a
+// producer, as after a failed creation.
+func (d *dispatcher) missingLocked(x *segState) bool {
+	return !d.closed && d.segs[x.seg.id] == x && d.isActiveLocked(x.seg.id) && x.terminal == nil &&
+		!x.retiring && x.sender == nil && x.creation == nil
+}
+
+// missingBelowLocked returns the missing segment (see missingLocked) with the smallest id below id,
+// or nil.
+func (d *dispatcher) missingBelowLocked(id int64) *segState {
+	if d.layout == nil {
+		return nil
+	}
+	var lowest *segState
+	for _, seg := range d.layout.active {
+		if seg.id >= id || (lowest != nil && seg.id > lowest.seg.id) {
+			continue
+		}
+		if x := d.segLocked(seg.id); d.missingLocked(x) {
+			lowest = x
+		}
+	}
+	return lowest
+}
+
+// failQueuedAboveLocked fails the queued creations of the segments with an id larger than id,
+// whose producer is missing (see missingLocked), in a way that can be retried: a send waiting for
+// one of them retries it after a backoff.
+func (d *dispatcher) failQueuedAboveLocked(id int64) {
+	err := newError(CategoryUnknown,
+		fmt.Sprintf("waiting for the producer of segment %d, which has a smaller id, to be created", id), nil)
+	d.acquireQueue = slices.DeleteFunc(d.acquireQueue, func(q queuedCreation) bool {
+		if q.x.seg.id <= id {
+			return false
+		}
+		d.failCreationLocked(q, err)
+		return true
+	})
 }
 
 // failCreationLocked fails the creation q, which has not started, with err.
@@ -1250,7 +1309,12 @@ func (d *dispatcher) attach(ctx context.Context) error {
 		var pending []*creation
 		if d.layout != nil {
 			epoch = d.layout.epoch
-			for _, seg := range d.layout.active {
+			// In ascending segment id, the order of acquisition with an exclusive access mode, so
+			// that the first failure reported is the one that failed the creations after it.
+			active := slices.SortedFunc(slices.Values(d.layout.active), func(a, b segment) int {
+				return cmp.Compare(a.id, b.id)
+			})
+			for _, seg := range active {
 				if x := d.segLocked(seg.id); x.sender == nil {
 					pending = append(pending, d.ensureCreationLocked(x, createForSends))
 				}

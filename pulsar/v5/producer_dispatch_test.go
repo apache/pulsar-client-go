@@ -1652,12 +1652,15 @@ func newExclusiveBroker() *exclusiveBroker {
 }
 
 // creator returns the create function of a dispatcher whose producers belong to owner. gate, when
-// set, runs before each creation, with the id of its segment.
+// set, runs before each creation, with the id of its segment; the creation fails with the error it
+// returns, if any.
 func (b *exclusiveBroker) creator(owner string,
-	gate func(segmentID int64)) func(context.Context, segment, ProducerAccessMode) (segmentSender, error) {
+	gate func(segmentID int64) error) func(context.Context, segment, ProducerAccessMode) (segmentSender, error) {
 	return func(ctx context.Context, seg segment, mode ProducerAccessMode) (segmentSender, error) {
 		if gate != nil {
-			gate(seg.id)
+			if err := gate(seg.id); err != nil {
+				return nil, err
+			}
 		}
 		b.mu.Lock()
 		if _, held := b.holder[seg.id]; !held {
@@ -1773,15 +1776,17 @@ func TestDispatcherWaitForExclusiveAcquiresSegmentsInOrder(t *testing.T) {
 	}
 	// p1 creates the producer of segment 2 once p2 holds it, and p2 the producer of segment 1 once
 	// p1 holds it.
-	d1 := newDispatcher(&segmentRouter{}, b.creator("p1", func(seg int64) {
+	d1 := newDispatcher(&segmentRouter{}, b.creator("p1", func(seg int64) error {
 		if seg == 2 {
 			awaitHolder(2, "p2")
 		}
+		return nil
 	}), cfg)
-	d2 := newDispatcher(&segmentRouter{}, b.creator("p2", func(seg int64) {
+	d2 := newDispatcher(&segmentRouter{}, b.creator("p2", func(seg int64) error {
 		if seg == 1 {
 			awaitHolder(1, "p1")
 		}
+		return nil
 	}), cfg)
 	d1.applyLayout(l)
 	d2.applyLayout(l)
@@ -1840,6 +1845,81 @@ func TestDispatcherClosingWaiterReleasesSegments(t *testing.T) {
 	b.releaseLocked(2, "blocker")
 	b.mu.Unlock()
 	assert.Empty(t, b.holderOf(2), "nobody takes the segment that the blocker released")
+}
+
+// TestDispatcherExclusiveCreationFailureKeepsOrder covers a WaitForExclusive producer whose creation
+// of the producer of a new segment fails in a way that can be retried, after a split: it does not
+// take the segment with the larger id meanwhile, which would make it hold that segment while it
+// waits for the other one, which another producer may take first. A later send to the segment with
+// the larger id creates the producer of the other one first.
+func TestDispatcherExclusiveCreationFailureKeepsOrder(t *testing.T) {
+	b := newExclusiveBroker()
+	timeout := newError(CategoryTimeout, "the creation of the producer timed out", nil)
+	var failed atomic.Bool
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeWaitForExclusive
+	d := newDispatcher(&segmentRouter{}, b.creator("p", func(seg int64) error {
+		if seg == 2 && failed.CompareAndSwap(false, true) {
+			return timeout
+		}
+		return nil
+	}), cfg)
+	d.applyLayout(dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+	t.Cleanup(d.close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, d.attach(ctx))
+
+	// Segment 1 splits into 2 and 3: the producers of both are created at once, and the creation
+	// of the producer of 2 fails.
+	l2 := dispatchLayout(2, dispatchSegment(2, 0, 0x7fff), dispatchSegment(3, 0x8000, 0xffff))
+	d.applyLayout(l2)
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return failed.Load() && !d.acquiring
+	}, 5*time.Second, time.Millisecond, "the creations after the split end")
+	require.Empty(t, b.holderOf(3), "the producer does not take segment 3 while it lacks segment 2")
+
+	// Another producer takes both segments.
+	d2 := newDispatcher(&segmentRouter{}, b.creator("p2", nil), cfg)
+	d2.applyLayout(l2)
+	t.Cleanup(d2.close)
+	attachCtx, cancelAttach := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelAttach()
+	require.NoError(t, d2.attach(attachCtx), "the other producer takes both segments")
+
+	// A send of the first producer to segment 3 waits for segment 2 first, holding no segment.
+	rec := newRecorder(t)
+	_, high := lowAndHighKeys(t)
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(2), []string{"p"}) },
+		5*time.Second, time.Millisecond, "the producer waits for segment 2")
+	assert.Empty(t, b.waitersOf(3), "and not for segment 3")
+
+	d2.close()
+	res := rec.wait(1)[0]
+	require.NoError(t, res.err)
+	assert.Equal(t, int64(3), res.segment)
+	assert.Equal(t, "p", b.holderOf(2))
+	assert.Equal(t, "p", b.holderOf(3))
+}
+
+// TestDispatcherExclusiveAttachReportsFirstFailure covers an exclusive producer whose creation of
+// the segment with the smallest id fails, when the hash ranges order the segments otherwise: attach
+// reports that failure, not the failure of the creation that waited for it.
+func TestDispatcherExclusiveAttachReportsFirstFailure(t *testing.T) {
+	boom := newError(CategoryTimeout, "boom", nil)
+	fs := newFakeSenders()
+	fs.failNext[3] = []error{boom}
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeExclusive
+	l := dispatchLayout(1, dispatchSegment(5, 0, 0x7fff), dispatchSegment(3, 0x8000, 0xffff))
+	d := newTestDispatcher(t, fs, cfg, l)
+
+	err := d.attach(context.Background())
+	assert.ErrorIs(t, err, boom)
+	assert.Zero(t, fs.creationCount(5), "segment 5 is not created while segment 3 lacks its producer")
 }
 
 // TestDispatcherCloseEndsAttachWaitingForExclusiveAccess covers a producer that is closed, as by
