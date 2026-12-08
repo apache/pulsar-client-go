@@ -340,7 +340,7 @@ func (h *httpLookupService) Lookup(topic string) (*LookupResult, error) {
 	}
 
 	lookupData := &httpLookupData{}
-	err = h.httpClient.Get(basePath+GetTopicRestPath(topicName), lookupData, nil)
+	err = h.getTopicResource(topicName, basePath+GetTopicRestPath(topicName), lookupData, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +368,7 @@ func (h *httpLookupService) GetPartitionedTopicMetadata(topic string) (*Partitio
 
 	tMetadata := &PartitionedTopicMetadata{}
 
-	err = h.httpClient.Get(path, tMetadata, map[string]string{"checkAllowAutoCreation": "true"})
+	err = h.getTopicResource(topicName, path, tMetadata, map[string]string{"checkAllowAutoCreation": "true"})
 	if err != nil {
 		return nil, err
 	}
@@ -376,6 +376,18 @@ func (h *httpLookupService) GetPartitionedTopicMetadata(topic string) (*Partitio
 	h.log.Debugf("Got topic{%s} partitioned metadata response: %+v", topic, tMetadata)
 
 	return tMetadata, nil
+}
+
+// getTopicResource gets the resource at path, a REST path built with GetTopicRestPath for tn. The
+// path of a segment of a scalable topic is sent as it is escaped: its local name,
+// "<parent>/<descriptor>", has an escaped slash, which must not become a path separator. Every
+// other path is sent as Get sends it.
+func (h *httpLookupService) getTopicResource(tn *TopicName, path string, obj interface{},
+	params map[string]string) error {
+	if tn.Domain == DomainSegment {
+		return h.httpClient.GetEscapedPath(path, obj, params)
+	}
+	return h.httpClient.Get(path, obj, params)
 }
 
 func (h *httpLookupService) GetTopicsOfNamespace(namespace string, mode GetTopicsOfNamespaceMode) ([]string, error) {

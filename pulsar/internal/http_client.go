@@ -28,7 +28,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"strings"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/backoff"
@@ -57,6 +56,11 @@ func (c *httpClient) Close() {
 
 type HTTPClient interface {
 	Get(endpoint string, obj interface{}, params map[string]string) error
+	// GetEscapedPath is Get for an endpoint whose path is sent exactly as it is escaped: Get sends
+	// the path re-escaped from its decoded form, which turns an escaped slash into a path
+	// separator. It is for the REST paths of the segments of scalable topics, whose local name
+	// "<parent>/<descriptor>" has an escaped slash.
+	GetEscapedPath(endpoint string, obj interface{}, params map[string]string) error
 	Closable
 }
 
@@ -87,6 +91,12 @@ func NewHTTPClient(serviceNameResolver ServiceNameResolver, tlsConfig *TLSOption
 }
 
 func (c *httpClient) newRequest(method, path string) (*httpRequest, error) {
+	return c.buildRequest(method, path, false)
+}
+
+// buildRequest returns a request of path. With keepEscapedPath, the path of path is sent exactly as
+// it is escaped; otherwise it is re-escaped from its decoded form.
+func (c *httpClient) buildRequest(method, path string, keepEscapedPath bool) (*httpRequest, error) {
 	base, err := c.ServiceNameResolver.ResolveHost()
 	if err != nil {
 		return nil, err
@@ -107,19 +117,11 @@ func (c *httpClient) newRequest(method, path string) (*httpRequest, error) {
 		},
 		params: make(url.Values),
 	}
-	if hasEscapedSlash(u.RawPath) {
-		// An escaped slash belongs to a path segment, as in the local name "<parent>/<descriptor>"
-		// of a segment of a scalable topic: keep the path as it was escaped, or the slash would
-		// split the segment in two. Any other path is sent as before, re-escaped from Path. The
-		// URL ignores RawPath if it is not an encoding of Path.
-		req.url.RawPath = endpoint(base.EscapedPath(), u.RawPath)
+	if keepEscapedPath {
+		// The URL ignores RawPath if it is not an encoding of Path.
+		req.url.RawPath = endpoint(base.EscapedPath(), u.EscapedPath())
 	}
 	return req, nil
-}
-
-// hasEscapedSlash reports whether the escaped path p contains an escaped slash.
-func hasEscapedSlash(p string) bool {
-	return strings.Contains(p, "%2F") || strings.Contains(p, "%2f")
 }
 
 func (c *httpClient) doRequest(r *httpRequest) (*http.Response, error) {
@@ -160,9 +162,18 @@ func (c *httpClient) MakeRequest(method, endpoint string) (*http.Response, error
 }
 
 func (c *httpClient) Get(endpoint string, obj interface{}, params map[string]string) error {
+	return c.get(endpoint, obj, params, false)
+}
+
+func (c *httpClient) GetEscapedPath(endpoint string, obj interface{}, params map[string]string) error {
+	return c.get(endpoint, obj, params, true)
+}
+
+// get is Get, which sends the path of endpoint exactly as it is escaped with keepEscapedPath.
+func (c *httpClient) get(endpoint string, obj interface{}, params map[string]string, keepEscapedPath bool) error {
 	var err error
 	opFn := func() (struct{}, error) {
-		_, err = c.GetWithQueryParams(endpoint, obj, params, true)
+		_, err = c.getWithOptions(endpoint, obj, params, true, nil, keepEscapedPath)
 		if _, ok := err.(*url.Error); ok {
 			// We can retry this kind of requests over a connection error because they're
 			// not specific to a particular broker.
@@ -189,11 +200,16 @@ func (c *httpClient) GetWithQueryParams(endpoint string, obj interface{}, params
 	return c.GetWithOptions(endpoint, obj, params, decode, nil)
 }
 
-//nolint:bodyclose // false positive
 func (c *httpClient) GetWithOptions(endpoint string, obj interface{}, params map[string]string,
 	decode bool, file io.Writer) ([]byte, error) {
+	return c.getWithOptions(endpoint, obj, params, decode, file, false)
+}
 
-	req, err := c.newRequest(http.MethodGet, endpoint)
+//nolint:bodyclose // false positive
+func (c *httpClient) getWithOptions(endpoint string, obj interface{}, params map[string]string,
+	decode bool, file io.Writer, keepEscapedPath bool) ([]byte, error) {
+
+	req, err := c.buildRequest(http.MethodGet, endpoint, keepEscapedPath)
 	if err != nil {
 		return nil, err
 	}

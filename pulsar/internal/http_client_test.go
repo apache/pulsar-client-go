@@ -70,8 +70,9 @@ func newRecordingHTTPLookupService(t *testing.T) (LookupService, func() []string
 }
 
 // TestHTTPLookupRequestTargetsOfV4Topics pins the request targets that the HTTP lookups of v4
-// topics send, byte for byte, including topic names with characters that get escaped. They are the
-// targets that the client sent before the HTTP client kept escaped slashes in the path.
+// topics send, byte for byte, including topic names with characters that get escaped and a legacy
+// name with a slash in its local name. They are the targets that the client sent before the HTTP
+// lookups of segments kept their escaped slashes.
 func TestHTTPLookupRequestTargetsOfV4Topics(t *testing.T) {
 	ls, received := newRecordingHTTPLookupService(t)
 	for _, tc := range []struct {
@@ -130,12 +131,27 @@ func TestHTTPLookupRequestTargetsOfV4Topics(t *testing.T) {
 			lookup:     "/lookup/v2/destination/persistent/public/my-cluster/default/legacy",
 			partitions: "/admin/persistent/public/my-cluster/default/legacy/partitions?checkAllowAutoCreation=true",
 		},
+		{
+			// A legacy name whose local name has a slash, which GetTopicRestPath escapes.
+			topic:      "persistent://public/my-cluster/default/a/b",
+			lookup:     "/lookup/v2/destination/persistent/public/my-cluster/default/a/b",
+			partitions: "/admin/persistent/public/my-cluster/default/a/b/partitions?checkAllowAutoCreation=true",
+		},
 	} {
 		_, err := ls.Lookup(tc.topic)
 		require.NoError(t, err, tc.topic)
 		_, err = ls.GetPartitionedTopicMetadata(tc.topic)
 		require.NoError(t, err, tc.topic)
 		assert.Equal(t, []string{tc.lookup, tc.partitions}, received(), tc.topic)
+	}
+
+	// The schema requests, whose answer the test server does not give, so they fail.
+	for topic, want := range map[string]string{
+		"persistent://public/default/my-topic": "/admin/v2/schemas/public/default/my-topic/schema",
+		"persistent://public/default/x%2Fy":    "/admin/v2/schemas/public/default/x/y/schema",
+	} {
+		_, _ = ls.GetSchema(topic, nil)
+		assert.Equal(t, []string{want}, received(), topic)
 	}
 }
 
