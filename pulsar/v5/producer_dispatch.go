@@ -84,11 +84,22 @@ type segmentSender interface {
 	Close()
 }
 
-// createFunc creates the producer of seg with access mode mode. It gives up once ctx ends while the
-// broker has not accepted the producer, as while it waits for exclusive access. lost, when set, is
-// called when the producer created reconnects and must wait for exclusive access again (see
-// v5bridge.SegmentProducerOptions.ExclusiveAccessLost); it must not block.
-type createFunc func(ctx context.Context, seg segment, mode ProducerAccessMode, lost func()) (segmentSender, error)
+// createOptions is how the producer of a segment is created.
+type createOptions struct {
+	mode ProducerAccessMode // the access mode
+	// lost, when set, is called when the producer created reconnects and must wait for exclusive
+	// access again (see v5bridge.SegmentProducerOptions.ExclusiveAccessLost); it must not block.
+	lost func()
+	// recreated is set when the producer already had a producer of the segment, which may have
+	// published messages: the new one does not take InitialSequenceID, so that v4 continues from
+	// the last sequence id that the broker reports, and the broker, with deduplication, drops none
+	// of its messages as duplicates of the earlier ones.
+	recreated bool
+}
+
+// createFunc creates the producer of seg as o says. It gives up once ctx ends while the broker has
+// not accepted the producer, as while it waits for exclusive access.
+type createFunc func(ctx context.Context, seg segment, o createOptions) (segmentSender, error)
 
 // dispatcherConfig holds the settings of a dispatcher.
 type dispatcherConfig struct {
@@ -336,6 +347,9 @@ type dispatcher struct {
 	// their turn, and acquiring is set while a goroutine runs them (see acquire).
 	acquireQueue []queuedCreation
 	acquiring    bool
+	// installed holds the ids of the segments that have had a producer: every later producer of one
+	// of them is created as a recreation (see createOptions.recreated).
+	installed map[int64]struct{}
 }
 
 // queuedCreation is a creation of the producer of x that waits in the acquire queue.
@@ -369,6 +383,7 @@ func newDispatcher(r *segmentRouter, create createFunc, cfg dispatcherConfig) *d
 		cancelCreate:   cancelCreate,
 		segs:           make(map[int64]*segState),
 		droppedLastSeq: math.MinInt64,
+		installed:      make(map[int64]struct{}),
 	}
 }
 
@@ -1088,23 +1103,27 @@ func (d *dispatcher) creationMode(kind creationKind) ProducerAccessMode {
 	return d.cfg.accessMode
 }
 
-// runCreation creates the producer of x and publishes the outcome in c. A creation that fails in a
-// way that can be retried leaves the sends waiting for it, for the worker to create the producer
-// again after a backoff; any other failed creation fails them. Either way the failed creation is
-// forgotten, so that the next one tries again. A producer created after close, or for a segment
-// that is no longer active or usable, is closed at once.
+// runCreation creates the producer of x and publishes the outcome in c. A producer of a segment
+// that had one before is a recreation, which does not take InitialSequenceID (see createOptions).
+// A creation that fails in a way that can be retried leaves the sends waiting for it, for the
+// worker to create the producer again after a backoff; any other failed creation fails them.
+// Either way the failed creation is forgotten, so that the next one tries again. A producer created
+// after close, or for a segment that is no longer active or usable, is closed at once.
 //
 // A ProducerBusy failure fences a producer with an exclusive access mode: another producer holds
 // the segment. Otherwise, a probe of a retiring segment that fails as fenced or gone makes the
 // segment terminal, and any other probe failure leaves the segment waiting for a new layout. A
 // probe that succeeds releases the parked sends onto the new producer.
 func (d *dispatcher) runCreation(x *segState, c *creation) {
-	mode := d.creationMode(c.kind)
-	var lost func()
-	if mode == ProducerAccessModeWaitForExclusive {
-		lost = func() { d.accessLost(x, c) }
+	o := createOptions{mode: d.creationMode(c.kind)}
+	if o.mode == ProducerAccessModeWaitForExclusive {
+		o.lost = func() { d.accessLost(x, c) }
 	}
-	sender, err := d.create(d.createCtx, x.seg, mode, lost)
+	// Only one creation of a segment runs at a time, and only a creation installs a producer.
+	d.mu.Lock()
+	_, o.recreated = d.installed[x.seg.id]
+	d.mu.Unlock()
+	sender, err := d.create(d.createCtx, x.seg, o)
 	d.mu.Lock()
 	if x.creation == c {
 		x.creation = nil
@@ -1141,6 +1160,7 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		ctx, cancel := context.WithCancel(context.Background())
 		x.sender = &senderHandle{sender: sender, ctx: ctx, cancel: cancel, idle: make(chan struct{}),
 			inFlight: make(map[*pendingSend]struct{}), abandoned: make(map[*pendingSend]struct{}), origin: c}
+		d.installed[x.seg.id] = struct{}{}
 		x.createBackoff, x.createErr, x.blockedBy = nil, nil, nil
 		if x.retiring {
 			d.scheduleReleaseLocked()

@@ -451,11 +451,35 @@ func TestProducerSegmentOptionsUseTheGivenAccessMode(t *testing.T) {
 	p := &Producer[string]{schema: StringSchema(), opts: o}
 	seg := segment{id: 1, attachTopic: "segment://public/default/t/0000-ffff-1"}
 
-	_, segOpts := p.segmentOptionsFor(seg, ProducerAccessModeExclusive)
+	_, segOpts := p.segmentOptionsFor(seg, createOptions{mode: ProducerAccessModeExclusive})
 	assert.Equal(t, pb.ProducerAccessMode_Exclusive, segOpts.AccessMode, "a probe asks for plain exclusive access")
-	_, segOpts = p.segmentOptionsFor(seg, ProducerAccessModeExclusiveWithFencing)
+	_, segOpts = p.segmentOptionsFor(seg, createOptions{mode: ProducerAccessModeExclusiveWithFencing})
 	assert.Equal(t, pb.ProducerAccessMode_ExclusiveWithFencing, segOpts.AccessMode)
 	assert.Equal(t, ProducerAccessModeExclusiveWithFencing, p.opts.AccessMode, "the producer's options are unchanged")
+}
+
+// TestProducerSegmentOptionsOfARecreatedProducer checks that only the first producer of a segment
+// takes InitialSequenceID: a recreated one leaves it unset, so that v4 continues from the last
+// sequence id that the broker reports. Both get the lost function.
+func TestProducerSegmentOptionsOfARecreatedProducer(t *testing.T) {
+	o := ProducerOptions{InitialSequenceID: ptr(int64(100))}
+	p := &Producer[string]{schema: StringSchema(), opts: o}
+	seg := segment{id: 1, attachTopic: "segment://public/default/t/0000-ffff-1"}
+	lost := 0
+	onLost := func() { lost++ }
+
+	_, segOpts := p.segmentOptionsFor(seg, createOptions{mode: ProducerAccessModeWaitForExclusive, lost: onLost})
+	assert.Equal(t, ptr(int64(100)), segOpts.InitialSequenceID, "the first producer of the segment")
+	require.NotNil(t, segOpts.ExclusiveAccessLost)
+	segOpts.ExclusiveAccessLost()
+
+	_, segOpts = p.segmentOptionsFor(seg,
+		createOptions{mode: ProducerAccessModeWaitForExclusive, lost: onLost, recreated: true})
+	assert.Nil(t, segOpts.InitialSequenceID, "a recreated producer of the segment")
+	require.NotNil(t, segOpts.ExclusiveAccessLost)
+	segOpts.ExclusiveAccessLost()
+	assert.Equal(t, 2, lost)
+	assert.Equal(t, ptr(int64(100)), p.opts.InitialSequenceID, "the producer's options are unchanged")
 }
 
 func TestProducerDispatcherConfig(t *testing.T) {

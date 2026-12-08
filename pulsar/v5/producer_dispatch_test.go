@@ -235,6 +235,7 @@ type fakeSenders struct {
 	// it was given, as when the producer reconnects at once.
 	beforeReturn func(seg segment, lost func())
 	lostOf       map[int64]func() // the lost function of the latest creation of each segment
+	recreated    map[int64][]bool // whether each creation of a segment was a recreation
 }
 
 func newFakeSenders() *fakeSenders {
@@ -244,14 +245,16 @@ func newFakeSenders() *fakeSenders {
 		modes:     make(map[int64][]ProducerAccessMode),
 		failNext:  make(map[int64][]error),
 		lostOf:    make(map[int64]func()),
+		recreated: make(map[int64][]bool),
 	}
 }
 
-func (fs *fakeSenders) create(_ context.Context, seg segment, mode ProducerAccessMode,
-	lost func()) (segmentSender, error) {
+func (fs *fakeSenders) create(_ context.Context, seg segment, o createOptions) (segmentSender, error) {
+	lost := o.lost
 	fs.mu.Lock()
 	fs.creations[seg.id]++
-	fs.modes[seg.id] = append(fs.modes[seg.id], mode)
+	fs.modes[seg.id] = append(fs.modes[seg.id], o.mode)
+	fs.recreated[seg.id] = append(fs.recreated[seg.id], o.recreated)
 	fs.lostOf[seg.id] = lost
 	beforeReturn := fs.beforeReturn
 	gate, started := fs.gate, fs.started
@@ -312,6 +315,13 @@ func (fs *fakeSenders) creationModes(id int64) []ProducerAccessMode {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return slices.Clone(fs.modes[id])
+}
+
+// recreations returns whether each creation of the segment id was a recreation, in order.
+func (fs *fakeSenders) recreations(id int64) []bool {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.recreated[id])
 }
 
 // sendResult is the outcome of one send, as its done callback reported it.
@@ -1673,7 +1683,8 @@ func newExclusiveBroker() *exclusiveBroker {
 // set, runs before each creation, with the id of its segment; the creation fails with the error it
 // returns, if any.
 func (b *exclusiveBroker) creator(owner string, gate func(segmentID int64) error) createFunc {
-	return func(ctx context.Context, seg segment, mode ProducerAccessMode, lost func()) (segmentSender, error) {
+	return func(ctx context.Context, seg segment, o createOptions) (segmentSender, error) {
+		mode, lost := o.mode, o.lost
 		if gate != nil {
 			if err := gate(seg.id); err != nil {
 				return nil, err
@@ -1810,7 +1821,8 @@ func (b *exclusiveBroker) otherWaitsFor(t *testing.T, seg segment) <-chan segmen
 	t.Helper()
 	ch := make(chan segmentSender, 1)
 	go func() {
-		s, err := b.creator("other", nil)(context.Background(), seg, ProducerAccessModeWaitForExclusive, nil)
+		s, err := b.creator("other", nil)(context.Background(), seg,
+			createOptions{mode: ProducerAccessModeWaitForExclusive})
 		assert.NoError(t, err)
 		ch <- s
 	}()
@@ -2554,6 +2566,75 @@ func TestDispatcherReportsLostAccessOnlyForWaitForExclusive(t *testing.T) {
 	}
 	assert.Equal(t, ProducerAccessModeExclusive, (&dispatcher{cfg: waitForExclusiveConfig()}).creationMode(createProbe),
 		"a probe asks for plain exclusive access, and so is never told")
+}
+
+// TestDispatcherOnlyTheFirstProducerOfASegmentTakesInitialSequenceID checks that a producer of a
+// segment that the producer creates again, as by a probe or after a reconnection lost exclusive
+// access, is a recreation: it does not take InitialSequenceID, and continues from the broker's last
+// sequence id, which deduplication then does not drop. The first producer of each segment, including
+// the segments of a split, takes it. LastSequenceID does not fall back meanwhile.
+func TestDispatcherOnlyTheFirstProducerOfASegmentTakesInitialSequenceID(t *testing.T) {
+	t.Run("probe", func(t *testing.T) {
+		fs := newFakeSenders()
+		cfg := testDispatcherConfig()
+		cfg.retryDelay = firstCheckOnly
+		d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+		rec := newRecorder(t)
+		for i := range 3 {
+			d.submit(context.Background(), rec.send("k", fmt.Sprintf("k-%d", i)))
+		}
+		for _, res := range rec.wait(3) {
+			require.NoError(t, res.err, res.payload)
+		}
+		require.Equal(t, int64(2), d.lastSequenceID(-1))
+
+		// v4 closed the producer: the next send retires the segment, whose probe creates its producer
+		// again.
+		f := fs.get(1)
+		f.mu.Lock()
+		f.failErr = pulsar.ErrProducerClosed
+		f.mu.Unlock()
+		d.submit(context.Background(), rec.send("k", "k-3"))
+		require.NoError(t, rec.wait(1)[0].err)
+		assert.Equal(t, []bool{false, true}, fs.recreations(1), "only the first producer takes InitialSequenceID")
+		assert.Equal(t, []ProducerAccessMode{ProducerAccessModeShared, ProducerAccessModeShared}, fs.creationModes(1))
+		assert.Equal(t, int64(2), d.lastSequenceID(-1),
+			"the new producer, which starts its sequence again, does not lower LastSequenceID")
+	})
+
+	t.Run("reacquisition and split", func(t *testing.T) {
+		fs := newFakeSenders()
+		d := newTestDispatcher(t, fs, waitForExclusiveConfig(), twoSegmentLayout())
+		require.NoError(t, d.attach(context.Background()))
+		installed := func(ids ...int64) bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			for _, id := range ids {
+				if x := d.segs[id]; x == nil || x.sender == nil {
+					return false
+				}
+			}
+			return true
+		}
+
+		// The producer of segment 1 must wait for exclusive access again: segments 1 and 2 are
+		// released and acquired again.
+		fs.mu.Lock()
+		lost := fs.lostOf[1]
+		fs.mu.Unlock()
+		lost()
+		require.Eventually(t, func() bool {
+			return fs.creationCount(1) == 2 && fs.creationCount(2) == 2 && installed(1, 2)
+		}, 5*time.Second, time.Millisecond, "segments 1 and 2 are acquired again")
+		assert.Equal(t, []bool{false, true}, fs.recreations(1))
+		assert.Equal(t, []bool{false, true}, fs.recreations(2))
+
+		// The segments of a split are new: their first producers take InitialSequenceID.
+		d.applyLayout(dispatchLayout(2, dispatchSegment(3, 0, 0x7fff), dispatchSegment(4, 0x8000, 0xffff)))
+		require.Eventually(t, func() bool { return installed(3, 4) }, 5*time.Second, time.Millisecond)
+		assert.Equal(t, []bool{false}, fs.recreations(3))
+		assert.Equal(t, []bool{false}, fs.recreations(4))
+	})
 }
 
 func TestDispatcherSettings(t *testing.T) {

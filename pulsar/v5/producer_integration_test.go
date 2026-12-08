@@ -643,6 +643,115 @@ func TestProducerDeduplicatesBucketBatches(t *testing.T) {
 	})
 }
 
+// TestProducerRecreatedSegmentProducerKeepsSequenceIDs covers a producer with a Name and an
+// InitialSequenceID, on a topic with deduplication on, whose producer of the only segment is created
+// again: by the probe of a segment whose producer v4 closed, and by the re-acquisition of a
+// WaitForExclusive segment whose producer lost exclusive access on a reconnection. Only the first
+// producer of the segment takes InitialSequenceID; the new one continues from the last sequence id
+// that the broker persisted, so the broker drops none of its messages as duplicates.
+func TestProducerRecreatedSegmentProducerKeepsSequenceIDs(t *testing.T) {
+	ensureDedupNamespace(t)
+	// currentSender returns the state of the only segment of p and its producer.
+	currentSender := func(p *Producer[string]) (*segState, *senderHandle) {
+		d := p.dispatch
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.Len(t, d.segs, 1)
+		for _, x := range d.segs {
+			return x, x.sender
+		}
+		return nil, nil
+	}
+	tests := []struct {
+		name string
+		mode ProducerAccessMode
+		// recreate makes p create the producer of its segment again, and returns once it has.
+		recreate func(ctx context.Context, t *testing.T, p *Producer[string]) (first string)
+	}{
+		{
+			name: "probe",
+			mode: ProducerAccessModeShared,
+			recreate: func(ctx context.Context, t *testing.T, p *Producer[string]) string {
+				// v4 closes the segment producer, as when it is fenced: the next send retires the
+				// segment, whose probe creates its producer again.
+				_, h := currentSender(p)
+				h.sender.Close()
+				_, err := p.Send(ctx, &ProducerMessage[string]{Value: "after-0"})
+				require.NoError(t, err)
+				_, again := currentSender(p)
+				require.NotSame(t, h, again, "the probe created the producer of the segment again")
+				return "after-0"
+			},
+		},
+		{
+			name: "reacquisition",
+			mode: ProducerAccessModeWaitForExclusive,
+			recreate: func(_ context.Context, t *testing.T, p *Producer[string]) string {
+				// The producer of the segment reports that it must wait for exclusive access again.
+				x, h := currentSender(p)
+				p.dispatch.accessLost(x, h.origin)
+				require.Eventually(t, func() bool {
+					_, again := currentSender(p)
+					return again != nil && again != h
+				}, 10*time.Second, 10*time.Millisecond, "the segment is acquired again")
+				return ""
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testContext(t)
+			c := newTestClient(t)
+			topic := newTopicNameIn(t, dedupNamespace, "dedup-recreate")
+			createScalableTopic(t, topic, 1)
+			p, err := NewProducer(ctx, c, StringSchema(), ProducerOptions{Topic: topic, Name: "dedup-recreate",
+				AccessMode: tt.mode, InitialSequenceID: ptr(int64(100))})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.Close() })
+			send := func(v string) {
+				id, err := p.Send(ctx, &ProducerMessage[string]{Value: v})
+				require.NoError(t, err, v)
+				assert.GreaterOrEqual(t, id.v4ID().EntryID(), int64(0), "%s was published, not deduplicated", v)
+			}
+			want := make([]string, 0, 10)
+			for i := range 5 {
+				v := fmt.Sprintf("before-%d", i)
+				send(v)
+				want = append(want, v)
+			}
+			require.Equal(t, int64(105), p.LastSequenceID(), "the first producer starts after InitialSequenceID")
+
+			first := tt.recreate(ctx, t, p)
+			start := 0
+			if first != "" {
+				want = append(want, first)
+				start = 1
+			}
+			for i := start; i < 5; i++ {
+				v := fmt.Sprintf("after-%d", i)
+				send(v)
+				want = append(want, v)
+			}
+			assert.Equal(t, int64(110), p.LastSequenceID(), "the new producer continues from the broker's last id")
+
+			q := subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+				Topic: topic, Subscription: "dedup", InitialPosition: SubscriptionPositionEarliest,
+			})
+			recvCtx, cancelRecv := context.WithTimeout(ctx, 10*time.Second)
+			defer cancelRecv()
+			got := receiveValues(recvCtx, t, q, len(want))
+			for _, v := range want {
+				assert.Contains(t, got, v, "the broker dropped %s as a duplicate", v)
+			}
+			quiet, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			m, err := q.Receive(quiet)
+			assert.Nil(t, m)
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}
+
 // TestProducerLastSequenceIDAfterSplit checks LastSequenceID after a split has closed the producer
 // of the only segment, which published every message: it keeps the last acknowledged sequence id
 // before anything is sent to a successor.

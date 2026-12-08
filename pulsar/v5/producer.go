@@ -145,7 +145,11 @@ type ProducerOptions struct {
 	ChunkMaxMessageSize uint
 	// Encryption, when set, encrypts the payloads.
 	Encryption *ProducerEncryptionInfo
-	// InitialSequenceID, when set, is the sequence id that precedes the first message.
+	// InitialSequenceID, when set, is the sequence id that precedes the first message of each
+	// segment. It applies to the first producer of a segment only: when the producer creates the
+	// producer of a segment again, as after a reconnection, the new one continues from the last
+	// sequence id that the broker reports, so that with deduplication none of its messages is
+	// dropped as a duplicate.
 	InitialSequenceID *int64
 	// Properties are attached to the producer and shown in the topic stats.
 	Properties map[string]string
@@ -381,27 +385,21 @@ func (p *Producer[T]) sendAsync(ctx context.Context, m *ProducerMessage[T], flus
 	})
 }
 
-// newSegmentSender creates the producer of seg with access mode mode, for the dispatcher (see
-// createFunc).
-func (p *Producer[T]) newSegmentSender(ctx context.Context, seg segment, mode ProducerAccessMode,
-	lost func()) (segmentSender, error) {
-	producer, err := p.newSegmentProducer(ctx, seg, mode, lost)
+// newSegmentSender creates the producer of seg as o says, for the dispatcher (see createFunc).
+func (p *Producer[T]) newSegmentSender(ctx context.Context, seg segment, o createOptions) (segmentSender, error) {
+	producer, err := p.newSegmentProducer(ctx, seg, o)
 	if err != nil {
 		return nil, err
 	}
 	return producer, nil
 }
 
-// newSegmentProducer creates the v4 producer of seg with access mode mode. It blocks until the
-// broker accepts the producer, or until ctx ends while the broker has not answered, as while the
-// producer waits for exclusive access: the creation then fails, and the broker is told to drop the
-// producer. lost, when set, is called when the producer reconnects and must wait for exclusive
-// access again.
-func (p *Producer[T]) newSegmentProducer(ctx context.Context, seg segment, mode ProducerAccessMode,
-	lost func()) (pulsar.Producer, error) {
-	opts, segOpts := p.segmentOptionsFor(seg, mode)
+// newSegmentProducer creates the v4 producer of seg as o says. It blocks until the broker accepts
+// the producer, or until ctx ends while the broker has not answered, as while the producer waits
+// for exclusive access: the creation then fails, and the broker is told to drop the producer.
+func (p *Producer[T]) newSegmentProducer(ctx context.Context, seg segment, o createOptions) (pulsar.Producer, error) {
+	opts, segOpts := p.segmentOptionsFor(seg, o)
 	segOpts.CreateCtx = ctx
-	segOpts.ExclusiveAccessLost = lost
 	v, err := v5bridge.CreateSegmentProducer(p.client.v4, opts, segOpts)
 	if err != nil {
 		return nil, fromV4Error(err)
@@ -413,13 +411,23 @@ func (p *Producer[T]) newSegmentProducer(ctx context.Context, seg segment, mode 
 	return producer, nil
 }
 
-// segmentOptionsFor returns the v4 options of the producer of seg, created with access mode mode
-// instead of the producer's own: a probe asks for plain exclusive access.
+// segmentOptionsFor returns the v4 options of the producer of seg, created as co says: with the
+// access mode of co instead of the producer's own, as a probe asks for plain exclusive access, and
+// with the lost function of co. Only the first producer of a segment takes InitialSequenceID: a
+// recreated one, which follows a producer that may have published messages, leaves it unset, so
+// that v4 continues from the last sequence id that the broker reports. With deduplication, the
+// broker knows the last sequence id it persisted, and drops none of the new messages as duplicates;
+// without it, the broker reports -1, and the sequence starts again, which is harmless.
 func (p *Producer[T]) segmentOptionsFor(seg segment,
-	mode ProducerAccessMode) (pulsar.ProducerOptions, v5bridge.SegmentProducerOptions) {
+	co createOptions) (pulsar.ProducerOptions, v5bridge.SegmentProducerOptions) {
 	o := p.opts
-	o.AccessMode = mode
-	return segmentProducerOptions(o, p.schema.v4Schema(), seg)
+	o.AccessMode = co.mode
+	if co.recreated {
+		o.InitialSequenceID = nil
+	}
+	v, segOpts := segmentProducerOptions(o, p.schema.v4Schema(), seg)
+	segOpts.ExclusiveAccessLost = co.lost
+	return v, segOpts
 }
 
 // segmentProducerOptions returns the v4 options of the producer of seg, derived from the user's
