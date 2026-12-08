@@ -62,6 +62,9 @@ type BatchBuilder interface {
 	// Return the batch container batch message in multiple batches.
 	IsMultiBatches() bool
 
+	// Discard empties the builder without encoding the batch, and returns the callbacks of the discarded messages.
+	Discard() []interface{}
+
 	reset()
 	Close() error
 }
@@ -97,6 +100,14 @@ type batchContainer struct {
 	cmdSend     *pb.BaseCommand
 	msgMetadata *pb.MessageMetadata
 	callbacks   []interface{}
+
+	// Sequence id of the last message added to the batch. The batch's sequence_id is the
+	// first message's, so this is what the broker needs as highest_sequence_id.
+	highestSequenceID uint64
+	// Whether Flush writes highestSequenceID to the SEND command and message metadata. Only the
+	// default builder does: key-based sub-batches can interleave sequence ids, so advertising a
+	// sub-batch's last id could make the broker drop a later sub-batch with lower ids as a duplicate.
+	setHighestSequenceID bool
 
 	compressionProvider compression.Provider
 	buffersPool         BuffersPool
@@ -157,6 +168,7 @@ func NewBatchBuilder(
 		maxMessages, maxBatchSize, maxMessageSize, producerName, producerID, compressionType,
 		level, bufferPool, metrics, logger, encryptor,
 	)
+	bc.setHighestSequenceID = true
 
 	return &bc, nil
 }
@@ -190,7 +202,7 @@ func (bc *batchContainer) Add(
 	metadata *pb.SingleMessageMetadata, sequenceIDGenerator *uint64,
 	payload []byte,
 	callback interface{}, replicateTo []string, deliverAt time.Time,
-	schemaVersion []byte, multiSchemaEnabled bool,
+	schemaVersion []byte, _ bool,
 	useTxn bool, mostSigBits uint64, leastSigBits uint64,
 ) bool {
 
@@ -205,8 +217,11 @@ func (bc *batchContainer) Add(
 	} else if !bc.hasSpace(payload) {
 		// The current batch is full. Producer has to call Flush() to
 		return false
-	} else if multiSchemaEnabled && !bc.hasSameSchema(schemaVersion) {
-		// The current batch has a different schema. Producer has to call Flush() to
+	} else if !bc.hasSameSchema(schemaVersion) {
+		// The current batch has a different schema version. A batch carries a single schema version
+		// for all its messages, so the producer has to call Flush() first. This applies even when
+		// multi-schema is disabled: a producer without a schema can still send per-message schemas,
+		// e.g. BYTES (no schema version) and INT32 (with a schema version).
 		return false
 	}
 
@@ -234,6 +249,10 @@ func (bc *batchContainer) Add(
 			bc.cmdSend.Send.TxnidMostBits = proto.Uint64(mostSigBits)
 			bc.cmdSend.Send.TxnidLeastBits = proto.Uint64(leastSigBits)
 		}
+		bc.highestSequenceID = sequenceID
+	}
+	if metadata.SequenceId != nil {
+		bc.highestSequenceID = metadata.GetSequenceId()
 	}
 	addSingleMessageToBatch(bc.buffer, metadata, payload)
 
@@ -263,6 +282,10 @@ func (bc *batchContainer) Flush() *FlushBatch {
 
 	bc.msgMetadata.NumMessagesInBatch = proto.Int32(int32(bc.numMessages))
 	bc.cmdSend.Send.NumMessages = proto.Int32(int32(bc.numMessages))
+	if bc.setHighestSequenceID {
+		bc.msgMetadata.HighestSequenceId = proto.Uint64(bc.highestSequenceID)
+		bc.cmdSend.Send.HighestSequenceId = proto.Uint64(bc.highestSequenceID)
+	}
 
 	uncompressedSize := bc.buffer.ReadableBytes()
 	bc.msgMetadata.UncompressedSize = &uncompressedSize
@@ -289,6 +312,13 @@ func (bc *batchContainer) Flush() *FlushBatch {
 		Callbacks:  callbacks,
 		Error:      err,
 	}
+}
+
+// Discard empties the container without encoding the batch, and returns the callbacks of the discarded messages.
+func (bc *batchContainer) Discard() []interface{} {
+	callbacks := bc.callbacks
+	bc.reset()
+	return callbacks
 }
 
 // FlushBatches only for multiple batches container

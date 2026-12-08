@@ -38,6 +38,7 @@ const (
 	defaultMemoryLimitTriggerThreshold = 0.95
 	defaultConnMaxIdleTime             = 180 * time.Second
 	minConnMaxIdleTime                 = 60 * time.Second
+	minRequestRetryBackoff             = 100 * time.Millisecond
 )
 
 var ErrClientTransactionsNotEnabled = errors.New("transactions are not enabled with the client")
@@ -73,6 +74,13 @@ func newClient(options ClientOptions) (Client, error) {
 			"seconds", minConnMaxIdleTime.Seconds()))
 	} else {
 		logger.Debugf("Disable auto release idle connections")
+	}
+
+	// A cap below the backoff's first delay would only pull the retries under
+	// that floor.
+	if d := options.RequestRetryMaxBackoff; d != 0 && d < minRequestRetryBackoff {
+		return nil, newError(InvalidConfiguration, fmt.Sprintf("Request retry max backoff should be at least %v",
+			minRequestRetryBackoff))
 	}
 
 	if options.URL == "" {
@@ -175,7 +183,8 @@ func newClient(options ClientOptions) (Client, error) {
 	}
 
 	c.rpcClient, err = internal.NewRPCClient(options.URL, c.cnxPool, operationTimeout, logger, metrics,
-		options.ListenerName, tlsConfig, authProvider, toKeyValues(options.LookupProperties))
+		options.ListenerName, tlsConfig, authProvider, toKeyValues(options.LookupProperties),
+		options.RequestRetryMaxBackoff)
 	if err != nil {
 		return nil, err
 	}
