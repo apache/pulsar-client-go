@@ -231,6 +231,10 @@ type fakeSenders struct {
 	gateFor   map[int64]chan struct{}
 	started   chan int64        // receives the segment id of each creation, when set
 	configure func(*fakeSender) // configures each new sender
+	// beforeReturn, when set, runs before a creation that succeeds returns, with the lost function
+	// it was given, as when the producer reconnects at once.
+	beforeReturn func(seg segment, lost func())
+	lostOf       map[int64]func() // the lost function of the latest creation of each segment
 }
 
 func newFakeSenders() *fakeSenders {
@@ -239,13 +243,17 @@ func newFakeSenders() *fakeSenders {
 		creations: make(map[int64]int),
 		modes:     make(map[int64][]ProducerAccessMode),
 		failNext:  make(map[int64][]error),
+		lostOf:    make(map[int64]func()),
 	}
 }
 
-func (fs *fakeSenders) create(_ context.Context, seg segment, mode ProducerAccessMode) (segmentSender, error) {
+func (fs *fakeSenders) create(_ context.Context, seg segment, mode ProducerAccessMode,
+	lost func()) (segmentSender, error) {
 	fs.mu.Lock()
 	fs.creations[seg.id]++
 	fs.modes[seg.id] = append(fs.modes[seg.id], mode)
+	fs.lostOf[seg.id] = lost
+	beforeReturn := fs.beforeReturn
 	gate, started := fs.gate, fs.started
 	if g, ok := fs.gateFor[seg.id]; ok {
 		gate = g
@@ -271,6 +279,9 @@ func (fs *fakeSenders) create(_ context.Context, seg segment, mode ProducerAcces
 	fs.mu.Lock()
 	fs.byID[seg.id] = f
 	fs.mu.Unlock()
+	if beforeReturn != nil {
+		beforeReturn(seg, lost)
+	}
 	return f, nil
 }
 
@@ -1635,49 +1646,55 @@ func TestDispatcherExclusiveProducerFencedWhenCreationFindsHolder(t *testing.T) 
 
 // exclusiveBroker models how the broker grants exclusive access to segments: a segment has at most
 // one producer; a WaitForExclusive creation waits, in arrival order, until the segment is free or
-// its ctx ends, and any other creation of a held segment fails with ProducerBusy.
+// its ctx ends, and any other creation of a held segment fails with ProducerBusy. disconnect models
+// the reconnection of a producer that held a segment.
 type exclusiveBroker struct {
 	mu      sync.Mutex
-	holder  map[int64]string // the owner of the producer of each segment that has one
+	holder  map[int64]string           // the owner of the producer of each segment that has one
+	held    map[int64]*exclusiveSender // that producer, unless the test set holder itself
 	waiting map[int64][]*exclusiveWaiter
+	// configure, when set, configures the fake sender of each producer created
+	configure func(owner string, f *fakeSender)
 }
 
+// exclusiveWaiter is a producer that waits for a segment: a creation, or a producer that
+// reconnects, which takes the segment back once it is granted.
 type exclusiveWaiter struct {
-	owner   string
+	sender  *exclusiveSender
 	granted chan struct{} // closed once the waiter holds the segment
 }
 
 func newExclusiveBroker() *exclusiveBroker {
-	return &exclusiveBroker{holder: make(map[int64]string), waiting: make(map[int64][]*exclusiveWaiter)}
+	return &exclusiveBroker{holder: make(map[int64]string), held: make(map[int64]*exclusiveSender),
+		waiting: make(map[int64][]*exclusiveWaiter)}
 }
 
 // creator returns the create function of a dispatcher whose producers belong to owner. gate, when
 // set, runs before each creation, with the id of its segment; the creation fails with the error it
 // returns, if any.
-func (b *exclusiveBroker) creator(owner string,
-	gate func(segmentID int64) error) func(context.Context, segment, ProducerAccessMode) (segmentSender, error) {
-	return func(ctx context.Context, seg segment, mode ProducerAccessMode) (segmentSender, error) {
+func (b *exclusiveBroker) creator(owner string, gate func(segmentID int64) error) createFunc {
+	return func(ctx context.Context, seg segment, mode ProducerAccessMode, lost func()) (segmentSender, error) {
 		if gate != nil {
 			if err := gate(seg.id); err != nil {
 				return nil, err
 			}
 		}
 		b.mu.Lock()
+		s := b.newSenderLocked(owner, seg, lost)
 		if _, held := b.holder[seg.id]; !held {
-			b.holder[seg.id] = owner
+			b.holder[seg.id], b.held[seg.id] = owner, s
 			b.mu.Unlock()
-			return b.sender(owner, seg), nil
+			return s, nil
 		}
 		if mode != ProducerAccessModeWaitForExclusive {
 			b.mu.Unlock()
 			return nil, newError(CategoryProducerBusy, "the segment is held by another producer", nil)
 		}
-		w := &exclusiveWaiter{owner: owner, granted: make(chan struct{})}
-		b.waiting[seg.id] = append(b.waiting[seg.id], w)
+		w := b.waitLocked(s)
 		b.mu.Unlock()
 		select {
 		case <-w.granted:
-			return b.sender(owner, seg), nil
+			return s, nil
 		case <-ctx.Done():
 			b.mu.Lock()
 			defer b.mu.Unlock()
@@ -1685,17 +1702,40 @@ func (b *exclusiveBroker) creator(owner string,
 			case <-w.granted: // granted meanwhile: give the segment back
 				b.releaseLocked(seg.id, owner)
 			default:
-				b.waiting[seg.id] = slices.DeleteFunc(b.waiting[seg.id], func(o *exclusiveWaiter) bool { return o == w })
+				b.withdrawLocked(s)
 			}
 			return nil, ctx.Err()
 		}
 	}
 }
 
-// sender returns the producer of seg that owner holds: it sends at once, and closing it releases the
-// segment.
-func (b *exclusiveBroker) sender(owner string, seg segment) segmentSender {
-	return &exclusiveSender{fakeSender: &fakeSender{seg: seg}, b: b, owner: owner}
+// newSenderLocked returns a producer of seg that owner holds once the broker grants it: it sends at
+// once, unless configure says otherwise, and closing it releases the segment or withdraws its wait.
+func (b *exclusiveBroker) newSenderLocked(owner string, seg segment, lost func()) *exclusiveSender {
+	f := &fakeSender{seg: seg}
+	if b.configure != nil {
+		b.configure(owner, f)
+	}
+	return &exclusiveSender{fakeSender: f, b: b, owner: owner, lost: lost}
+}
+
+// waitLocked queues s for its segment.
+func (b *exclusiveBroker) waitLocked(s *exclusiveSender) *exclusiveWaiter {
+	w := &exclusiveWaiter{sender: s, granted: make(chan struct{})}
+	s.waiter = w
+	b.waiting[s.seg.id] = append(b.waiting[s.seg.id], w)
+	return w
+}
+
+// withdrawLocked removes s from the queue of its segment, as the broker drops a waiting producer
+// that is closed.
+func (b *exclusiveBroker) withdrawLocked(s *exclusiveSender) {
+	if s.waiter == nil {
+		return
+	}
+	w := s.waiter
+	s.waiter = nil
+	b.waiting[s.seg.id] = slices.DeleteFunc(b.waiting[s.seg.id], func(o *exclusiveWaiter) bool { return o == w })
 }
 
 // releaseLocked frees seg if owner holds it, and grants it to the oldest waiter.
@@ -1704,11 +1744,39 @@ func (b *exclusiveBroker) releaseLocked(seg int64, owner string) {
 		return
 	}
 	delete(b.holder, seg)
+	delete(b.held, seg)
 	if ws := b.waiting[seg]; len(ws) > 0 {
+		w := ws[0]
 		b.waiting[seg] = ws[1:]
-		b.holder[seg] = ws[0].owner
-		close(ws[0].granted)
+		w.sender.waiter = nil
+		b.holder[seg], b.held[seg] = w.sender.owner, w.sender
+		close(w.granted)
 	}
+}
+
+// disconnect drops the connection of the producer that holds seg: the broker frees seg and grants
+// it to the oldest waiter, and the producer reconnects. If seg is still free, the producer takes it
+// back at once; otherwise it waits for it, and calls the lost function of its creation. disconnect
+// reports whether the producer waits.
+func (b *exclusiveBroker) disconnect(seg int64) bool {
+	b.mu.Lock()
+	s := b.held[seg]
+	if s == nil {
+		b.mu.Unlock()
+		panic(fmt.Sprintf("no producer holds segment %d", seg))
+	}
+	b.releaseLocked(seg, s.owner)
+	if _, taken := b.holder[seg]; !taken {
+		b.holder[seg], b.held[seg] = s.owner, s
+		b.mu.Unlock()
+		return false
+	}
+	b.waitLocked(s)
+	b.mu.Unlock()
+	if s.lost != nil {
+		s.lost()
+	}
+	return true
 }
 
 // holderOf returns the owner of the producer of seg, or "".
@@ -1718,37 +1786,63 @@ func (b *exclusiveBroker) holderOf(seg int64) string {
 	return b.holder[seg]
 }
 
+// senderOf returns the producer that holds seg, or nil.
+func (b *exclusiveBroker) senderOf(seg int64) *exclusiveSender {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.held[seg]
+}
+
 // waitersOf returns the owners waiting for seg, in arrival order.
 func (b *exclusiveBroker) waitersOf(seg int64) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	owners := make([]string, 0, len(b.waiting[seg]))
 	for _, w := range b.waiting[seg] {
-		owners = append(owners, w.owner)
+		owners = append(owners, w.sender.owner)
 	}
 	return owners
 }
 
+// otherWaitsFor starts a WaitForExclusive creation of the producer of seg by the owner "other", and
+// returns the channel that receives the producer once the broker grants seg.
+func (b *exclusiveBroker) otherWaitsFor(t *testing.T, seg segment) <-chan segmentSender {
+	t.Helper()
+	ch := make(chan segmentSender, 1)
+	go func() {
+		s, err := b.creator("other", nil)(context.Background(), seg, ProducerAccessModeWaitForExclusive, nil)
+		assert.NoError(t, err)
+		ch <- s
+	}()
+	return ch
+}
+
 type exclusiveSender struct {
 	*fakeSender
-	b     *exclusiveBroker
-	owner string
+	b      *exclusiveBroker
+	owner  string
+	lost   func()
+	waiter *exclusiveWaiter // set while it waits for its segment; guarded by b.mu
 }
 
 func (s *exclusiveSender) Close() {
 	s.fakeSender.Close()
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	s.b.releaseLocked(s.seg.id, s.owner)
+	if s.b.held[s.seg.id] == s {
+		s.b.releaseLocked(s.seg.id, s.owner)
+	}
+	s.b.withdrawLocked(s)
 }
 
-// awaitAttach returns the outcome of an attach that reports on ch, or fails the test after timeout.
-func awaitAttach(t *testing.T, ch <-chan error, timeout time.Duration, msg string) error {
+// awaitAttach returns the outcome of an attach that reports on ch, or fails the test with msg after
+// 5 seconds.
+func awaitAttach(t *testing.T, ch <-chan error, msg string) error {
 	t.Helper()
 	select {
 	case err := <-ch:
 		return err
-	case <-time.After(timeout):
+	case <-time.After(5 * time.Second):
 		require.FailNow(t, msg)
 		return nil
 	}
@@ -1800,7 +1894,7 @@ func TestDispatcherWaitForExclusiveAcquiresSegmentsInOrder(t *testing.T) {
 	require.Eventually(t, func() bool { return b.holderOf(1) == "p1" }, 5*time.Second, time.Millisecond)
 	go func() { attached2 <- d2.attach(ctx) }()
 
-	require.NoError(t, awaitAttach(t, attached1, 5*time.Second, "p1 did not attach"), "p1 takes both segments")
+	require.NoError(t, awaitAttach(t, attached1, "p1 did not attach"), "p1 takes both segments")
 	assert.Equal(t, "p1", b.holderOf(1))
 	assert.Equal(t, "p1", b.holderOf(2))
 	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p2"}) },
@@ -1813,7 +1907,7 @@ func TestDispatcherWaitForExclusiveAcquiresSegmentsInOrder(t *testing.T) {
 	}
 
 	d1.close()
-	require.NoError(t, awaitAttach(t, attached2, 5*time.Second, "p2 did not attach after p1 closed"),
+	require.NoError(t, awaitAttach(t, attached2, "p2 did not attach after p1 closed"),
 		"p2 takes both segments once p1 is closed")
 	assert.Equal(t, "p2", b.holderOf(1))
 	assert.Equal(t, "p2", b.holderOf(2))
@@ -1942,9 +2036,368 @@ func TestDispatcherCloseEndsAttachWaitingForExclusiveAccess(t *testing.T) {
 	assert.Empty(t, b.holderOf(2), "nor holds any other one")
 
 	d.close()
-	assert.ErrorIs(t, awaitAttach(t, attached, 5*time.Second, "attach did not return after close"), ErrAlreadyClosed)
+	assert.ErrorIs(t, awaitAttach(t, attached, "attach did not return after close"), ErrAlreadyClosed)
 	assert.Empty(t, b.waitersOf(1), "closing withdrew the wait")
 	assert.Empty(t, b.holderOf(2))
+}
+
+func waitForExclusiveConfig() dispatcherConfig {
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeWaitForExclusive
+	return cfg
+}
+
+func twoSegmentLayout() *segmentLayout {
+	return dispatchLayout(1, dispatchSegment(1, 0, 0x7fff), dispatchSegment(2, 0x8000, 0xffff))
+}
+
+// attachedDispatcher returns a dispatcher with cfg whose producers belong to owner, attached to
+// every segment of l.
+func attachedDispatcher(t *testing.T, b *exclusiveBroker, owner string, cfg dispatcherConfig,
+	l *segmentLayout) *dispatcher {
+	t.Helper()
+	d := newDispatcher(&segmentRouter{}, b.creator(owner, nil), cfg)
+	d.applyLayout(l)
+	t.Cleanup(d.close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, d.attach(ctx))
+	return d
+}
+
+// awaitGranted returns the producer that ch receives once the broker grants its segment.
+func awaitGranted(t *testing.T, ch <-chan segmentSender) segmentSender {
+	t.Helper()
+	select {
+	case s := <-ch:
+		return s
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the segment was not granted")
+		return nil
+	}
+}
+
+// holdFirstSenders makes the first producer that owner creates for each segment hold its sends
+// until it is closed, and every later one send at once.
+func holdFirstSenders(b *exclusiveBroker, owner string) {
+	created := make(map[int64]int)
+	b.configure = func(o string, f *fakeSender) {
+		if o == owner {
+			created[f.seg.id]++
+			f.hold = created[f.seg.id] == 1
+		}
+	}
+}
+
+// TestDispatcherWaitForExclusiveReconnectReleasesHigherSegments covers the reconnection of the
+// producer of a segment, which the ascending order of the creations does not govern. p1 holds
+// segments 1 and 2, and p2 waits in NewProducer for segment 1. p1's connection for segment 1 drops:
+// the broker grants segment 1 to p2, which then waits for segment 2, and p1's producer of segment 1
+// reconnects and must wait for segment 1 again, so that each producer would hold a segment that the
+// other waits for. p1 withdraws that wait and releases segment 2 instead: p2 takes both segments,
+// and p1 waits for segment 1, and takes both back, in ascending order, once p2 closes.
+func TestDispatcherWaitForExclusiveReconnectReleasesHigherSegments(t *testing.T) {
+	b := newExclusiveBroker()
+	l := twoSegmentLayout()
+	attachedDispatcher(t, b, "p1", waitForExclusiveConfig(), l)
+	d2 := newDispatcher(&segmentRouter{}, b.creator("p2", nil), waitForExclusiveConfig())
+	d2.applyLayout(l)
+	t.Cleanup(d2.close)
+	attached2 := make(chan error, 1)
+	go func() { attached2 <- d2.attach(context.Background()) }()
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p2"}) },
+		5*time.Second, time.Millisecond, "p2 waits for segment 1")
+
+	require.True(t, b.disconnect(1), "p1's producer of segment 1 waits for it again")
+	require.NoError(t, awaitAttach(t, attached2,
+		"p2 did not attach: each producer holds a segment that the other waits for"))
+	assert.Equal(t, "p2", b.holderOf(1))
+	assert.Equal(t, "p2", b.holderOf(2))
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p1"}) },
+		5*time.Second, time.Millisecond, "p1 waits for segment 1 again")
+	assert.Empty(t, b.waitersOf(2), "and not for segment 2 meanwhile")
+
+	d2.close()
+	require.Eventually(t, func() bool { return b.holderOf(1) == "p1" && b.holderOf(2) == "p1" },
+		5*time.Second, time.Millisecond, "p1 takes both segments back once p2 closes")
+	assert.Empty(t, b.waitersOf(1))
+}
+
+// TestDispatcherWaitForExclusiveReconnectKeepsLowerSegments covers a producer that holds segments
+// 1, 2 and 3, and loses segment 2 on a reconnection to a producer that waited for it: it releases
+// segments 2 and 3, keeps segment 1, and waits for segment 2 only. Once segment 2 is free, it takes
+// segments 2 and 3 back.
+func TestDispatcherWaitForExclusiveReconnectKeepsLowerSegments(t *testing.T) {
+	b := newExclusiveBroker()
+	l := dispatchLayout(1, dispatchSegment(1, 0, 0x5554), dispatchSegment(2, 0x5555, 0xaaa9),
+		dispatchSegment(3, 0xaaaa, 0xffff))
+	attachedDispatcher(t, b, "p", waitForExclusiveConfig(), l)
+	first := b.senderOf(1)
+	other := b.otherWaitsFor(t, l.active[1])
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(2), []string{"other"}) },
+		5*time.Second, time.Millisecond, "the other producer waits for segment 2")
+
+	require.True(t, b.disconnect(2), "p's producer of segment 2 waits for it again")
+	require.Eventually(t, func() bool { return b.holderOf(3) == "" }, 5*time.Second, time.Millisecond,
+		"p releases segment 3")
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(2), []string{"p"}) },
+		5*time.Second, time.Millisecond, "p waits for segment 2 again")
+	assert.Equal(t, "other", b.holderOf(2))
+	assert.Empty(t, b.waitersOf(3), "p does not wait for segment 3 meanwhile")
+	assert.Same(t, first, b.senderOf(1), "p keeps its producer of segment 1")
+	assert.False(t, first.isClosed())
+
+	awaitGranted(t, other).Close()
+	require.Eventually(t, func() bool { return b.holderOf(2) == "p" && b.holderOf(3) == "p" },
+		5*time.Second, time.Millisecond, "p takes segments 2 and 3 back")
+	assert.Same(t, first, b.senderOf(1))
+}
+
+// TestDispatcherWaitForExclusiveReleasesHigherSegmentsBeforeRecreatingLower covers a producer that
+// lacks the producer of a segment while it holds one with a larger id: v4 closed the producer of
+// segment 1, and its retirement ended without a new producer, since no send waited for it. When a
+// send needs segment 1 again, which another producer holds by then, the producer releases segment 2
+// before it waits for segment 1, and takes both back once segment 1 is free.
+func TestDispatcherWaitForExclusiveReleasesHigherSegmentsBeforeRecreatingLower(t *testing.T) {
+	b := newExclusiveBroker()
+	l := twoSegmentLayout()
+	cfg := waitForExclusiveConfig()
+	cfg.maxAttempts = 1 // a send whose segment is gone fails at once, so nothing waits for segment 1
+	d := attachedDispatcher(t, b, "p", cfg, l)
+	other := b.otherWaitsFor(t, l.active[0])
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"other"}) },
+		5*time.Second, time.Millisecond, "the other producer waits for segment 1")
+	rec := newRecorder(t)
+	low, _ := lowAndHighKeys(t)
+
+	// A send finds that v4 closed the producer of segment 1: segment 1 retires and closes it, which
+	// grants segment 1 to the other producer, and ends its retirement without a producer.
+	s1 := b.senderOf(1)
+	s1.mu.Lock()
+	s1.failErr = pulsar.ErrProducerClosed
+	s1.mu.Unlock()
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	require.Error(t, rec.wait(1)[0].err)
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		x := d.segs[1]
+		return b.holderOf(1) == "other" && !x.retiring && x.sender == nil && x.creation == nil
+	}, 5*time.Second, time.Millisecond, "segment 1 retired without a producer")
+	assert.Equal(t, "p", b.holderOf(2))
+
+	d.submit(context.Background(), rec.send(low, low+"-2"))
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p"}) },
+		5*time.Second, time.Millisecond, "p waits for segment 1")
+	require.Eventually(t, func() bool { return b.holderOf(2) == "" }, 5*time.Second, time.Millisecond,
+		"p released segment 2 before it waited for segment 1")
+
+	awaitGranted(t, other).Close()
+	res := rec.wait(1)[0]
+	require.NoError(t, res.err)
+	assert.Equal(t, int64(1), res.segment)
+	require.Eventually(t, func() bool { return b.holderOf(1) == "p" && b.holderOf(2) == "p" },
+		5*time.Second, time.Millisecond, "p takes both segments back")
+}
+
+// TestDispatcherReleasedSegmentsHoldSendsUntilReacquired covers the sends of a producer that loses
+// segment 1 on a reconnection: the sends that its producers of segments 1 and 2 had not completed,
+// and those made meanwhile, wait until the producer has taken both segments back, and then complete
+// there, in order for each key.
+func TestDispatcherReleasedSegmentsHoldSendsUntilReacquired(t *testing.T) {
+	b := newExclusiveBroker()
+	holdFirstSenders(b, "p")
+	l := twoSegmentLayout()
+	d := attachedDispatcher(t, b, "p", waitForExclusiveConfig(), l)
+	first1, first2 := b.senderOf(1), b.senderOf(2)
+	other := b.otherWaitsFor(t, l.active[0])
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"other"}) },
+		5*time.Second, time.Millisecond, "the other producer waits for segment 1")
+	rec := newRecorder(t)
+	low, high := lowAndHighKeys(t)
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	require.Eventually(t, func() bool { return first1.heldCount() == 1 && first2.heldCount() == 1 },
+		5*time.Second, time.Millisecond)
+
+	require.True(t, b.disconnect(1), "p's producer of segment 1 waits for it again")
+	require.Eventually(t, func() bool { return first1.isClosed() && first2.isClosed() },
+		5*time.Second, time.Millisecond, "p withdraws its wait for segment 1 and releases segment 2")
+	d.submit(context.Background(), rec.send(low, low+"-2"))
+	d.submit(context.Background(), rec.send(high, high+"-2"))
+	rec.assertNoMoreResults()
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p"}) },
+		5*time.Second, time.Millisecond, "p waits for segment 1 again")
+	assert.Empty(t, b.holderOf(2))
+
+	awaitGranted(t, other).Close()
+	results := rec.wait(4)
+	payloads := make([]string, 0, len(results))
+	for _, res := range results {
+		require.NoError(t, res.err, res.payload)
+		wantSegment := int64(1)
+		if res.key == high {
+			wantSegment = 2
+		}
+		assert.Equal(t, wantSegment, res.segment, res.payload)
+		payloads = append(payloads, res.payload)
+	}
+	assertPerKeyOrder(t, payloads, "callbacks")
+	assert.Equal(t, []string{low + "-1", low + "-2"}, b.senderOf(1).sentPayloads())
+	assert.Equal(t, []string{high + "-1", high + "-2"}, b.senderOf(2).sentPayloads())
+	assert.Zero(t, rec.lim.CurrentUsage(), "every send released its memory")
+}
+
+// TestDispatcherReleasedSegmentSendsTimeOut covers the same sends when the other producer keeps
+// segment 1: they fail with ErrTimeout once their send timeout ends, and release their memory.
+func TestDispatcherReleasedSegmentSendsTimeOut(t *testing.T) {
+	b := newExclusiveBroker()
+	holdFirstSenders(b, "p")
+	l := twoSegmentLayout()
+	cfg := waitForExclusiveConfig()
+	cfg.sendTimeout = 500 * time.Millisecond
+	d := attachedDispatcher(t, b, "p", cfg, l)
+	first1, first2 := b.senderOf(1), b.senderOf(2)
+	b.otherWaitsFor(t, l.active[0])
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"other"}) },
+		5*time.Second, time.Millisecond, "the other producer waits for segment 1")
+	rec := newRecorder(t)
+	low, high := lowAndHighKeys(t)
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	require.Eventually(t, func() bool { return first1.heldCount() == 1 && first2.heldCount() == 1 },
+		5*time.Second, time.Millisecond)
+
+	require.True(t, b.disconnect(1), "p's producer of segment 1 waits for it again")
+	require.Eventually(t, func() bool { return first1.isClosed() && first2.isClosed() },
+		5*time.Second, time.Millisecond, "p withdraws its wait for segment 1 and releases segment 2")
+	d.submit(context.Background(), rec.send(low, low+"-2"))
+	d.submit(context.Background(), rec.send(high, high+"-2"))
+	for _, res := range rec.wait(4) {
+		assert.ErrorIs(t, res.err, ErrTimeout, res.payload)
+	}
+	assert.Eventually(t, func() bool { return rec.lim.CurrentUsage() == 0 }, 5*time.Second, time.Millisecond,
+		"every send released its memory")
+	assert.Equal(t, []string{"p"}, b.waitersOf(1), "p still waits for segment 1")
+	assert.Empty(t, b.holderOf(2), "and does not take segment 2 back meanwhile")
+}
+
+// TestDispatcherCloseDuringReacquisition covers a producer that is closed while it waits to take
+// segment 1 back after a reconnection: close returns, withdraws the wait, fails the sends that
+// waited with ErrAlreadyClosed, and leaves no segment held, no memory reserved and no creation
+// running.
+func TestDispatcherCloseDuringReacquisition(t *testing.T) {
+	b := newExclusiveBroker()
+	holdFirstSenders(b, "p")
+	l := twoSegmentLayout()
+	d := attachedDispatcher(t, b, "p", waitForExclusiveConfig(), l)
+	first1, first2 := b.senderOf(1), b.senderOf(2)
+	other := b.otherWaitsFor(t, l.active[0])
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"other"}) },
+		5*time.Second, time.Millisecond, "the other producer waits for segment 1")
+	rec := newRecorder(t)
+	low, high := lowAndHighKeys(t)
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	require.Eventually(t, func() bool { return first1.heldCount() == 1 && first2.heldCount() == 1 },
+		5*time.Second, time.Millisecond)
+	require.True(t, b.disconnect(1), "p's producer of segment 1 waits for it again")
+	require.Eventually(t, func() bool { return first1.isClosed() && first2.isClosed() },
+		5*time.Second, time.Millisecond, "p withdraws its wait for segment 1 and releases segment 2")
+	require.Eventually(t, func() bool { return slices.Equal(b.waitersOf(1), []string{"p"}) },
+		5*time.Second, time.Millisecond, "p waits for segment 1 again")
+	d.submit(context.Background(), rec.send(low, low+"-2"))
+
+	closed := make(chan struct{})
+	go func() {
+		d.close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "close did not return")
+	}
+	for _, res := range rec.wait(3) {
+		assert.ErrorIs(t, res.err, ErrAlreadyClosed, res.payload)
+	}
+	// close cancels the creation that waits, without waiting for it to end.
+	assert.Eventually(t, func() bool { return len(b.waitersOf(1)) == 0 }, 5*time.Second, time.Millisecond,
+		"closing withdrew the wait for segment 1")
+	assert.Equal(t, "other", b.holderOf(1))
+	assert.Empty(t, b.holderOf(2))
+	assert.Zero(t, rec.lim.CurrentUsage(), "every send released its memory")
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return !d.acquiring && len(d.acquireQueue) == 0
+	}, 5*time.Second, time.Millisecond, "no creation runs or waits")
+
+	awaitGranted(t, other).Close()
+	assert.Empty(t, b.holderOf(1), "the closed producer does not take segment 1")
+}
+
+// TestDispatcherAccessLostBeforeTheProducerIsInstalled covers a producer of segment 1 that reports
+// that it must wait for exclusive access again before its creation returns, as when it reconnects
+// at once: the dispatcher closes it once it has it, and creates the producer of segment 1 again,
+// before the one of segment 2.
+func TestDispatcherAccessLostBeforeTheProducerIsInstalled(t *testing.T) {
+	fs := newFakeSenders()
+	var mu sync.Mutex
+	var seg1 []*fakeSender
+	fs.configure = func(f *fakeSender) {
+		if f.seg.id == 1 {
+			mu.Lock()
+			seg1 = append(seg1, f)
+			mu.Unlock()
+		}
+	}
+	var once sync.Once
+	fs.beforeReturn = func(seg segment, lost func()) {
+		if seg.id == 1 && lost != nil {
+			once.Do(lost)
+		}
+	}
+	started := make(chan int64, 10)
+	fs.started = started
+	d := newTestDispatcher(t, fs, waitForExclusiveConfig(), twoSegmentLayout())
+	require.NoError(t, d.attach(context.Background()))
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return fs.creationCount(1) == 2 && d.segs[1].sender != nil && d.segs[2].sender != nil
+	}, 5*time.Second, time.Millisecond, "the producer of segment 1 is created again")
+	assert.Equal(t, []int64{1, 1, 2}, []int64{<-started, <-started, <-started}, "in ascending order")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, seg1, 2)
+	assert.True(t, seg1[0].isClosed(), "the producer that lost exclusive access is closed")
+	assert.False(t, seg1[1].isClosed())
+	assert.Equal(t, 1, fs.creationCount(2))
+}
+
+// TestDispatcherReportsLostAccessOnlyForWaitForExclusive checks that only a creation that may wait
+// for exclusive access asks to be told when it must wait again: not a shared or exclusive one, nor
+// a probe, which asks for plain exclusive access.
+func TestDispatcherReportsLostAccessOnlyForWaitForExclusive(t *testing.T) {
+	for _, mode := range []ProducerAccessMode{ProducerAccessModeShared, ProducerAccessModeExclusive,
+		ProducerAccessModeExclusiveWithFencing, ProducerAccessModeWaitForExclusive} {
+		fs := newFakeSenders()
+		cfg := testDispatcherConfig()
+		cfg.accessMode = mode
+		d := newTestDispatcher(t, fs, cfg, twoSegmentLayout())
+		require.NoError(t, d.attach(context.Background()))
+		rec := newRecorder(t)
+		low, _ := lowAndHighKeys(t)
+		d.submit(context.Background(), rec.send(low, low+"-1"))
+		require.NoError(t, rec.wait(1)[0].err)
+		fs.mu.Lock()
+		lost := fs.lostOf[1]
+		fs.mu.Unlock()
+		assert.Equal(t, mode == ProducerAccessModeWaitForExclusive, lost != nil, "access mode %v", mode)
+	}
+	assert.Equal(t, ProducerAccessModeExclusive, (&dispatcher{cfg: waitForExclusiveConfig()}).creationMode(createProbe),
+		"a probe asks for plain exclusive access, and so is never told")
 }
 
 func TestDispatcherSettings(t *testing.T) {

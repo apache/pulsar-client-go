@@ -52,19 +52,18 @@ const (
 	// a later split creates.
 	ProducerAccessModeExclusiveWithFencing
 	// ProducerAccessModeWaitForExclusive waits until the producer gets exclusive access.
-	// NewProducer waits for it until its ctx ends. NewProducer, and the producer when it creates
-	// the producers of new segments, acquire the segments one at a time, in ascending segment id,
-	// as every producer of the topic does, so that two producers that create their segment
-	// producers never each hold a segment that the other waits for. If ctx ends meanwhile,
-	// NewProducer releases the segments it acquired, withdraws its wait for the next one, and
-	// returns the ctx error. The broker keeps the withdrawn producer in its queue for that segment,
-	// and closes it as soon as the segment is free.
-	//
-	// Known limitation: that order does not govern the reconnection of the producer of a segment.
-	// One that reconnects and finds that the topic epoch has moved, because another producer was
-	// granted the segment meanwhile, waits for exclusive access to it again, while the producer
-	// keeps its other segments. If the other producer, still in NewProducer, then waits for one of
-	// those, each holds a segment that the other waits for, until the ctx of that NewProducer ends.
+	// NewProducer waits for it until its ctx ends. The producer acquires the segments one at a
+	// time, in ascending segment id, as every producer of the topic does, and never waits for a
+	// segment while it holds one with a larger id, so that two producers never each hold a segment
+	// that the other waits for. That holds when NewProducer creates the producers of the segments,
+	// when the producer creates those of new segments, and when the producer of a segment
+	// reconnects: if it has to wait for exclusive access again, because another producer was
+	// granted the segment while it was disconnected, the producer withdraws that wait, releases the
+	// segment and those with larger ids, and acquires them again in ascending order. The sends to
+	// those segments wait meanwhile, for at most SendTimeout. If the ctx of NewProducer ends while
+	// it waits, NewProducer releases the segments it acquired, withdraws its wait for the next one,
+	// and returns the ctx error. The broker keeps a withdrawn producer in its queue for that
+	// segment, and closes it as soon as the segment is free.
 	ProducerAccessModeWaitForExclusive
 )
 
@@ -115,7 +114,8 @@ type ProducerOptions struct {
 	// after a split take longer as the topic has more segments. A send that needs the producer of
 	// its segment to be created waits while the producer of a segment with a smaller id cannot be
 	// created and, with WaitForExclusive, while the creation of another segment's producer waits
-	// for exclusive access.
+	// for exclusive access, or while its segment is released to be acquired again in order (see
+	// ProducerAccessModeWaitForExclusive).
 	AccessMode ProducerAccessMode
 	// SendTimeout bounds the time from a send until the broker acknowledges it, including the time
 	// the send waits for a new layout when its segment is gone, and for the producer of its segment
@@ -381,10 +381,11 @@ func (p *Producer[T]) sendAsync(ctx context.Context, m *ProducerMessage[T], flus
 	})
 }
 
-// newSegmentSender creates the producer of seg with access mode mode, for the dispatcher.
-func (p *Producer[T]) newSegmentSender(ctx context.Context, seg segment,
-	mode ProducerAccessMode) (segmentSender, error) {
-	producer, err := p.newSegmentProducer(ctx, seg, mode)
+// newSegmentSender creates the producer of seg with access mode mode, for the dispatcher (see
+// createFunc).
+func (p *Producer[T]) newSegmentSender(ctx context.Context, seg segment, mode ProducerAccessMode,
+	lost func()) (segmentSender, error) {
+	producer, err := p.newSegmentProducer(ctx, seg, mode, lost)
 	if err != nil {
 		return nil, err
 	}
@@ -394,11 +395,13 @@ func (p *Producer[T]) newSegmentSender(ctx context.Context, seg segment,
 // newSegmentProducer creates the v4 producer of seg with access mode mode. It blocks until the
 // broker accepts the producer, or until ctx ends while the broker has not answered, as while the
 // producer waits for exclusive access: the creation then fails, and the broker is told to drop the
-// producer.
-func (p *Producer[T]) newSegmentProducer(ctx context.Context, seg segment,
-	mode ProducerAccessMode) (pulsar.Producer, error) {
+// producer. lost, when set, is called when the producer reconnects and must wait for exclusive
+// access again.
+func (p *Producer[T]) newSegmentProducer(ctx context.Context, seg segment, mode ProducerAccessMode,
+	lost func()) (pulsar.Producer, error) {
 	opts, segOpts := p.segmentOptionsFor(seg, mode)
 	segOpts.CreateCtx = ctx
+	segOpts.ExclusiveAccessLost = lost
 	v, err := v5bridge.CreateSegmentProducer(p.client.v4, opts, segOpts)
 	if err != nil {
 		return nil, fromV4Error(err)

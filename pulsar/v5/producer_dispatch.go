@@ -52,6 +52,12 @@ const (
 // routed again on the new layout.
 var errSegmentNotActive = errors.New("segment not found in active segments")
 
+// errSegmentReleased is why the producer of a segment is closed when the producer releases the
+// segment, to acquire it again in ascending segment id (see releaseFromLocked). The sends that the
+// closed producer did not complete wait for the next producer of the segment.
+var errSegmentReleased = errors.New("the producer of the segment was released, to acquire the segments again " +
+	"in ascending segment id")
+
 // retryDelay returns the delay before the retirement check number check of a segment that is gone.
 func retryDelay(check int) time.Duration {
 	return min(time.Duration(check)*sendRetryBackoffStep, sendRetryMaxBackoff)
@@ -78,6 +84,12 @@ type segmentSender interface {
 	Close()
 }
 
+// createFunc creates the producer of seg with access mode mode. It gives up once ctx ends while the
+// broker has not accepted the producer, as while it waits for exclusive access. lost, when set, is
+// called when the producer created reconnects and must wait for exclusive access again (see
+// v5bridge.SegmentProducerOptions.ExclusiveAccessLost); it must not block.
+type createFunc func(ctx context.Context, seg segment, mode ProducerAccessMode, lost func()) (segmentSender, error)
+
 // dispatcherConfig holds the settings of a dispatcher.
 type dispatcherConfig struct {
 	maxAttempts int                           // 10
@@ -90,6 +102,9 @@ type dispatcherConfig struct {
 	// created one at a time, in ascending segment id (see acquire), the producers of the segments
 	// that a new layout makes active are created at once (a failure is logged and the next send
 	// tries again), and the producer is fenced as a whole once a segment reports ProducerBusy.
+	// With WaitForExclusive, the producer also releases the segments with larger ids before it
+	// waits for a segment, and when a segment producer reconnects and must wait again (see
+	// releaseFromLocked and accessLost).
 	accessMode ProducerAccessMode
 	log        log.Logger // nil discards the logs
 	// createRetryInitial and createRetryMax bound the backoff between the creations of a segment
@@ -153,7 +168,11 @@ type segState struct {
 	// that succeeds.
 	createBackoff *backoff
 	createErr     error
-	kick          chan struct{} // capacity 1: wakes the worker from a creation backoff
+	kick          chan struct{} // capacity 1: wakes the worker from a creation backoff, or a drain
+	// draining counts the producers of the segment that were released (see releaseFromLocked) and
+	// have not answered or returned all their sends yet: until none is left, the worker hands
+	// nothing off, since a returned send goes before the queued ones.
+	draining int
 }
 
 func (x *segState) idle() bool { return x.inFlight == 0 && len(x.parked) == 0 && !x.retiring }
@@ -178,6 +197,10 @@ type senderHandle struct {
 	// messages, without reserving any memory of its own, so they keep their memory until it answers
 	// them, or until it is closed and its sends are reclaimed.
 	abandoned map[*pendingSend]struct{}
+	origin    *creation // the creation that created it, which identifies it to accessLost
+	// released is set when it is dropped to release its segment (see releaseFromLocked): the sends
+	// that it does not complete are queued again on the segment.
+	released bool
 }
 
 // creationKind is why a segment producer is created.
@@ -189,6 +212,10 @@ const (
 	// createProbe creates the producer of a retiring segment again, to tell a segment whose
 	// producer v4 closed because it was fenced or its topic deleted from one that was sealed.
 	createProbe
+	// createReacquire creates the producer of a segment again after the producer released it (see
+	// releaseFromLocked). Nobody waits for it, and a failure is logged. Like a probe, it may give
+	// a retiring segment its producer.
+	createReacquire
 )
 
 // creation is a segment producer being created. Every send that waits for it shares its outcome.
@@ -197,6 +224,9 @@ type creation struct {
 	kind  creationKind
 	ready chan struct{}
 	err   error
+	// lost is set when the producer being created reports that it must wait for exclusive access
+	// again before the creation returns (see accessLost).
+	lost bool
 }
 
 // holdScope is a retiring segment and the layout it was active in, or nil when it is not known: a
@@ -268,7 +298,7 @@ func deliver(cs []completion) {
 // and wakes a worker.
 type dispatcher struct {
 	router *segmentRouter
-	create func(context.Context, segment, ProducerAccessMode) (segmentSender, error)
+	create createFunc
 	cfg    dispatcherConfig
 	log    log.Logger
 
@@ -313,8 +343,7 @@ type queuedCreation struct {
 // newDispatcher returns a dispatcher whose segment producers are created by create, with the
 // access mode it is given. The ctx that create is given ends when the dispatcher closes: create
 // then gives up on a creation in progress, as one that waits for exclusive access.
-func newDispatcher(r *segmentRouter, create func(context.Context, segment, ProducerAccessMode) (segmentSender, error),
-	cfg dispatcherConfig) *dispatcher {
+func newDispatcher(r *segmentRouter, create createFunc, cfg dispatcherConfig) *dispatcher {
 	l := cfg.log
 	if l == nil {
 		l = log.DefaultNopLogger()
@@ -483,6 +512,15 @@ func (d *dispatcher) work(x *segState) {
 			}
 			continue
 		}
+		if x.draining > 0 {
+			// A released producer of x may still return sends, which go before the queued ones.
+			d.mu.Unlock()
+			select {
+			case <-x.kick:
+			case <-d.closing:
+			}
+			continue
+		}
 		s := x.queue[0]
 		x.queue[0] = nil
 		x.queue = x.queue[1:]
@@ -564,6 +602,9 @@ func (d *dispatcher) callback(s *pendingSend, x *segState,
 		switch {
 		case err == nil:
 			out = d.finishLocked(s, id, x.seg.id, nil)
+		case h.released && isReleaseFailure(err):
+			// h was closed to release x: s waits for the next producer of x.
+			out = d.requeueLocked(s, x)
 		case h.dropped && (errors.Is(err, context.Canceled) || errors.Is(err, pulsar.ErrContextExpired)):
 			// Dropping h ended a handoff that was waiting in the producer: retry it as if the
 			// segment were gone.
@@ -596,6 +637,28 @@ func (d *dispatcher) failQueueLocked(x *segState, err error) []completion {
 		d.scheduleReleaseLocked()
 	}
 	return out
+}
+
+// requeueLocked queues s again on x, after the producer of x it was handed to was closed to release
+// x (see releaseFromLocked). Once that producer has answered or returned all its sends, the queue
+// of x is sorted back in call order, which puts s ahead of the sends queued since (see
+// endDrainLocked). When x can no longer take sends, s fails as if x were gone.
+func (d *dispatcher) requeueLocked(s *pendingSend, x *segState) []completion {
+	if d.closed || x.terminal != nil || x.retiring || d.segs[x.seg.id] != x || !d.isActiveLocked(x.seg.id) {
+		err := x.retireErr
+		if err == nil {
+			err = errSegmentNotActive
+		}
+		return d.failLocked(s, x, err)
+	}
+	s.state, s.seg = sendQueued, x
+	x.queue = append(x.queue, s)
+	x.inFlight++
+	if !x.working {
+		x.working = true
+		go d.work(x)
+	}
+	return nil
 }
 
 // failLocked handles the failure err of s on x, which no longer tracks s. A terminal segment fails
@@ -862,6 +925,11 @@ func (d *dispatcher) ensureCreationLocked(x *segState, kind creationKind) *creat
 // a segment, as with WaitForExclusive, it holds no segment with a larger id, so two producers
 // cannot each hold a segment that the other waits for.
 //
+// With WaitForExclusive, a creation that may wait first releases the segments with a larger id that
+// the producer holds (see releaseFromLocked), as when a segment with a smaller id lost its producer:
+// they are acquired again after it. The reconnections of the segment producers keep the order too
+// (see accessLost).
+//
 // To keep that so when a creation fails, a segment is never acquired while one with a smaller id
 // lacks its producer (see missingLocked): the creations of the larger ids that are queued then fail
 // as well, in a way that can be retried, and when one of them is queued again, the producer of the
@@ -905,6 +973,11 @@ func (d *dispatcher) acquire() {
 			q = queuedCreation{x: m, c: c}
 		default:
 			d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
+		}
+		if d.cfg.accessMode == ProducerAccessModeWaitForExclusive && q.c.kind != createProbe {
+			// The creation may wait for exclusive access: it must not hold a segment with a larger id
+			// meanwhile.
+			d.releaseFromLocked(q.x.seg.id + 1)
 		}
 		d.mu.Unlock()
 		d.runCreation(q.x, q.c)
@@ -988,7 +1061,12 @@ func (d *dispatcher) creationMode(kind creationKind) ProducerAccessMode {
 // segment terminal, and any other probe failure leaves the segment waiting for a new layout. A
 // probe that succeeds releases the parked sends onto the new producer.
 func (d *dispatcher) runCreation(x *segState, c *creation) {
-	sender, err := d.create(d.createCtx, x.seg, d.creationMode(c.kind))
+	mode := d.creationMode(c.kind)
+	var lost func()
+	if mode == ProducerAccessModeWaitForExclusive {
+		lost = func() { d.accessLost(x, c) }
+	}
+	sender, err := d.create(d.createCtx, x.seg, mode, lost)
 	d.mu.Lock()
 	if x.creation == c {
 		x.creation = nil
@@ -1005,7 +1083,7 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		case terminal && te.Category == CategoryProducerBusy && d.cfg.exclusive():
 			out = d.fenceLocked(te)
 		case !current:
-		case c.kind == createProbe && x.retiring:
+		case (c.kind == createProbe || c.kind == createReacquire) && x.retiring:
 			if terminal {
 				out = d.terminateLocked(x, te)
 			}
@@ -1019,15 +1097,20 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		c.err, discard = errProducerClosed, sender
 	case x.terminal != nil:
 		c.err, discard = x.terminal, sender
-	case !current || !d.isActiveLocked(x.seg.id) || (x.retiring && c.kind != createProbe):
+	case !current || !d.isActiveLocked(x.seg.id) || (x.retiring && c.kind != createProbe && c.kind != createReacquire):
 		c.err, discard = errSegmentNotActive, sender
 	default:
 		ctx, cancel := context.WithCancel(context.Background())
 		x.sender = &senderHandle{sender: sender, ctx: ctx, cancel: cancel, idle: make(chan struct{}),
-			inFlight: make(map[*pendingSend]struct{}), abandoned: make(map[*pendingSend]struct{})}
+			inFlight: make(map[*pendingSend]struct{}), abandoned: make(map[*pendingSend]struct{}), origin: c}
 		x.createBackoff, x.createErr = nil, nil
 		if x.retiring {
 			d.scheduleReleaseLocked()
+		}
+		if c.lost {
+			// The producer reported that it must wait for exclusive access again before it was
+			// installed (see accessLost).
+			d.releaseFromLocked(x.seg.id)
 		}
 	}
 	closed := d.closed
@@ -1037,10 +1120,82 @@ func (d *dispatcher) runCreation(x *segState, c *creation) {
 		discard.Close()
 	}
 	deliver(out)
-	if err != nil && c.kind == createEager && !closed {
+	if err != nil && (c.kind == createEager || c.kind == createReacquire) && !closed {
 		d.log.WithError(err).WithField("segmentTopic", x.seg.attachTopic).
 			Warn("Failed to create the producer of a new segment")
 	}
+}
+
+// accessLost handles the report of the producer of x that c created, with WaitForExclusive: it
+// reconnected and must wait for exclusive access to x again, as when another producer was granted x
+// while it was disconnected. That wait would break the order of acquisition, since the producer
+// would wait for x while it holds the segments with larger ids, and would hold x if it got it while
+// waiting for a segment with a smaller id. So that producer is withdrawn: the producer releases x
+// and the segments with larger ids that it holds, and acquires them again in ascending id (see
+// releaseFromLocked). A report that comes before the producer is installed is handled once
+// runCreation installs it; a report of a producer that is gone already is ignored. It never
+// blocks, since it runs on the reconnection goroutine of the producer.
+func (d *dispatcher) accessLost(x *segState, c *creation) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.fenced != nil || d.segs[x.seg.id] != x {
+		return
+	}
+	if x.creation == c {
+		c.lost = true
+		return
+	}
+	if h := x.sender; h != nil && h.origin == c {
+		d.log.WithField("segmentID", x.seg.id).Warn("The producer of a segment must wait for exclusive access " +
+			"again: releasing the segments from it up, to acquire them again in ascending segment id")
+		d.releaseFromLocked(x.seg.id)
+	}
+}
+
+// releaseFromLocked releases the segments with an id of at least from that the producer holds, so
+// that a WaitForExclusive producer never waits for a segment while it holds one with a larger id.
+// Their producers are closed, which releases the segments on the broker, and withdraws a producer
+// that waits for exclusive access; and they are created again, in ascending id, after the
+// creations of the segments with smaller ids (see acquire). Meanwhile, the sends of those segments
+// wait: those queued stay queued, those that a closed producer does not complete are queued again,
+// in call order, and none is handed off until the closed producers have answered or returned all
+// their sends. Each send waits for at most its send timeout.
+func (d *dispatcher) releaseFromLocked(from int64) {
+	var released []*segState
+	for _, x := range d.segs {
+		if x.seg.id < from || x.sender == nil {
+			continue
+		}
+		x.sender.released = true
+		x.draining++
+		d.dropSenderLocked(x, errSegmentReleased)
+		released = append(released, x)
+	}
+	if len(released) == 0 {
+		return
+	}
+	ids := make([]int64, 0, len(released))
+	for _, x := range released {
+		ids = append(ids, x.seg.id)
+		if x.terminal == nil && d.isActiveLocked(x.seg.id) {
+			d.ensureCreationLocked(x, createReacquire)
+		}
+	}
+	slices.Sort(ids)
+	d.log.WithField("segmentIDs", ids).Info("Released segments, to acquire them again in ascending segment id")
+}
+
+// endDrainLocked records that a released producer of x has answered or returned all its sends. Once
+// none is left, the queue of x is sorted back in call order, which puts the sends that the released
+// producers returned ahead of those queued since, and keeps the order of each key, and the worker
+// of x may hand it off again.
+func (d *dispatcher) endDrainLocked(x *segState) {
+	x.draining--
+	if x.draining > 0 {
+		return
+	}
+	slices.SortStableFunc(x.queue, func(a, b *pendingSend) int { return cmp.Compare(a.order, b.order) })
+	notify(x.kick)
 }
 
 // dropSenderLocked drops the producer of x, if any, and closes it on a goroutine of its own.
@@ -1115,7 +1270,14 @@ func (d *dispatcher) closeSender(x *segState, h *senderHandle) {
 		delete(h.inFlight, s)
 		x.inFlight--
 		s.state, s.handle = sendIdle, nil
-		out = append(out, d.failLocked(s, x, h.dropErr)...)
+		if h.released {
+			out = append(out, d.requeueLocked(s, x)...)
+		} else {
+			out = append(out, d.failLocked(s, x, h.dropErr)...)
+		}
+	}
+	if h.released {
+		d.endDrainLocked(x)
 	}
 	abandoned := h.abandoned
 	h.abandoned = nil
@@ -1571,6 +1733,12 @@ func isProducerClosed(err error) bool {
 		v4, ok := e.(*pulsar.Error)
 		return ok && (v4.Result() == pulsar.ProducerClosed || v4.Result() == pulsar.AlreadyClosedError)
 	})
+}
+
+// isReleaseFailure reports whether err is how a segment producer fails a send when it is closed to
+// release its segment (see releaseFromLocked): the producer is closed, or the handoff was ended.
+func isReleaseFailure(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, pulsar.ErrContextExpired) || isProducerClosed(err)
 }
 
 // terminalError returns err as a *Error when it says that the segment is unusable for this
