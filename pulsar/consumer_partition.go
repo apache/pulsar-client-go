@@ -245,6 +245,8 @@ type partitionConsumer struct {
 	incomingMessages       uAtomic.Int32
 	reconnectCount         uAtomic.Int32
 
+	unregisterMemoryTrigger func()
+
 	eventsCh        chan interface{}
 	connectedCh     chan struct{}
 	connectClosedCh chan *connectionClosed
@@ -501,7 +503,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	}
 	if pc.options.autoReceiverQueueSize {
 		pc.currentQueueSize.Store(initialReceiverQueueSize)
-		pc.client.memLimit.RegisterTrigger(pc.shrinkReceiverQueueSize)
+		pc.unregisterMemoryTrigger = pc.client.memLimit.RegisterTrigger(pc.shrinkReceiverQueueSize)
 	} else {
 		pc.currentQueueSize.Store(int32(pc.options.receiverQueueSize))
 	}
@@ -550,6 +552,9 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	err := pc.grabConn("")
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to create consumer")
+		if pc.unregisterMemoryTrigger != nil {
+			pc.unregisterMemoryTrigger()
+		}
 		pc.nackTracker.Close()
 		pc.ackGroupingTracker.close()
 		pc.chunkedMsgCtxMap.Close()
@@ -1156,6 +1161,9 @@ func (pc *partitionConsumer) Close() {
 // closeAndWait stops the consumer's timers and goroutines and waits for the events loop to exit.
 // unsubscribed skips closing the consumer on the broker, which already removed it.
 func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
+	if pc.unregisterMemoryTrigger != nil {
+		pc.unregisterMemoryTrigger()
+	}
 	pc.cancelFunc()
 
 	// flush all pending ACK requests and terminate the timer goroutine

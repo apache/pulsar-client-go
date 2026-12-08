@@ -32,6 +32,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -878,7 +879,8 @@ type grabConnSpyRPCClient struct {
 	handlerRegisteredDuringRPC atomic.Bool
 
 	// subscribeErr, when set, makes the subscribe RPC return this error.
-	subscribeErr error
+	subscribeErr   error
+	unsubscribeErr error
 
 	// duringSubscribe, when set, is called inside the subscribe RPC to
 	// simulate broker frames arriving while the RPC is in flight.
@@ -904,7 +906,7 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,
 		r.closeSentOnCnx.Store(true)
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
-		return &internal.RPCResult{}, nil
+		return &internal.RPCResult{}, r.unsubscribeErr
 	case pb.BaseCommand_SUBSCRIBE:
 		// handled below
 	default:
@@ -1150,4 +1152,69 @@ func TestInternalAckWithTxnFailsFastOnClosedConsumerConnection(t *testing.T) {
 	assert.Zero(t, txn.opsCount.Load())
 	assert.Equal(t, int32(TxnError), txn.state.Load())
 	<-req.doneCh
+}
+
+func (r *grabConnSpyRPCClient) NewConsumerID() uint64      { return 1 }
+func (m *grabConnMockPool) GenerateRoundRobinIndex() int32 { return 0 }
+
+// Track real controller registrations through the actual constructor and cleanup paths.
+type trackingMemoryLimitController struct {
+	internal.MemoryLimitController
+	registrations atomic.Int32
+}
+
+func (m *trackingMemoryLimitController) RegisterTrigger(trigger func()) func() {
+	m.registrations.Add(1)
+	unregister := m.MemoryLimitController.RegisterTrigger(trigger)
+	return sync.OnceFunc(func() {
+		unregister()
+		m.registrations.Add(-1)
+	})
+}
+
+func TestPartitionConsumerUnregistersMemoryTrigger(t *testing.T) {
+	for _, operation := range []string{"close", "unsubscribe", "failed unsubscribe", "failed subscribe", "fixed queue"} {
+		t.Run(operation, func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			c := newGrabConnTestConsumer(cnx, rpc).client
+			memLimit := &trackingMemoryLimitController{
+				MemoryLimitController: internal.NewMemoryLimitController(100, 0.95),
+			}
+			c.memLimit = memLimit
+			if operation == "failed subscribe" {
+				rpc.subscribeErr = fmt.Errorf("subscribe failed")
+			}
+			opts := &partitionConsumerOpts{
+				topic: "persistent://public/default/test", subscription: "sub",
+				autoReceiverQueueSize: operation != "fixed queue", receiverQueueSize: 10,
+				nackRedeliveryDelay: time.Second,
+			}
+			pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), nil, newTestMetrics(), false)
+			if operation == "failed subscribe" {
+				require.Error(t, err)
+				assert.Zero(t, memLimit.registrations.Load())
+				return
+			}
+			require.NoError(t, err)
+			defer pc.Close()
+			if operation == "fixed queue" {
+				assert.Zero(t, memLimit.registrations.Load())
+			} else {
+				assert.Equal(t, int32(1), memLimit.registrations.Load())
+			}
+			switch operation {
+			case "unsubscribe":
+				require.NoError(t, pc.unsubscribe(false))
+			case "failed unsubscribe":
+				rpc.unsubscribeErr = fmt.Errorf("unsubscribe failed")
+				require.Error(t, pc.unsubscribe(false))
+				assert.Equal(t, int32(1), memLimit.registrations.Load(), "a still-open consumer needs its trigger")
+				pc.Close()
+			default:
+				pc.Close()
+			}
+			assert.Zero(t, memLimit.registrations.Load(), "closed consumers must not remain registered")
+		})
+	}
 }
