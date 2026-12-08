@@ -933,8 +933,9 @@ func (d *dispatcher) ensureCreationLocked(x *segState, kind creationKind) *creat
 // To keep that so when a creation fails, a segment is never acquired while one with a smaller id
 // lacks its producer (see missingLocked): the creations of the larger ids that are queued then fail
 // as well, in a way that can be retried, and when one of them is queued again, the producer of the
-// smaller id is created first. A creation whose turn comes after the dispatcher closed, or once its
-// segment is no longer active or usable, fails without creating anything.
+// smaller id is created first. A probe, which never waits, is exempt. A creation whose turn comes
+// after the dispatcher closed, or once its segment is no longer active or usable, fails without
+// creating anything.
 func (d *dispatcher) acquire() {
 	for {
 		d.mu.Lock()
@@ -959,7 +960,15 @@ func (d *dispatcher) acquire() {
 		case d.segs[q.x.seg.id] != q.x || !d.isActiveLocked(q.x.seg.id):
 			err = errSegmentNotActive
 		}
-		switch m := d.missingBelowLocked(q.x.seg.id); {
+		// A probe asks for plain exclusive access and never waits, so it is not ordered: the parked
+		// sends of its segment can move to the producer it creates, whatever the segments with smaller
+		// ids lack.
+		probe := q.c.kind == createProbe
+		var m *segState
+		if !probe {
+			m = d.missingBelowLocked(q.x.seg.id)
+		}
+		switch {
 		case err != nil:
 			d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
 			d.failCreationLocked(q, err)
@@ -974,7 +983,7 @@ func (d *dispatcher) acquire() {
 		default:
 			d.acquireQueue = slices.Delete(d.acquireQueue, next, next+1)
 		}
-		if d.cfg.accessMode == ProducerAccessModeWaitForExclusive && q.c.kind != createProbe {
+		if d.cfg.accessMode == ProducerAccessModeWaitForExclusive && !probe {
 			// The creation may wait for exclusive access: it must not hold a segment with a larger id
 			// meanwhile.
 			d.releaseFromLocked(q.x.seg.id + 1)
@@ -982,7 +991,7 @@ func (d *dispatcher) acquire() {
 		d.mu.Unlock()
 		d.runCreation(q.x, q.c)
 		d.mu.Lock()
-		if d.missingLocked(q.x) {
+		if !probe && d.missingLocked(q.x) {
 			d.failQueuedAboveLocked(q.x.seg.id, q.c.err)
 		}
 		d.mu.Unlock()

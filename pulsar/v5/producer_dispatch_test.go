@@ -2077,6 +2077,60 @@ func TestFailQueuedAboveKeepsTheCauseOutOfTheCreationError(t *testing.T) {
 	assert.Empty(t, d.acquireQueue)
 }
 
+// TestDispatcherProbeIsNotOrderedBehindMissingLowerSegment covers the probe of a retiring segment
+// while a segment with a smaller id lacks its producer. A probe asks for plain exclusive access and
+// never waits, so it does not create the missing segment first, nor fail because that creation
+// fails: it creates the producer of its segment, and the parked send moves to it.
+func TestDispatcherProbeIsNotOrderedBehindMissingLowerSegment(t *testing.T) {
+	timeout := newError(CategoryTimeout, "the creation of the producer timed out", nil)
+	fs := newFakeSenders()
+	// Segment 1 is created once, and then never again.
+	fs.failNext[1] = append([]error{nil}, slices.Repeat([]error{timeout}, 10000)...)
+	created := make(map[int64]int)
+	fs.configure = func(f *fakeSender) {
+		// The first producer of each segment finds that v4 closed it.
+		created[f.seg.id]++
+		if created[f.seg.id] == 1 {
+			f.failErr = pulsar.ErrProducerClosed
+		}
+	}
+	var expireParked atomic.Bool
+	cfg := waitForExclusiveConfig()
+	cfg.maxAttempts = 2
+	cfg.retryDelay = func(check int) time.Duration {
+		if check == 1 || expireParked.Load() {
+			return time.Millisecond
+		}
+		return time.Hour
+	}
+	d := newTestDispatcher(t, fs, cfg, twoSegmentLayout())
+	require.NoError(t, d.attach(context.Background()))
+	rec := newRecorder(t)
+	low, high := lowAndHighKeys(t)
+
+	// Segment 1 retires, its probe fails, and its parked send fails at the second check: it is left
+	// without a producer.
+	expireParked.Store(true)
+	d.submit(context.Background(), rec.send(low, low+"-1"))
+	require.Error(t, rec.wait(1)[0].err)
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.missingLocked(d.segs[1])
+	}, 5*time.Second, time.Millisecond, "segment 1 lacks its producer")
+	creations1 := fs.creationCount(1)
+
+	// Segment 2 retires: its parked send waits for the probe, which the second check does not end.
+	expireParked.Store(false)
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	res := rec.wait(1)[0]
+	require.NoError(t, res.err, "the parked send moves to the producer that the probe created")
+	assert.Equal(t, int64(2), res.segment)
+	assert.Equal(t, []ProducerAccessMode{ProducerAccessModeWaitForExclusive, ProducerAccessModeExclusive},
+		fs.creationModes(2), "the probe asks for plain exclusive access")
+	assert.Equal(t, creations1, fs.creationCount(1), "the probe does not create segment 1 first")
+}
+
 // TestDispatcherCloseEndsAttachWaitingForExclusiveAccess covers a producer that is closed, as by
 // its client, while NewProducer waits for exclusive access: the wait ends at once, and attach
 // reports that the producer is closed.
