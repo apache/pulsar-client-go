@@ -120,9 +120,10 @@ func TestHTTPLookupRequestTargetsOfV4Topics(t *testing.T) {
 			partitions: "/admin/v2/persistent/public/default/q%3Fx%23y/partitions?checkAllowAutoCreation=true",
 		},
 		{
-			topic:      "persistent://public/default/ünï-话题",
-			lookup:     "/lookup/v2/topic/persistent/public/default/%C3%BCn%C3%AF-%E8%AF%9D%E9%A2%98",
-			partitions: "/admin/v2/persistent/public/default/%C3%BCn%C3%AF-%E8%AF%9D%E9%A2%98/partitions?checkAllowAutoCreation=true",
+			topic:  "persistent://public/default/ünï-话题",
+			lookup: "/lookup/v2/topic/persistent/public/default/%C3%BCn%C3%AF-%E8%AF%9D%E9%A2%98",
+			partitions: "/admin/v2/persistent/public/default/%C3%BCn%C3%AF-%E8%AF%9D%E9%A2%98/partitions" +
+				"?checkAllowAutoCreation=true",
 		},
 		{
 			topic:      "persistent://public/my-cluster/default/legacy",

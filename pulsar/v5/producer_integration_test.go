@@ -515,7 +515,8 @@ type sequencedMessage struct {
 
 // sendInOneFlush sends msgs with SendAsync, then flushes the producer, so that the messages of a
 // bucket of a segment go in one batch, and returns the id of each message by value.
-func sendInOneFlush(ctx context.Context, t *testing.T, p *Producer[string], msgs ...sequencedMessage) map[string]MessageID {
+func sendInOneFlush(ctx context.Context, t *testing.T, p *Producer[string],
+	msgs ...sequencedMessage) map[string]MessageID {
 	t.Helper()
 	var mu sync.Mutex
 	ids := make(map[string]MessageID, len(msgs))
