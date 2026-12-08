@@ -983,7 +983,7 @@ func (d *dispatcher) acquire() {
 		d.runCreation(q.x, q.c)
 		d.mu.Lock()
 		if d.missingLocked(q.x) {
-			d.failQueuedAboveLocked(q.x.seg.id)
+			d.failQueuedAboveLocked(q.x.seg.id, q.c.err)
 		}
 		d.mu.Unlock()
 	}
@@ -1016,15 +1016,19 @@ func (d *dispatcher) missingBelowLocked(id int64) *segState {
 }
 
 // failQueuedAboveLocked fails the queued creations of the segments with an id larger than id,
-// whose producer is missing (see missingLocked), in a way that can be retried: a send waiting for
-// one of them retries it after a backoff.
-func (d *dispatcher) failQueuedAboveLocked(id int64) {
-	err := newError(CategoryUnknown,
-		fmt.Sprintf("waiting for the producer of segment %d, which has a smaller id, to be created", id), nil)
+// whose producer is missing (see missingLocked) because its creation failed with cause, in a way
+// that can be retried: a send waiting for one of them retries it after a backoff. The creations
+// fail with an error that has no cause, so that it can never look like a segment that is gone; the
+// same error, wrapping cause, is recorded as the last creation failure of each of their segments,
+// which the creation backoff logs, and which the timeout of a send that waits for it names.
+func (d *dispatcher) failQueuedAboveLocked(id int64, cause error) {
+	msg := fmt.Sprintf("waiting for the producer of segment %d, which has a smaller id, to be created", id)
+	err, withCause := newError(CategoryUnknown, msg, nil), newError(CategoryUnknown, msg, cause)
 	d.acquireQueue = slices.DeleteFunc(d.acquireQueue, func(q queuedCreation) bool {
 		if q.x.seg.id <= id {
 			return false
 		}
+		q.x.createErr = withCause
 		d.failCreationLocked(q, err)
 		return true
 	})

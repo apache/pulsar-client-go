@@ -2016,6 +2016,67 @@ func TestDispatcherExclusiveAttachReportsFirstFailure(t *testing.T) {
 	assert.Zero(t, fs.creationCount(5), "segment 5 is not created while segment 3 lacks its producer")
 }
 
+// TestDispatcherExclusiveTimeoutNamesTheMissingLowerSegment covers a send that waits behind a
+// segment with a smaller id whose producer cannot be created: the producer of its own segment is
+// not created meanwhile, and the timeout error of the send names that failure, which the creation
+// backoff of its segment also logs.
+func TestDispatcherExclusiveTimeoutNamesTheMissingLowerSegment(t *testing.T) {
+	denied := newError(CategoryAuthorization, "not authorized to produce on segment 2", nil)
+	fs := newFakeSenders()
+	fs.failNext[2] = slices.Repeat([]error{denied}, 10000)
+	cfg := testDispatcherConfig()
+	cfg.accessMode = ProducerAccessModeExclusive
+	cfg.sendTimeout = 300 * time.Millisecond
+	d := newTestDispatcher(t, fs, cfg, dispatchLayout(1, dispatchSegment(1, 0, 0xffff)))
+	require.NoError(t, d.attach(context.Background()))
+	// Segment 1 splits into 2 and 3, and the producer of 2 cannot be created.
+	d.applyLayout(dispatchLayout(2, dispatchSegment(2, 0, 0x7fff), dispatchSegment(3, 0x8000, 0xffff)))
+	rec := newRecorder(t)
+	_, high := lowAndHighKeys(t)
+
+	d.submit(context.Background(), rec.send(high, high+"-1"))
+	var createErr error
+	assert.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if x := d.segs[3]; x != nil {
+			createErr = x.createErr
+		}
+		return createErr != nil
+	}, 200*time.Millisecond, time.Millisecond, "the creation backoff of segment 3 has an error to log")
+	assert.ErrorContains(t, createErr, "segment 2")
+	assert.ErrorContains(t, createErr, denied.Error())
+
+	err := rec.wait(1)[0].err
+	assert.ErrorIs(t, err, ErrTimeout)
+	assert.ErrorContains(t, err, "waiting for the producer of segment 2")
+	assert.ErrorContains(t, err, denied.Error(), "the timeout names why the producer of segment 2 is missing")
+	assert.Zero(t, fs.creationCount(3), "segment 3 is not created while segment 2 lacks its producer")
+}
+
+// TestFailQueuedAboveKeepsTheCauseOutOfTheCreationError covers a creation that fails because the
+// producer of a segment with a smaller id could not be created, as when that segment was sealed: the
+// creation's error stays one that is retried after a backoff, and never looks like a segment that is
+// gone, while the segment records the cause for the logs and the timeout of its sends.
+func TestFailQueuedAboveKeepsTheCauseOutOfTheCreationError(t *testing.T) {
+	d := newDispatcher(&segmentRouter{}, newFakeSenders().create, waitForExclusiveConfig())
+	x := &segState{seg: dispatchSegment(3, 0, 0xffff), kick: make(chan struct{}, 1)}
+	c := &creation{kind: createForSends, ready: make(chan struct{})}
+	x.creation = c
+	d.acquireQueue = []queuedCreation{{x: x, c: c}}
+	gone := errors.Join(pulsar.ErrTopicTerminated, errors.New("the segment is sealed"))
+
+	d.mu.Lock()
+	d.failQueuedAboveLocked(2, gone)
+	d.mu.Unlock()
+	<-c.ready
+	assert.True(t, isRetriableCreationError(c.err), "a send that waits for the creation retries it after a backoff")
+	assert.False(t, isSegmentGone(c.err))
+	assert.ErrorIs(t, x.createErr, pulsar.ErrTopicTerminated, "the segment records the cause")
+	assert.Nil(t, x.creation)
+	assert.Empty(t, d.acquireQueue)
+}
+
 // TestDispatcherCloseEndsAttachWaitingForExclusiveAccess covers a producer that is closed, as by
 // its client, while NewProducer waits for exclusive access: the wait ends at once, and attach
 // reports that the producer is closed.
