@@ -611,9 +611,10 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 // retrying, instead of permanently fencing the producer. This only applies to
 // WaitForExclusive producers rejected because the topic epoch has already
 // moved forward: on the next attempt the broker either grants the ownership
-// back with a new epoch or queues the producer behind the current owner.
+// back with a new epoch or queues the producer behind the current owner. The
+// access mode is the one the producer requests (see producerAccessModeFor).
 func (p *partitionProducer) canRecoverFromFenced(errMsg string) bool {
-	return p.options.ProducerAccessMode == ProducerAccessModeWaitForExclusive &&
+	return producerAccessModeFor(p.options) == pb.ProducerAccessMode_WaitForExclusive &&
 		p.topicEpoch != nil &&
 		strings.Contains(errMsg, errMsgTopicEpochMoved)
 }
