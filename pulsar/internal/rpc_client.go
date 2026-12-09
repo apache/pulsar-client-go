@@ -70,9 +70,17 @@ type RPCClient interface {
 	Request(logicalAddr *url.URL, physicalAddr *url.URL, requestID uint64,
 		cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error)
 
-	RequestOnCnxNoWait(cnx Connection, cmdType pb.BaseCommand_Type, message proto.Message) error
+	// RequestOnCnxNoWait does not apply a client-side timeout: it returns
+	// context.Cause(ctx) when ctx is cancelled.
+	RequestOnCnxNoWait(ctx context.Context, cnx Connection, cmdType pb.BaseCommand_Type, message proto.Message) error
 
-	RequestOnCnx(cnx Connection, requestID uint64, cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error)
+	// RequestOnCnx derives a client-side timeout from ctx with c.requestTimeout.
+	// Caller cancellation or a shorter caller deadline returns context.Cause(ctx);
+	// an expired client-side timeout returns ErrRequestTimeOut. A ProducerReady=false
+	// response disables the client-side timeout, leaving only caller cancellation
+	// able to interrupt the wait.
+	RequestOnCnx(ctx context.Context, cnx Connection, requestID uint64,
+		cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error)
 
 	LookupService(URL string) (LookupService, error)
 }
@@ -177,44 +185,116 @@ func (c *rpcClient) RequestWithCnxKeySuffix(logicalAddr *url.URL, physicalAddr *
 		return nil, err
 	}
 
-	return c.RequestOnCnx(cnx, requestID, cmdType, message)
+	return c.RequestOnCnx(context.Background(), cnx, requestID, cmdType, message)
 }
 
-func (c *rpcClient) RequestOnCnx(cnx Connection, requestID uint64, cmdType pb.BaseCommand_Type,
-	message proto.Message) (*RPCResult, error) {
+// RequestOnCnx derives a client-side timeout from ctx with c.requestTimeout.
+// Caller cancellation or a shorter caller deadline returns context.Cause(ctx);
+// an expired client-side timeout while the caller ctx is still active returns
+// ErrRequestTimeOut. A ProducerReady=false response disables the client-side
+// timeout, leaving only caller cancellation able to interrupt the wait.
+func (c *rpcClient) RequestOnCnx(ctx context.Context, cnx Connection, requestID uint64,
+	cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	c.metrics.RPCRequestCount.Inc()
 
 	ch := make(chan result, 1)
+	done := make(chan struct{})
+	closeDone := sync.OnceFunc(func() {
+		close(done)
+	})
+	defer closeDone()
 
-	cnx.SendRequest(requestID, baseCommand(cmdType, message), func(response *pb.BaseCommand, err error) {
-		ch <- result{&RPCResult{
+	requestCtx, cancelTimeout := context.WithTimeout(ctx, c.requestTimeout)
+	defer cancelTimeout()
+	timeoutCh := requestCtx.Done()
+
+	resolveCancelErr := func() error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return ErrRequestTimeOut
+	}
+
+	cleanupPending := func(err error) {
+		// Close done before CloseRequest so its synchronous callback cannot block
+		// if ch already holds an unread ProducerReady=false notification.
+		closeDone()
+		cnx.CloseRequest(requestID, err)
+	}
+
+	cnx.SendRequest(requestCtx, requestID, baseCommand(cmdType, message), func(response *pb.BaseCommand, err error) {
+		select {
+		case ch <- result{&RPCResult{
 			Cnx:      cnx,
 			Response: response,
-		}, err}
+		}, err}:
+		case <-done:
+		}
 	})
 
-	timeoutCh := time.After(c.requestTimeout)
+	// Handle a synchronous response/error from SendRequest before entering the
+	// wait loop so an un-enqueued context cancellation or timeout returns
+	// directly without needlessly calling CloseRequest (which would record the id
+	// in cancelledReqs).
+	select {
+	case res := <-ch:
+		if res.error != nil {
+			if errors.Is(res.error, context.DeadlineExceeded) && ctx.Err() == nil {
+				return nil, ErrRequestTimeOut
+			}
+			return res.RPCResult, res.error
+		}
+		if res.Response != nil && *res.RPCResult.Response.Type == pb.BaseCommand_PRODUCER_SUCCESS &&
+			!res.RPCResult.Response.ProducerSuccess.GetProducerReady() {
+			cancelTimeout()
+			timeoutCh = nil
+		} else {
+			return res.RPCResult, nil
+		}
+	default:
+	}
+
 	for {
 		select {
 		case res := <-ch:
+			if res.error != nil && errors.Is(res.error, context.DeadlineExceeded) && ctx.Err() == nil {
+				return nil, ErrRequestTimeOut
+			}
 			// Ignoring producer not ready response.
 			// Continue to wait for the producer to create successfully
 			if res.error == nil && res.Response != nil && *res.RPCResult.Response.Type == pb.BaseCommand_PRODUCER_SUCCESS {
 				if !res.RPCResult.Response.ProducerSuccess.GetProducerReady() {
+					cancelTimeout()
 					timeoutCh = nil
 					break
 				}
 			}
 			return res.RPCResult, res.error
+		case <-ctx.Done():
+			err := context.Cause(ctx)
+			cleanupPending(err)
+			return nil, err
 		case <-timeoutCh:
-			return nil, ErrRequestTimeOut
+			err := resolveCancelErr()
+			cleanupPending(err)
+			return nil, err
 		}
 	}
 }
 
-func (c *rpcClient) RequestOnCnxNoWait(cnx Connection, cmdType pb.BaseCommand_Type, message proto.Message) error {
+// RequestOnCnxNoWait does not apply a client-side timeout: it returns
+// context.Cause(ctx) when ctx is cancelled.
+func (c *rpcClient) RequestOnCnxNoWait(
+	ctx context.Context, cnx Connection, cmdType pb.BaseCommand_Type, message proto.Message,
+) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	c.metrics.RPCRequestCount.Inc()
-	return cnx.SendRequestNoWait(baseCommand(cmdType, message))
+	return cnx.SendRequestNoWait(ctx, baseCommand(cmdType, message))
 }
 
 func (c *rpcClient) NewRequestID() uint64 {

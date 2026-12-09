@@ -357,13 +357,13 @@ func (p *partitionProducer) grabCnx(assignedBrokerURL string) error {
 		p.log.WithError(err).Errorf("Failed to register listener: {%d}", p.producerID)
 	}
 
-	res, err := p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
+	res, err := p.client.rpcClient.RequestOnCnx(context.Background(), cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
 	if err != nil {
 		p._getConn().UnregisterListener(p.producerID)
 		p.log.WithError(err).Error("Failed to create producer at send PRODUCER request")
 		if errors.Is(err, internal.ErrRequestTimeOut) {
 			id := p.client.rpcClient.NewRequestID()
-			_, _ = p.client.rpcClient.RequestOnCnx(cnx, id, pb.BaseCommand_CLOSE_PRODUCER,
+			_, _ = p.client.rpcClient.RequestOnCnx(context.Background(), cnx, id, pb.BaseCommand_CLOSE_PRODUCER,
 				&pb.CommandCloseProducer{
 					ProducerId: &p.producerID,
 					RequestId:  &id,
@@ -485,7 +485,8 @@ func (p *partitionProducer) getOrCreateSchema(schemaInfo *SchemaInfo) (schemaVer
 		Topic:     proto.String(p.topic),
 		Schema:    pbSchema,
 	}
-	res, err := p.client.rpcClient.RequestOnCnx(p._getConn(), id, pb.BaseCommand_GET_OR_CREATE_SCHEMA, req)
+	res, err := p.client.rpcClient.RequestOnCnx(
+		context.Background(), p._getConn(), id, pb.BaseCommand_GET_OR_CREATE_SCHEMA, req)
 	if err != nil {
 		return
 	}
@@ -1671,10 +1672,11 @@ func (p *partitionProducer) startClosing() bool {
 // finishClose runs once the event loop no longer touches the producer state.
 func (p *partitionProducer) finishClose(reason error) {
 	id := p.client.rpcClient.NewRequestID()
-	_, err := p.client.rpcClient.RequestOnCnx(p._getConn(), id, pb.BaseCommand_CLOSE_PRODUCER, &pb.CommandCloseProducer{
-		ProducerId: &p.producerID,
-		RequestId:  &id,
-	})
+	_, err := p.client.rpcClient.RequestOnCnx(
+		context.Background(), p._getConn(), id, pb.BaseCommand_CLOSE_PRODUCER, &pb.CommandCloseProducer{
+			ProducerId: &p.producerID,
+			RequestId:  &id,
+		})
 
 	if err != nil {
 		p.log.WithError(err).Warn("Failed to close producer")

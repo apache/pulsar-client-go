@@ -891,12 +891,12 @@ type grabConnSpyRPCClient struct {
 
 func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 
-func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ internal.Connection, _ pb.BaseCommand_Type,
-	_ proto.Message) error {
+func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
+	_ pb.BaseCommand_Type, _ proto.Message) error {
 	return nil
 }
 
-func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,
+func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64,
 	cmdType pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
 
 	switch cmdType {

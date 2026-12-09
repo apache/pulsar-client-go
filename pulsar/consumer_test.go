@@ -6651,7 +6651,7 @@ func (r *partitionExpansionRaceRPCClient) NewConsumerID() uint64 {
 }
 
 func (r *partitionExpansionRaceRPCClient) RequestOnCnxNoWait(
-	_ internal.Connection, cmdType pb.BaseCommand_Type, msg proto.Message,
+	_ context.Context, _ internal.Connection, cmdType pb.BaseCommand_Type, msg proto.Message,
 ) error {
 	if cmdType == pb.BaseCommand_FLOW {
 		flow := msg.(*pb.CommandFlow)
@@ -6663,7 +6663,7 @@ func (r *partitionExpansionRaceRPCClient) RequestOnCnxNoWait(
 }
 
 func (r *partitionExpansionRaceRPCClient) RequestOnCnx(
-	_ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
+	_ context.Context, _ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
 ) (*internal.RPCResult, error) {
 	switch cmdType {
 	case pb.BaseCommand_SUBSCRIBE:
@@ -6727,12 +6727,12 @@ func (r *blockingSubscribeRPCClient) NewConsumerID() uint64 {
 }
 
 func (r *blockingSubscribeRPCClient) RequestOnCnxNoWait(
-	_ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message) error {
+	_ context.Context, _ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message) error {
 	return nil
 }
 
 func (r *blockingSubscribeRPCClient) RequestOnCnx(
-	_ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+	_ context.Context, _ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
 ) (*internal.RPCResult, error) {
 	switch cmdType {
 	case pb.BaseCommand_SUBSCRIBE:
