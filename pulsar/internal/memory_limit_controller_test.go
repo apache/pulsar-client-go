@@ -21,6 +21,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -232,4 +233,83 @@ func awaitCh(ch chan int) bool {
 	case <-time.After(100 * time.Millisecond):
 		return false
 	}
+}
+
+func TestTriggerRegistrationConcurrentWithThresholdCrossing(t *testing.T) {
+	mlc := NewMemoryLimitController(100, 0.95).(*memoryLimitController)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	for worker := 0; worker < 2; worker++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				unregister := mlc.RegisterTrigger(func() {})
+				unregister()
+			}
+		}()
+	}
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			mlc.ForceReserveMemory(95)
+			mlc.ReleaseMemory(95)
+		}
+	}()
+	wg.Wait()
+	assert.Empty(t, *mlc.triggers.Load())
+}
+
+func TestUnregisterTrigger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mlc := NewMemoryLimitController(100, 0.95).(*memoryLimitController)
+		calls := 0
+		unregister := mlc.RegisterTrigger(func() { calls++ })
+		otherCalls := 0
+		unregisterOther := mlc.RegisterTrigger(func() { otherCalls++ })
+		defer unregisterOther()
+		mlc.ForceReserveMemory(95)
+		synctest.Wait()
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, 1, otherCalls)
+
+		unregister()
+		unregister()
+		assert.Len(t, *mlc.triggers.Load(), 1, "removed callbacks must not be retained")
+		mlc.ReleaseMemory(95)
+		mlc.ForceReserveMemory(95)
+		synctest.Wait()
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, 2, otherCalls)
+		unregisterOther()
+		assert.Empty(t, *mlc.triggers.Load())
+	})
+}
+
+func TestUnregisterRunningTrigger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mlc := NewMemoryLimitController(100, 0.95)
+		finish := make(chan struct{})
+		calls := 0
+		unregister := mlc.RegisterTrigger(func() { calls++; <-finish })
+		mlc.ForceReserveMemory(95)
+		synctest.Wait()
+		unregister() // Must not wait for a callback already in progress.
+		mlc.ReleaseMemory(95)
+		mlc.ForceReserveMemory(95)
+		synctest.Wait()
+		assert.Equal(t, 1, calls)
+		close(finish)
+		synctest.Wait()
+	})
+}
+
+func TestTriggerCanUnregisterItself(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mlc := NewMemoryLimitController(100, 0.95).(*memoryLimitController)
+		var unregister func()
+		unregister = mlc.RegisterTrigger(func() { unregister() })
+		mlc.ForceReserveMemory(95)
+		synctest.Wait()
+		assert.Empty(t, *mlc.triggers.Load())
+	})
 }
