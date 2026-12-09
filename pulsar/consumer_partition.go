@@ -1443,6 +1443,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				},
 			}
 			if pc.options.autoReceiverQueueSize {
+				pc.client.memLimit.ForceReserveMemory(int64(messages[0].size()))
 				pc.incomingMessages.Inc()
 				pc.markScaleIfNeed()
 			}
