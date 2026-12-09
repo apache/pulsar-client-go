@@ -142,6 +142,19 @@ func TestProducerAccessModeForSegment(t *testing.T) {
 	assert.Equal(t, toProtoProducerAccessMode(ProducerAccessModeExclusive), producerAccessModeFor(o))
 }
 
+// TestOnlySegmentProducerRecoversFromSendError covers which producers reconnect on their own after
+// a send error the connection does not handle, rather than have the connection close: a segment
+// producer does, and a v4 producer keeps closing the connection.
+func TestOnlySegmentProducerRecoversFromSendError(t *testing.T) {
+	var _ internal.SendErrorRecoverer = (*partitionProducer)(nil)
+
+	p := &partitionProducer{options: &ProducerOptions{segment: &v5bridge.SegmentProducerOptions{}}}
+	assert.True(t, p.RecoversFromSendError(), "a segment producer")
+
+	p = &partitionProducer{options: &ProducerOptions{}}
+	assert.False(t, p.RecoversFromSendError(), "a v4 producer")
+}
+
 func TestInitialSequenceIDGenerator(t *testing.T) {
 	id := int64(100)
 	g := initialSequenceIDGenerator(&ProducerOptions{segment: &v5bridge.SegmentProducerOptions{InitialSequenceID: &id}})

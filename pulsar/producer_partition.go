@@ -2424,6 +2424,17 @@ func (c *chunkRecorder) setLastChunkID(msgID *messageID) {
 	c.chunkedMsgID.messageID = msgID
 }
 
+// RecoversFromSendError reports whether a send error that the connection does not otherwise handle
+// makes only this producer reconnect, rather than close the connection (see
+// internal.SendErrorRecoverer). A segment producer does: when a segment is sealed, the writes in
+// flight to it can fail with a PersistenceError, and closing the connection would lose the receipts
+// of the messages that the producers of the other segments have in flight, which the V5 producer
+// would then send again to their successors once those segments are sealed too. A v4 producer
+// closes the connection, as before.
+func (p *partitionProducer) RecoversFromSendError() bool {
+	return p.options.segment != nil
+}
+
 func producerAccessModeFor(o *ProducerOptions) pb.ProducerAccessMode {
 	if o.segment != nil {
 		return o.segment.AccessMode

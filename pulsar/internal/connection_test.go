@@ -356,6 +356,131 @@ func (h *recordingConsumerHandler) ReachedEndOfTopic() {
 	h.reachedEndOfTopic.Add(1)
 }
 
+// recordingListener is a producer registered on a connection. It records how often the connection
+// told it that it was closed, and whether it recovers from send errors on its own.
+type recordingListener struct {
+	recovers bool
+	closed   atomic.Int32
+}
+
+func (l *recordingListener) ReceivedSendReceipt(_ *pb.CommandSendReceipt) {}
+
+func (l *recordingListener) ConnectionClosed(_ *pb.CommandCloseProducer) { l.closed.Add(1) }
+
+func (l *recordingListener) SetRedirectedClusterURI(_ string) {}
+
+func (l *recordingListener) RecoversFromSendError() bool { return l.recovers }
+
+func persistenceError(producerID uint64) *pb.BaseCommand {
+	return &pb.BaseCommand{
+		Type: pb.BaseCommand_SEND_ERROR.Enum(),
+		SendError: &pb.CommandSendError{
+			ProducerId: proto.Uint64(producerID),
+			SequenceId: proto.Uint64(1),
+			Error:      pb.ServerError_PersistenceError.Enum(),
+			Message:    proto.String("fenced"),
+		},
+	}
+}
+
+// A send error that the connection does not handle, such as the PersistenceError a write gets
+// while its topic is sealed, makes a producer that recovers on its own reconnect: the connection
+// unregisters it and tells it, and stays open for the other producers on it, which may have
+// messages in flight whose receipts would be lost with the connection.
+func TestSendErrorReconnectsOnlyARecoveringProducer(t *testing.T) {
+	c := newTestConnection()
+	defer c.Close()
+
+	failing, other := &recordingListener{recovers: true}, &recordingListener{recovers: true}
+	require.NoError(t, c.RegisterListener(1, failing))
+	require.NoError(t, c.RegisterListener(2, other))
+
+	c.receivedCommand(persistenceError(1), nil)
+
+	assert.False(t, c.closed(), "the connection stays open")
+	assert.Equal(t, int32(1), failing.closed.Load(), "the producer that got the error reconnects")
+	assert.Equal(t, int32(0), other.closed.Load(), "the other producer is not disturbed")
+	c.mu.RLock()
+	_, registered := c.listeners[1]
+	c.mu.RUnlock()
+	assert.False(t, registered, "the producer that got the error is unregistered until it reconnects")
+
+	// The other writes it had in flight fail too while it reconnects.
+	c.receivedCommand(persistenceError(1), nil)
+	assert.False(t, c.closed(), "the connection stays open")
+	assert.Equal(t, int32(1), failing.closed.Load(), "the producer is reconnecting already")
+
+	// Once it is connected again, a send error makes it reconnect again.
+	require.NoError(t, c.RegisterListener(1, failing))
+	c.receivedCommand(persistenceError(1), nil)
+	assert.False(t, c.closed(), "the connection stays open")
+	assert.Equal(t, int32(2), failing.closed.Load(), "the producer reconnects again")
+}
+
+func closeProducer(producerID uint64) *pb.BaseCommand {
+	return &pb.BaseCommand{
+		Type:          pb.BaseCommand_CLOSE_PRODUCER.Enum(),
+		CloseProducer: &pb.CommandCloseProducer{ProducerId: proto.Uint64(producerID), RequestId: proto.Uint64(1)},
+	}
+}
+
+// When the broker seals a segment, it closes the producer of the segment, and the writes that the
+// producer had in flight can then fail with a PersistenceError: the connection already unregistered
+// the producer, which is reconnecting. The send errors are dropped, and the connection stays open.
+func TestSendErrorAfterCloseProducerOfRecoveringProducer(t *testing.T) {
+	c := newTestConnection()
+	defer c.Close()
+
+	l := &recordingListener{recovers: true}
+	require.NoError(t, c.RegisterListener(7, l))
+
+	c.receivedCommand(closeProducer(7), nil)
+	c.receivedCommand(persistenceError(7), nil)
+
+	assert.False(t, c.closed(), "the connection stays open")
+	assert.Equal(t, int32(1), l.closed.Load(), "the producer reconnects once, for the CLOSE_PRODUCER")
+}
+
+// A send error that the connection does not handle still closes the connection when the producer
+// that got it does not recover on its own, as a v4 producer, or is not registered.
+func TestSendErrorClosesConnectionOtherwise(t *testing.T) {
+	for name, tc := range map[string]struct {
+		listener ConnectionListener
+		setup    func(c *connection)
+	}{
+		// Wrapped, it has only the methods of ConnectionListener, as a v4 producer of another kind.
+		"a producer without SendErrorRecoverer": {listener: struct{ ConnectionListener }{&recordingListener{recovers: true}}},
+		"a producer that does not recover":      {listener: &recordingListener{recovers: false}},
+		"a producer not on the connection":      {},
+		"a producer that does not recover, closed by the broker": {
+			listener: &recordingListener{recovers: false},
+			setup:    func(c *connection) { c.receivedCommand(closeProducer(1), nil) },
+		},
+		"a recovering producer that closed": {
+			listener: &recordingListener{recovers: true},
+			setup: func(c *connection) {
+				c.receivedCommand(closeProducer(1), nil)
+				c.UnregisterListener(1)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newTestConnection()
+			defer c.Close()
+			if tc.listener != nil {
+				require.NoError(t, c.RegisterListener(1, tc.listener))
+			}
+			if tc.setup != nil {
+				tc.setup(c)
+			}
+
+			c.receivedCommand(persistenceError(1), nil)
+
+			assert.True(t, c.closed(), "the connection closes")
+		})
+	}
+}
+
 // The broker sends REACHED_END_OF_TOPIC once a consumer has consumed every message
 // of a terminated topic. It is a notification, not a protocol error, so the
 // connection must stay open and the consumer must be told about it.
