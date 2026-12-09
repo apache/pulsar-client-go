@@ -49,15 +49,51 @@ func TestBackoff_NextExponentialBackoff(t *testing.T) {
 func TestBackoff_NextMaxValue(t *testing.T) {
 	backoff := NewDefaultBackoff()
 	var delay time.Duration
-	for delay < maxBackoff {
+	for delay < defaultMaxBackoff {
 		delay = backoff.Next()
 	}
 
 	cappedDelay := backoff.Next()
-	assert.GreaterOrEqual(t, int64(cappedDelay), int64(maxBackoff))
+	assert.GreaterOrEqual(t, int64(cappedDelay), int64(defaultMaxBackoff))
 	assert.Equal(t, true, backoff.IsMaxBackoffReached())
 	// max value is 60 seconds + 20% jitter = 72 seconds
 	assert.LessOrEqual(t, int64(cappedDelay), int64(72*time.Second))
 	backoff.Reset()
 	assert.Equal(t, false, backoff.IsMaxBackoffReached())
+}
+
+func TestBackoff_MaxBackoffCap(t *testing.T) {
+	backoff := NewDefaultBackoffWithInitialAndMaxBackOff(100*time.Millisecond, 2*time.Second)
+	// the delay doubles from 100ms to 1.6s before the cap
+	for i := 0; i < 5; i++ {
+		assert.Equal(t, false, backoff.IsMaxBackoffReached())
+		backoff.Next()
+	}
+	for i := 0; i < 3; i++ {
+		delay := backoff.Next()
+		// the cap holds the delay at 2s, plus at most 20% jitter
+		assert.GreaterOrEqual(t, int64(delay), int64(2*time.Second))
+		assert.LessOrEqual(t, int64(delay), int64(2400*time.Millisecond))
+		assert.Equal(t, true, backoff.IsMaxBackoffReached())
+	}
+}
+
+func TestBackoff_MaxBackoffBelowMinIsRaisedToMin(t *testing.T) {
+	backoff := NewDefaultBackoffWithInitialAndMaxBackOff(100*time.Millisecond, 10*time.Millisecond)
+	for i := 0; i < 3; i++ {
+		delay := backoff.Next()
+		assert.GreaterOrEqual(t, int64(delay), int64(100*time.Millisecond))
+		assert.LessOrEqual(t, int64(delay), int64(120*time.Millisecond))
+	}
+	assert.Equal(t, true, backoff.IsMaxBackoffReached())
+}
+
+func TestBackoff_ZeroMaxBackoffKeepsDefault(t *testing.T) {
+	backoff := NewDefaultBackoffWithInitialAndMaxBackOff(100*time.Millisecond, 0)
+	for !backoff.IsMaxBackoffReached() {
+		backoff.Next()
+	}
+	delay := backoff.Next()
+	assert.GreaterOrEqual(t, int64(delay), int64(defaultMaxBackoff))
+	assert.LessOrEqual(t, int64(delay), int64(72*time.Second))
 }
