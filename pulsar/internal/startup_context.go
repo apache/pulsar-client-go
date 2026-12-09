@@ -32,7 +32,7 @@ import (
 // Results are buffered so cancellation never leaves a sender waiting for its caller.
 func awaitStartup[T any](ctx context.Context, call func() (T, error)) (T, error) {
 	var zero T
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return zero, err
 	}
 	type outcome struct {
@@ -46,9 +46,9 @@ func awaitStartup[T any](ctx context.Context, call func() (T, error)) (T, error)
 	}()
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		return zero, context.Cause(ctx)
 	case out := <-done:
-		if err := ctx.Err(); err != nil {
+		if err := context.Cause(ctx); err != nil {
 			return zero, err
 		}
 		return out.value, out.err
@@ -83,15 +83,18 @@ type startupRPCClient struct {
 	ctx context.Context
 }
 
-func (c *startupRPCClient) RequestOnCnx(cnx Connection, id uint64,
+func (c *startupRPCClient) RequestOnCnx(ctx context.Context, cnx Connection, id uint64,
 	kind pb.BaseCommand_Type, message proto.Message) (*RPCResult, error) {
-	value, err := awaitStartup(c.ctx, func() (*RPCResult, error) {
-		return c.RPCClient.RequestOnCnx(cnx, id, kind, message)
-	})
-	if c.ctx.Err() != nil {
-		cnx.CloseRequest(id, c.ctx.Err())
+	requestCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := context.AfterFunc(c.ctx, func() { cancel(context.Cause(c.ctx)) })
+	defer stop()
+	if err := context.Cause(c.ctx); err != nil {
+		cancel(err)
 	}
-	return value, err
+	return awaitStartup(requestCtx, func() (*RPCResult, error) {
+		return c.RPCClient.RequestOnCnx(requestCtx, cnx, id, kind, message)
+	})
 }
 
 func (c *startupRPCClient) RequestWithCnxKeySuffix(logical, physical *url.URL, key int32,
@@ -106,7 +109,7 @@ func (c *startupRPCClient) RequestWithCnxKeySuffix(logical, physical *url.URL, k
 	if err != nil {
 		return nil, err
 	}
-	return c.RequestOnCnx(cnx, id, kind, message)
+	return c.RequestOnCnx(c.ctx, cnx, id, kind, message)
 }
 
 func (c *startupRPCClient) Request(logical, physical *url.URL, id uint64,

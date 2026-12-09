@@ -1086,15 +1086,15 @@ func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 
 func (r *grabConnSpyRPCClient) NewConsumerID() uint64 { return 1 }
 
-func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(cnx internal.Connection, kind pb.BaseCommand_Type,
-	_ proto.Message) error {
+func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ context.Context, cnx internal.Connection,
+	kind pb.BaseCommand_Type, _ proto.Message) error {
 	if kind == pb.BaseCommand_CLOSE_CONSUMER && cnx == r.cnx {
 		r.closeSentOnCnx.Store(true)
 	}
 	return nil
 }
 
-func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,
+func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64,
 	cmdType pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
 
 	switch cmdType {

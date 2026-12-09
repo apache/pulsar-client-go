@@ -108,6 +108,16 @@ type ClientOptions struct {
 	// operation will be marked as failed
 	OperationTimeout time.Duration
 
+	// Cap the delay between the retries of a request the client may send to any
+	// broker of the service URL, such as a topic lookup, a schema fetch or
+	// partitioned-topic metadata, within OperationTimeout. The delay doubles from
+	// 100ms and stays at this value at most, plus up to 20% jitter. Zero keeps the
+	// default of 60s, with which a lookup that starts while a broker is away can
+	// sleep through the moment its topic gets a new owner. Any other value below
+	// 100ms is rejected. Reconnects of a producer or consumer are paced by their
+	// own BackOffPolicyFunc.
+	RequestRetryMaxBackoff time.Duration
+
 	// Configure the ping send and check interval, default to 30 seconds.
 	//
 	// The client sends PING every KeepAliveInterval and considers the connection stale if no data

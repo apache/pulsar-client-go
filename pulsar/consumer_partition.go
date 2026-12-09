@@ -786,7 +786,7 @@ func (pc *partitionConsumer) internalAckWithTxn(req *ackWithTxnRequest) {
 		req.err = errAckConsumerClosed
 		return
 	}
-	_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, cmdAck)
+	_, err := pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, reqID, pb.BaseCommand_ACK, cmdAck)
 	pc.inflightAck.Store(nil)
 	if err != nil {
 		pc.log.WithError(err).Error("Ack with response error")
@@ -810,7 +810,8 @@ func (pc *partitionConsumer) internalUnsubscribe(unsub *unsubscribeRequest) {
 		ConsumerId: proto.Uint64(pc.consumerID),
 		Force:      proto.Bool(unsub.force),
 	}
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_UNSUBSCRIBE, cmdUnsubscribe)
+	_, err := pc.client.rpcClient.RequestOnCnx(
+		context.Background(), pc._getConn(), requestID, pb.BaseCommand_UNSUBSCRIBE, cmdUnsubscribe)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to unsubscribe consumer")
 		unsub.err = err
@@ -890,7 +891,7 @@ func (pc *partitionConsumer) requestGetLastMessageID() (*pb.CommandGetLastMessag
 		RequestId:  proto.Uint64(requestID),
 		ConsumerId: proto.Uint64(pc.consumerID),
 	}
-	res, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID,
+	res, err := pc.client.rpcClient.RequestOnCnx(context.Background(), pc._getConn(), requestID,
 		pb.BaseCommand_GET_LAST_MESSAGE_ID, cmdGetLastMessageID)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to get last message id")
@@ -1169,7 +1170,7 @@ func (pc *partitionConsumer) internalRedeliver(req *redeliveryRequest) {
 		}
 	}
 
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(),
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(),
 		pb.BaseCommand_REDELIVER_UNACKNOWLEDGED_MESSAGES, &pb.CommandRedeliverUnacknowledgedMessages{
 			ConsumerId: proto.Uint64(pc.consumerID),
 			MessageIds: msgIDDataList,
@@ -1284,7 +1285,7 @@ func (pc *partitionConsumer) requestSeekWithoutClear(msgID *messageID) error {
 		MessageId:  id,
 	}
 
-	_, err = pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
+	_, err = pc.client.rpcClient.RequestOnCnx(context.Background(), pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to reset to message id")
 		return err
@@ -1325,7 +1326,8 @@ func (pc *partitionConsumer) internalSeekByTime(seek *seekByTimeRequest) {
 		MessagePublishTime: proto.Uint64(uint64(seek.publishTime.UnixNano() / int64(time.Millisecond))),
 	}
 
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
+	_, err := pc.client.rpcClient.RequestOnCnx(
+		context.Background(), pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to reset to message publish time")
 		seek.err = err
@@ -1381,7 +1383,7 @@ func (pc *partitionConsumer) internalAck(req *ackRequest) {
 			req.err = errAckConsumerClosed
 			return
 		}
-		_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, cmdAck)
+		_, err := pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, reqID, pb.BaseCommand_ACK, cmdAck)
 		pc.inflightAck.Store(nil)
 		if err != nil {
 			pc.log.WithError(err).Error("Ack with response error")
@@ -1390,7 +1392,7 @@ func (pc *partitionConsumer) internalAck(req *ackRequest) {
 		return
 	}
 
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(), pb.BaseCommand_ACK, cmdAck)
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(), pb.BaseCommand_ACK, cmdAck)
 	if err != nil {
 		pc.log.Error("Connection was closed when request ack cmd")
 		req.err = err
@@ -1408,7 +1410,7 @@ func (pc *partitionConsumer) internalAckList(request *ackListRequest) {
 			request.errCh <- errAckConsumerClosed
 			return
 		}
-		_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, &pb.CommandAck{
+		_, err := pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, reqID, pb.BaseCommand_ACK, &pb.CommandAck{
 			AckType:    pb.CommandAck_Individual.Enum(),
 			ConsumerId: proto.Uint64(pc.consumerID),
 			MessageId:  request.msgIDs,
@@ -1418,7 +1420,7 @@ func (pc *partitionConsumer) internalAckList(request *ackListRequest) {
 		request.errCh <- err
 		return
 	}
-	pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(), pb.BaseCommand_ACK, &pb.CommandAck{
+	pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(), pb.BaseCommand_ACK, &pb.CommandAck{
 		AckType:    pb.CommandAck_Individual.Enum(),
 		ConsumerId: proto.Uint64(pc.consumerID),
 		MessageId:  request.msgIDs,
@@ -2047,7 +2049,7 @@ func (pc *partitionConsumer) internalFlow(permits uint32) error {
 		ConsumerId:     proto.Uint64(pc.consumerID),
 		MessagePermits: proto.Uint32(permits),
 	}
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(), pb.BaseCommand_FLOW, cmdFlow)
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(), pb.BaseCommand_FLOW, cmdFlow)
 	if err != nil {
 		pc.log.Error("Connection was closed when request flow cmd")
 		return err
@@ -2341,7 +2343,8 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 		ConsumerId: proto.Uint64(pc.consumerID),
 		RequestId:  proto.Uint64(requestID),
 	}
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+	_, err := pc.client.rpcClient.RequestOnCnx(
+		context.Background(), pc._getConn(), requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
 	if err != nil {
 		pc.log.WithError(err).Warn("Failed to close consumer")
 	} else {
@@ -2600,7 +2603,7 @@ func (pc *partitionConsumer) grabConnWithContext(ctx context.Context, assignedBr
 		return err
 	}
 
-	res, err := rpc.RequestOnCnx(cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
+	res, err := rpc.RequestOnCnx(context.Background(), cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
 	if err != nil {
 		cnx.DeleteConsumeHandler(pc.consumerID)
 		pc.restoreClosedAckConns(closedAckConns)
@@ -2614,10 +2617,12 @@ func (pc *partitionConsumer) grabConnWithContext(ctx context.Context, assignedBr
 			}
 			if ctx != nil {
 				go func() {
-					_ = pc.client.rpcClient.RequestOnCnxNoWait(cnx, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+					_ = pc.client.rpcClient.RequestOnCnxNoWait(
+						context.Background(), cnx, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
 				}()
 			} else {
-				_, _ = pc.client.rpcClient.RequestOnCnx(cnx, requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+				_, _ = pc.client.rpcClient.RequestOnCnx(
+					context.Background(), cnx, requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
 			}
 		}
 		return err
@@ -2824,7 +2829,7 @@ func (pc *partitionConsumer) discardCorruptedMessage(msgID *pb.MessageIdData,
 		"validationError": validationError,
 	}).Error("Discarding corrupted message")
 
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(),
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(),
 		pb.BaseCommand_ACK, &pb.CommandAck{
 			ConsumerId:      proto.Uint64(pc.consumerID),
 			MessageId:       []*pb.MessageIdData{msgID},

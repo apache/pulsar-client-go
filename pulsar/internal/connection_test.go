@@ -165,6 +165,7 @@ func assertConnectionClosed(t *testing.T, c *connection) {
 	callbackCh := make(chan error, 1)
 
 	c.SendRequest(
+		context.Background(),
 		999,
 		&pb.BaseCommand{},
 		func(_ *pb.BaseCommand, err error) {
@@ -179,7 +180,7 @@ func assertConnectionClosed(t *testing.T, c *connection) {
 		t.Fatal("SendRequest callback was not invoked")
 	}
 
-	assert.Error(t, c.SendRequestNoWait(&pb.BaseCommand{}))
+	assert.Error(t, c.SendRequestNoWait(context.Background(), &pb.BaseCommand{}))
 
 	released := make(chan struct{}, 1)
 

@@ -37,7 +37,7 @@ import (
 )
 
 func TestRPCClientStartupCancelsPendingRequest(t *testing.T) {
-	for _, phase := range []string{"subscribe", "lookup", "redirect"} {
+	for _, phase := range []string{"subscribe", "lookup", "redirect", "request context"} {
 		t.Run(phase, func(t *testing.T) {
 			cnx := &startupTestConnection{cancelled: make(chan uint64, 1)}
 			var requests atomic.Int32
@@ -58,13 +58,17 @@ func TestRPCClientStartupCancelsPendingRequest(t *testing.T) {
 			}
 			metrics := NewMetricsProvider(1, nil, prometheus.NewRegistry())
 			rpc, err := NewRPCClient("pulsar://localhost:6650", &startupTestPool{cnx: cnx},
-				time.Hour, log.DefaultNopLogger(), metrics, "", nil, auth.NewAuthDisabled(), nil)
+				time.Hour, log.DefaultNopLogger(), metrics, "", nil, auth.NewAuthDisabled(), nil, 0)
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
-			bounded := RPCClientWithContext(ctx, rpc)
-			if phase == "subscribe" {
-				_, err = bounded.RequestOnCnx(cnx, rpc.NewRequestID(), pb.BaseCommand_SUBSCRIBE, &pb.CommandSubscribe{})
+			startupCtx := ctx
+			if phase == "request context" {
+				startupCtx = context.Background()
+			}
+			bounded := RPCClientWithContext(startupCtx, rpc)
+			if phase == "subscribe" || phase == "request context" {
+				_, err = bounded.RequestOnCnx(ctx, cnx, rpc.NewRequestID(), pb.BaseCommand_SUBSCRIBE, &pb.CommandSubscribe{})
 			} else {
 				var lookup LookupService
 				lookup, err = bounded.LookupService("")
@@ -112,7 +116,7 @@ func TestRPCClientStartupCancelsHTTPLookup(t *testing.T) {
 			defer close(release)
 			metrics := NewMetricsProvider(1, nil, prometheus.NewRegistry())
 			rpc, err := NewRPCClient(server.URL, nil, tt.requestTimeout, log.DefaultNopLogger(),
-				metrics, "", nil, auth.NewAuthDisabled(), nil)
+				metrics, "", nil, auth.NewAuthDisabled(), nil, 0)
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(context.Background(), tt.operationTimeout)
 			defer cancel()
@@ -151,7 +155,8 @@ type startupTestConnection struct {
 	send      func(uint64, *pb.BaseCommand, func(*pb.BaseCommand, error))
 }
 
-func (c *startupTestConnection) SendRequest(id uint64, command *pb.BaseCommand, callback func(*pb.BaseCommand, error)) {
+func (c *startupTestConnection) SendRequest(_ context.Context, id uint64, command *pb.BaseCommand,
+	callback func(*pb.BaseCommand, error)) {
 	c.send(id, command, callback)
 }
 
