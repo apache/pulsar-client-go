@@ -2163,6 +2163,270 @@ func TestConsumerDirectToProxyMigrationHandoffUsesAssigningConnProxyMode(t *test
 	assert.Equal(t, greenProxiedB, pc._getConn())
 }
 
+func TestProducerDirectToProxyMigrationHandoffUsesAssigningConnProxyMode(t *testing.T) {
+	greenProxyURL, _ := url.Parse("pulsar://green-proxy:6650")
+	greenBrokerAURL, _ := url.Parse("pulsar://green-broker-a:6650")
+
+	// Start on a direct (non-proxied) blue connection, then migrate to a proxied green cluster.
+	blueDirectCnx := newMigrationMockConn("blue-direct")
+	blueDirectCnx.proxied = false
+	greenProxiedA := newMigrationMockConn("green-proxied-a")
+	greenProxiedB := newMigrationMockConn("green-proxied-b")
+
+	greenLookup := &trackingAssignedLookup{
+		proxyURL:   greenProxyURL,
+		lookupAddr: greenBrokerAURL,
+	}
+	var calls atomic.Int32
+	rpc := &migrationMockRPCClient{
+		lookups: map[string]internal.LookupService{
+			"pulsar://green-proxy:6650": greenLookup,
+		},
+		onRequest: func(
+			ctx context.Context, cnx internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+		) (*internal.RPCResult, error) {
+			require.Equal(t, pb.BaseCommand_PRODUCER, cmdType)
+			if calls.Add(1) == 1 {
+				// While the PRODUCER request to green-broker-a (via green-proxy) is in
+				// flight, green-broker-a closes and assigns green-broker-b. The retry
+				// must still dial green-broker-b via green-proxy even though the
+				// pre-migration connection was direct.
+				mc := cnx.(*migrationMockConn)
+				go func() {
+					mc.mu.Lock()
+					l := mc.listener
+					mc.mu.Unlock()
+					l.ConnectionClosed(mc, &pb.CommandCloseProducer{
+						ProducerId:               proto.Uint64(1),
+						AssignedBrokerServiceUrl: proto.String("pulsar://green-broker-b:6650"),
+					})
+				}()
+				<-ctx.Done()
+				return nil, context.Cause(ctx)
+			}
+			return &internal.RPCResult{
+				Cnx: cnx,
+				Response: &pb.BaseCommand{
+					Type: pb.BaseCommand_PRODUCER_SUCCESS.Enum(),
+					ProducerSuccess: &pb.CommandProducerSuccess{
+						ProducerName: proto.String("handed-off-producer"),
+					},
+				},
+			}, nil
+		},
+	}
+
+	pool := &recordingDialPool{
+		byKey: map[dialRecord]internal.Connection{
+			{logicalHost: "green-broker-a:6650", physicalHost: "green-proxy:6650"}: greenProxiedA,
+			{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"}: greenProxiedB,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := &partitionProducer{
+		client: &client{
+			cnxPool:   pool,
+			rpcClient: rpc,
+			log:       log.DefaultNopLogger(),
+			metrics:   internal.NewMetricsProvider(0, map[string]string{}, prometheus.NewRegistry()),
+		},
+		topic:             "persistent://public/default/direct-to-proxy",
+		producerID:        1,
+		options:           &ProducerOptions{DisableBatching: true},
+		log:               log.DefaultNopLogger(),
+		connectClosedCh:   make(chan *connectionClosed, 1),
+		pendingQueue:      internal.NewBlockingQueue(10),
+		schemaCache:       newSchemaCache(),
+		metrics:           newTestMetrics(),
+		ctx:               ctx,
+		cancelFunc:        cancel,
+		backOffPolicyFunc: func() backoff.Policy { return &fixedBackoffPolicy{delay: 5 * time.Millisecond} },
+	}
+	p.setProducerState(producerReady)
+	p._setConn(blueDirectCnx)
+	p.SetRedirectedClusterURI("pulsar://green-proxy:6650")
+
+	p.reconnectToBroker(&connectionClosed{cnx: blueDirectCnx})
+
+	assert.Equal(t, []dialRecord{
+		{logicalHost: "green-broker-a:6650", physicalHost: "green-proxy:6650"},
+		{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"},
+	}, pool.getDials(),
+		"handoff retry must dial green-broker-b via green-proxy rather than using restored direct blue conn")
+	assert.Equal(t, greenProxiedB, p._getConn())
+}
+
+func TestConsumerEstablishedConnCloseHandoffUsesAssigningConnProxyMode(t *testing.T) {
+	greenProxyURL, _ := url.Parse("pulsar://green-proxy:6650")
+	greenBrokerAURL, _ := url.Parse("pulsar://green-broker-a:6650")
+	greenBrokerBURL, _ := url.Parse("pulsar://green-broker-b:6650")
+
+	greenProxiedA := newMigrationMockConn("green-proxied-a")
+	greenProxiedB := newMigrationMockConn("green-proxied-b")
+
+	greenLookup := &trackingAssignedLookup{
+		proxyURL:   greenProxyURL,
+		lookupAddr: greenBrokerAURL,
+	}
+	rpc := &migrationMockRPCClient{
+		lookups: map[string]internal.LookupService{
+			"pulsar://green-proxy:6650": greenLookup,
+		},
+		onRequest: func(
+			_ context.Context, cnx internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+		) (*internal.RPCResult, error) {
+			require.Equal(t, pb.BaseCommand_SUBSCRIBE, cmdType)
+			return &internal.RPCResult{
+				Cnx: cnx,
+				Response: &pb.BaseCommand{
+					Type: pb.BaseCommand_SUCCESS.Enum(),
+				},
+			}, nil
+		},
+	}
+
+	pool := &recordingDialPool{
+		byKey: map[dialRecord]internal.Connection{
+			{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"}: greenProxiedB,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pc := &partitionConsumer{
+		client: &client{
+			cnxPool:   pool,
+			rpcClient: rpc,
+			log:       log.DefaultNopLogger(),
+		},
+		topic:                "persistent://public/default/established-close",
+		consumerID:           1,
+		options:              &partitionConsumerOpts{subscription: "sub", subscriptionMode: Durable},
+		log:                  log.DefaultNopLogger(),
+		compressionProviders: sync.Map{},
+		connectedCh:          make(chan struct{}, 2),
+		connectClosedCh:      make(chan *connectionClosed, 1),
+		queueCh:              make(chan []*message, 1),
+		clearQueueCh:         make(chan func(id *trackingMessageID)),
+		metrics:              newTestMetrics(),
+		ctx:                  ctx,
+		cancelFunc:           cancel,
+		backoffPolicyFunc:    func() backoff.Policy { return &fixedBackoffPolicy{delay: 5 * time.Millisecond} },
+	}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case cb := <-pc.clearQueueCh:
+				cb(nil)
+			}
+		}
+	}()
+	pc.setConsumerState(consumerReady)
+	pc._setConn(greenProxiedA)
+	pc.SetRedirectedClusterURI("pulsar://green-proxy:6650")
+
+	// The broker closes an already-established proxied connection and assigns broker B.
+	pc.ConnectionClosed(greenProxiedA, &pb.CommandCloseConsumer{
+		ConsumerId:               proto.Uint64(1),
+		AssignedBrokerServiceUrl: proto.String(greenBrokerBURL.String()),
+	})
+	ev := <-pc.connectClosedCh
+	require.Equal(t, "pulsar://green-broker-b:6650", ev.assignedBrokerURL)
+
+	pc.reconnectToBroker(ev)
+
+	assert.Equal(t, []dialRecord{
+		{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"},
+	}, pool.getDials(), "established-close handoff must dial the assigned broker via the proxy")
+	assert.Equal(t, greenProxiedB, pc._getConn())
+}
+
+func TestProducerEstablishedConnCloseHandoffUsesAssigningConnProxyMode(t *testing.T) {
+	greenProxyURL, _ := url.Parse("pulsar://green-proxy:6650")
+	greenBrokerAURL, _ := url.Parse("pulsar://green-broker-a:6650")
+	greenBrokerBURL, _ := url.Parse("pulsar://green-broker-b:6650")
+
+	greenProxiedA := newMigrationMockConn("green-proxied-a")
+	greenProxiedB := newMigrationMockConn("green-proxied-b")
+
+	greenLookup := &trackingAssignedLookup{
+		proxyURL:   greenProxyURL,
+		lookupAddr: greenBrokerAURL,
+	}
+	rpc := &migrationMockRPCClient{
+		lookups: map[string]internal.LookupService{
+			"pulsar://green-proxy:6650": greenLookup,
+		},
+		onRequest: func(
+			_ context.Context, cnx internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+		) (*internal.RPCResult, error) {
+			require.Equal(t, pb.BaseCommand_PRODUCER, cmdType)
+			return &internal.RPCResult{
+				Cnx: cnx,
+				Response: &pb.BaseCommand{
+					Type: pb.BaseCommand_PRODUCER_SUCCESS.Enum(),
+					ProducerSuccess: &pb.CommandProducerSuccess{
+						ProducerName: proto.String("established-close-producer"),
+					},
+				},
+			}, nil
+		},
+	}
+
+	pool := &recordingDialPool{
+		byKey: map[dialRecord]internal.Connection{
+			{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"}: greenProxiedB,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := &partitionProducer{
+		client: &client{
+			cnxPool:   pool,
+			rpcClient: rpc,
+			log:       log.DefaultNopLogger(),
+			metrics:   internal.NewMetricsProvider(0, map[string]string{}, prometheus.NewRegistry()),
+		},
+		topic:             "persistent://public/default/established-close",
+		producerID:        1,
+		options:           &ProducerOptions{DisableBatching: true},
+		log:               log.DefaultNopLogger(),
+		connectClosedCh:   make(chan *connectionClosed, 1),
+		pendingQueue:      internal.NewBlockingQueue(10),
+		schemaCache:       newSchemaCache(),
+		metrics:           newTestMetrics(),
+		ctx:               ctx,
+		cancelFunc:        cancel,
+		backOffPolicyFunc: func() backoff.Policy { return &fixedBackoffPolicy{delay: 5 * time.Millisecond} },
+	}
+	p.setProducerState(producerReady)
+	p._setConn(greenProxiedA)
+	p.SetRedirectedClusterURI("pulsar://green-proxy:6650")
+
+	// The broker closes an already-established proxied connection and assigns broker B.
+	p.ConnectionClosed(greenProxiedA, &pb.CommandCloseProducer{
+		ProducerId:               proto.Uint64(1),
+		AssignedBrokerServiceUrl: proto.String(greenBrokerBURL.String()),
+	})
+	ev := <-p.connectClosedCh
+	require.Equal(t, "pulsar://green-broker-b:6650", ev.assignedBrokerURL)
+
+	p.reconnectToBroker(ev)
+
+	assert.Equal(t, []dialRecord{
+		{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"},
+	}, pool.getDials(), "established-close handoff must dial the assigned broker via the proxy")
+	assert.Equal(t, greenProxiedB, p._getConn())
+}
+
 type logicalHostMockPool struct {
 	internal.ConnectionPool
 	byLogicalHost map[string]internal.Connection
