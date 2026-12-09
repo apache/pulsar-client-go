@@ -23,7 +23,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"google.golang.org/protobuf/proto"
 )
@@ -133,7 +132,7 @@ func (c *startupRPCClient) RequestToHost(resolver *ServiceNameResolver, id uint6
 	ctx, cancel := context.WithTimeout(c.ctx, native.requestTimeout)
 	defer cancel()
 	bounded := &startupRPCClient{RPCClient: c.RPCClient, ctx: ctx}
-	bo := backoff.NewDefaultBackoffWithInitialBackOff(100 * time.Millisecond)
+	bo := native.newRetryBackoff()
 	return Retry(ctx, func() (*RPCResult, error) {
 		host, err := (*resolver).ResolveHost()
 		if err != nil {
