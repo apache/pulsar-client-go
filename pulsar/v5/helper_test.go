@@ -76,10 +76,33 @@ func newTestClient(t *testing.T) *Client {
 	return c
 }
 
-// newTopicName returns a unique scalable topic name in public/default.
+// testNamespace is the namespace of the integration tests' topics. It is not public/default,
+// whose policies the tests of other packages change while they share the broker: a
+// max_topics_per_namespace set there fails every creation of a segment
+// (https://github.com/apache/pulsar/issues/27934).
+const testNamespace = "public/v5-test"
+
+var testNamespaceCreated struct {
+	sync.Mutex
+	done bool
+}
+
+// ensureTestNamespace creates testNamespace once in the test binary.
+func ensureTestNamespace(t *testing.T) {
+	t.Helper()
+	testNamespaceCreated.Lock()
+	defer testNamespaceCreated.Unlock()
+	if !testNamespaceCreated.done {
+		ensureNamespace(t, testNamespace)
+		testNamespaceCreated.done = true
+	}
+}
+
+// newTopicName returns a unique scalable topic name in testNamespace, which it creates if needed.
 func newTopicName(t *testing.T, prefix string) string {
 	t.Helper()
-	return newTopicNameIn(t, "public/default", prefix)
+	ensureTestNamespace(t)
+	return newTopicNameIn(t, testNamespace, prefix)
 }
 
 // newTopicNameIn returns a unique scalable topic name in the namespace ns (tenant/namespace).
@@ -166,12 +189,12 @@ func adminRequest(t *testing.T, method, path string, body any) (int, []byte) {
 	return resp.StatusCode, data
 }
 
-// localName returns the escaped local name of topic, which must be a topic in public/default
-// whose name starts with scheme.
+// localName returns the escaped local name of topic, which must be a topic in testNamespace whose
+// name starts with scheme.
 func localName(t *testing.T, topic, scheme string) string {
 	t.Helper()
-	local, ok := strings.CutPrefix(topic, scheme+"public/default/")
-	require.True(t, ok, "%q is not a %s topic in public/default", topic, scheme)
+	local, ok := strings.CutPrefix(topic, scheme+testNamespace+"/")
+	require.True(t, ok, "%q is not a %s topic in %s", topic, scheme, testNamespace)
 	return url.PathEscape(local)
 }
 
@@ -293,10 +316,11 @@ func mergeSegments(t *testing.T, topic string, a, b int64) {
 	adminDo(t, http.MethodPost, path, nil, http.StatusNoContent)
 }
 
-// createPartitionedTopic creates a persistent:// topic in public/default with n partitions.
+// createPartitionedTopic creates a persistent:// topic in testNamespace with n partitions.
 func createPartitionedTopic(t *testing.T, persistentTopic string, n int) {
 	t.Helper()
-	path := fmt.Sprintf("/admin/v2/persistent/public/default/%s/partitions",
+	ensureTestNamespace(t)
+	path := fmt.Sprintf("/admin/v2/persistent/%s/%s/partitions", testNamespace,
 		localName(t, persistentTopic, "persistent://"))
 	adminDo(t, http.MethodPut, path, n, http.StatusNoContent)
 }
