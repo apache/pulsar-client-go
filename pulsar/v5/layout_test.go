@@ -75,6 +75,27 @@ func TestNewSegmentLayout(t *testing.T) {
 	assert.False(t, l.contains(3))
 }
 
+func TestSegmentLayoutParents(t *testing.T) {
+	split := seg(3, 0x0000, 0x7fff, pb.SegmentState_ACTIVE)
+	split.ParentIds = []uint64{1}
+	merged := seg(4, 0x8000, 0xffff, pb.SegmentState_ACTIVE)
+	merged.ParentIds = []uint64{1, 2}
+	dag := &pb.ScalableTopicDAG{Epoch: proto.Uint64(3), Segments: []*pb.SegmentInfoProto{
+		seg(1, 0x0000, 0xffff, pb.SegmentState_SEALED), seg(2, 0x0000, 0xffff, pb.SegmentState_SEALED), split, merged,
+	}}
+	l, err := newSegmentLayout("topic://public/default/orders", dag)
+	require.NoError(t, err)
+
+	require.Len(t, l.sealed, 2)
+	assert.Empty(t, l.sealed[0].parents)
+	assert.Empty(t, l.sealed[1].parents)
+	require.Len(t, l.active, 2)
+	assert.Equal(t, int64(3), l.active[0].id)
+	assert.Equal(t, []int64{1}, l.active[0].parents)
+	assert.Equal(t, int64(4), l.active[1].id)
+	assert.Equal(t, []int64{1, 2}, l.active[1].parents)
+}
+
 func TestNewSegmentLayoutLegacy(t *testing.T) {
 	s := seg(0, 0, 0xffff, pb.SegmentState_ACTIVE)
 	s.LegacyTopicName = proto.String("persistent://public/default/old-partition-0")

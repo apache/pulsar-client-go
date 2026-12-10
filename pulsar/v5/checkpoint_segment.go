@@ -18,6 +18,7 @@
 package pulsarv5
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -25,10 +26,21 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
 
-// run is the goroutine of sc. It resolves the position at which the segment starts, then moves the
+// readOutcome is why the reads of a reader of a segment stopped.
+type readOutcome int
+
+const (
+	readStopped readOutcome = iota // the segment's ctx ended, or the queue closed
+	readLost                       // the reader closed on its own
+	readDrained                    // the segment is sealed, and has been read to its end
+)
+
+// run is the goroutine of sc. It resolves the position at which the segment starts and, while sc
+// is held, waits until each parent of the segment has been read to its end. It then moves the
 // messages of the segment's reader to the queue, and opens the reader again, after a backoff,
-// whenever it closes on its own, until sc.ctx ends, the queue closes or the segment turns out not
-// to exist. It closes the reader it opened before it returns.
+// whenever it closes on its own, until sc.ctx ends, the queue closes, the segment turns out not to
+// exist, or the segment, sealed, has been read to its end. It closes the reader it opened before it
+// returns.
 func (c *CheckpointConsumer[T]) run(sc *checkpointSegment) {
 	defer c.tasks.Done()
 	start, ok := c.resolveStart(sc)
@@ -39,16 +51,20 @@ func (c *CheckpointConsumer[T]) run(sc *checkpointSegment) {
 	if sc.position == nil {
 		sc.position = start
 	}
+	held := sc.held
 	c.mu.Unlock()
 	sc.resume = start
+	if held && !c.awaitRelease(sc) {
+		return
+	}
 	for {
-		r, ok := c.openReader(sc)
+		r, readCtx, ok := c.openReader(sc)
 		if !ok {
 			return
 		}
-		lost := c.read(sc, r)
-		c.closeReader(sc, r)
-		if !lost || !sleepUnlessDone(sc, sc.backoff.next()) {
+		outcome := c.read(readCtx, sc, r)
+		c.closeReader(sc, r, outcome == readDrained)
+		if outcome != readLost || !sleepUnlessDone(sc, sc.backoff.next()) {
 			return
 		}
 	}
@@ -73,9 +89,25 @@ func (c *CheckpointConsumer[T]) resolveStart(sc *checkpointSegment) (pulsar.Mess
 	return start, ok
 }
 
+// awaitRelease makes sc ready, since start does not wait for a segment whose parents are still
+// being read, then waits until sc is released. It reports false if sc.ctx ends first.
+func (c *CheckpointConsumer[T]) awaitRelease(sc *checkpointSegment) bool {
+	if !isDone(sc.ready) {
+		close(sc.ready)
+	}
+	c.log.WithField("segmentID", sc.seg.id).Info("Holding a segment until its parents have been read to their end")
+	select {
+	case <-sc.release:
+		return true
+	case <-sc.ctx.Done():
+		return false
+	}
+}
+
 // openReader opens the reader of sc after sc.resume, retrying until it opens, and makes sc ready.
-// It reports false if the goroutine of sc must stop.
-func (c *CheckpointConsumer[T]) openReader(sc *checkpointSegment) (segmentReader, bool) {
+// It returns the reader and the context of its reads, which apply cancels once it seals the
+// segment. It reports false if the goroutine of sc must stop.
+func (c *CheckpointConsumer[T]) openReader(sc *checkpointSegment) (segmentReader, context.Context, bool) {
 	var r segmentReader
 	ok := c.retry(sc, "open the reader of a segment", func() error {
 		var err error
@@ -83,37 +115,80 @@ func (c *CheckpointConsumer[T]) openReader(sc *checkpointSegment) (segmentReader
 		return err
 	})
 	if !ok {
-		return nil, false
+		return nil, nil, false
+	}
+	if sc.ctx.Err() != nil {
+		// The segment left the target, or the consumer closed, while the reader opened.
+		r.Close()
+		return nil, nil, false
 	}
 	sc.backoff.reset()
+	readCtx, cancelRead := context.WithCancel(sc.ctx)
 	c.mu.Lock()
-	sc.reader = r
+	sc.reader, sc.cancelRead = r, cancelRead
 	c.mu.Unlock()
 	if !isDone(sc.ready) {
 		close(sc.ready)
 	}
 	c.log.WithFields(log.Fields{"segmentID": sc.seg.id, "start": sc.resume}).Info("Opened the reader of a segment")
-	return r, true
+	return r, readCtx, true
 }
 
-// read moves the messages of r, the reader of sc, to the queue. It reports true when r closed on
-// its own, as v4 does when it gives up reconnecting, and false once sc.ctx has ended or the queue
-// has closed.
-func (c *CheckpointConsumer[T]) read(sc *checkpointSegment, r segmentReader) bool {
+// read moves the messages of r, the reader of sc, to the queue, and reports why it stopped: r
+// closed on its own, as v4 does when it gives up reconnecting; sc.ctx ended or the queue closed; or
+// the segment, sealed, has been read to its end.
+//
+// While the segment is not sealed, r reads with readCtx, which apply cancels once it seals the
+// segment. Once the segment is sealed, as it may already be when r opens, each read first checks
+// whether the broker has told r that r reached the end of the segment, then whether r has a
+// message left. The segment has been read to its end once r reached the end and has no message
+// left. Without the end, a message may still come, as from a transaction that commits: r, with no
+// message left, waits for one for at most the probe interval, then checks again.
+func (c *CheckpointConsumer[T]) read(readCtx context.Context, sc *checkpointSegment, r segmentReader) readOutcome {
+	sealed := false
 	for {
-		m, err := r.Next(sc.ctx)
+		if !sealed && c.isSealed(sc) {
+			sealed = true
+			c.log.WithField("segmentID", sc.seg.id).Info("Reading a sealed segment to its end")
+		}
+		ctx, cancel := readCtx, context.CancelFunc(func() {})
+		if sealed {
+			// The end first: once r has it, a HasNext that reports no message left is final.
+			end := r.ReachedEndOfTopic()
+			has := r.HasNext()
+			switch {
+			case has:
+				ctx = sc.ctx
+			case end:
+				return readDrained
+			default:
+				ctx, cancel = context.WithTimeout(sc.ctx, c.probeInterval)
+			}
+		}
+		m, err := r.Next(ctx)
+		cancel()
 		if err != nil {
-			if sc.ctx.Err() != nil {
-				return false
+			switch {
+			case sc.ctx.Err() != nil:
+				return readStopped
+			case ctx.Err() != nil:
+				continue // apply sealed the segment, or the probe interval elapsed
 			}
 			c.log.WithError(err).WithField("segmentID", sc.seg.id).Warn("The reader of a segment closed, opening it again")
-			return true
+			return readLost
 		}
 		ok, err := c.queue.pushWith(sc.ctx, func() *Message[T] { return c.build(sc, m) })
 		if err != nil || !ok {
-			return false
+			return readStopped
 		}
 	}
+}
+
+// isSealed reports whether the segment of sc is sealed.
+func (c *CheckpointConsumer[T]) isSealed(sc *checkpointSegment) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return sc.sealed
 }
 
 // build returns the message to queue for m, read from sc, and makes m the message after which the
@@ -129,19 +204,30 @@ func (c *CheckpointConsumer[T]) build(sc *checkpointSegment, m pulsar.Message) *
 	return msg
 }
 
-// closeReader closes r, the reader of sc.
-func (c *CheckpointConsumer[T]) closeReader(sc *checkpointSegment, r segmentReader) {
+// closeReader closes r, the reader of sc. If drained, the segment, sealed, has been read to its
+// end: it is not read again while it stays in the target, and the segments that were held for it
+// alone are released.
+func (c *CheckpointConsumer[T]) closeReader(sc *checkpointSegment, r segmentReader, drained bool) {
 	c.mu.Lock()
-	sc.reader = nil
+	cancelRead := sc.cancelRead
+	sc.reader, sc.cancelRead = nil, nil
+	if drained {
+		sc.drained = true
+		c.releaseLocked()
+	}
 	c.mu.Unlock()
+	cancelRead()
 	r.Close()
+	if drained {
+		c.log.WithField("segmentID", sc.seg.id).Info("Read a sealed segment to its end, and closed its reader")
+	}
 }
 
 // retry runs op until it succeeds, which it reports, or sc.ctx ends, with the backoff of sc
 // between the attempts. A failure because the segment is not found makes the segment gone: it has
-// no position any more, and retry gives up. A failure that retrying cannot fix, before sc is ready,
-// makes sc ready with that failure, which fails start, and the retries go on. A failure once sc.ctx
-// has ended is ignored.
+// no position any more, it no longer holds the segments created from it, and retry gives up. A
+// failure that retrying cannot fix, before sc is ready, makes sc ready with that failure, which
+// fails start, and the retries go on. A failure once sc.ctx has ended is ignored.
 func (c *CheckpointConsumer[T]) retry(sc *checkpointSegment, what string, op func() error) bool {
 	for sc.ctx.Err() == nil {
 		err := op()
@@ -156,6 +242,7 @@ func (c *CheckpointConsumer[T]) retry(sc *checkpointSegment, what string, op fun
 		gone := errors.Is(err, ErrNotFound)
 		if gone {
 			sc.gone, sc.position = true, nil
+			c.releaseLocked()
 		}
 		c.mu.Unlock()
 		if gone {

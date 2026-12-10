@@ -18,6 +18,7 @@
 package pulsarv5
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -35,6 +36,9 @@ import (
 
 var errCheckpointConsumerClosed = newError(CategoryAlreadyClosed, "the consumer is closed", nil)
 
+// sealedProbeInterval is how often a sealed segment that has nothing to read is probed for its end.
+const sealedProbeInterval = time.Second
+
 // CheckpointConsumerOptions configures a CheckpointConsumer.
 type CheckpointConsumerOptions struct {
 	// Topic is the topic to read. It is required.
@@ -42,7 +46,8 @@ type CheckpointConsumerOptions struct {
 	// StartPosition is where the consumer starts reading each segment of the topic: after the
 	// position that it holds for the segment, or at the first message of a segment that it holds
 	// no position for. The zero value is LatestCheckpoint, which starts after the last message of
-	// each segment; EarliestCheckpoint starts at the first one. A checkpoint that
+	// each segment, except that, without a consumer group, a segment created after the consumer is
+	// read from its first message; EarliestCheckpoint starts at the first one. A checkpoint that
 	// CheckpointConsumer.Checkpoint returned, also through Bytes and ParseCheckpoint, resumes after
 	// the messages it covers.
 	StartPosition Checkpoint
@@ -64,6 +69,8 @@ type CheckpointConsumerOptions struct {
 // that Receive, ReceiveBatch or Messages has returned from it. Checkpoint returns these positions
 // as one atomic snapshot, which the application can store, as with Checkpoint.Bytes, and pass back
 // as CheckpointConsumerOptions.StartPosition to resume after the messages that the snapshot covers.
+// Without a consumer group, the consumer reads a segment that a split or a merge created only once
+// each of its parents has been read to its end, so that the messages of a key keep their order.
 // The consumer never acknowledges anything, and the broker keeps no position for it: the messages
 // it can read are those that the topic's retention keeps. A message that the consumer has queued
 // from a segment that it has stopped reading since is still delivered, but no longer moves the
@@ -85,6 +92,8 @@ type CheckpointConsumer[T any] struct {
 	// the consumer group. It is nil until set, before start.
 	feed streamSession
 	log  log.Logger
+	// probeInterval is how often a sealed segment that has nothing to read is probed for its end.
+	probeInterval time.Duration
 
 	latest  atomic.Pointer[checkpointTarget] // the newest target, which the reconcile goroutine applies
 	wake    chan struct{}                    // capacity 1: a newer target arrived
@@ -120,8 +129,9 @@ type checkpointSegment struct {
 	// stops, and a message it has read but not queued is dropped.
 	ctx    context.Context
 	cancel context.CancelFunc
-	// ready is closed once the reader of the segment first opens, once the segment turns out not
-	// to exist, or once an open fails in a way that retrying cannot fix, which sets err first.
+	// ready is closed once the reader of the segment first opens, once the segment is held, once
+	// the segment turns out not to exist, or once an open fails in a way that retrying cannot fix,
+	// which sets err first.
 	ready chan struct{}
 	err   error
 
@@ -130,10 +140,50 @@ type checkpointSegment struct {
 	gone     bool             // the segment does not exist
 	reader   segmentReader    // the open reader of the segment, nil if none
 	lastErr  error            // the latest failure to open the segment or to resolve its start
+	// held is set while a parent of the segment has not been read to its end: the reader of the
+	// segment does not open until release is closed, which clears held.
+	held    bool
+	release chan struct{}
+	sealed  bool // the segment is sealed: its reader reads it to its end, then stops
+	drained bool // the segment, sealed, has been read to its end; it is not read again
+	// cancelRead ends the reads of the open reader, which then reads in sealed mode; nil if none.
+	cancelRead context.CancelFunc
 
 	// Used only by the segment's goroutine.
 	resume  pulsar.MessageID // the reader opens after it: the start, then the last message queued
 	backoff *backoff         // paces the retries; reset after each successful open
+}
+
+// NewCheckpointConsumer creates a checkpoint consumer of o.Topic, and creates the topic if it does
+// not exist. Without a consumer group, the consumer reads every segment of the topic, sealed ones
+// included, and reads a segment that a split or a merge created only once each of its parents
+// has been read to its end, so that the messages of a key keep their order. NewCheckpointConsumer
+// returns once the topic is resolved and the reader of each segment has opened, is waiting for the
+// parents of its segment, or found that its segment no longer exists. A reader that fails to open
+// because authentication or authorization fails, the schema is incompatible or the configuration
+// is invalid fails NewCheckpointConsumer; the other failures are retried in the background. ctx
+// bounds the call, and so does the client's operation timeout.
+func NewCheckpointConsumer[T any](ctx context.Context, c *Client, s *Schema[T],
+	o CheckpointConsumerOptions) (*CheckpointConsumer[T], error) {
+	if err := validateCheckpointOptions(c, s, o); err != nil {
+		return nil, err
+	}
+	if o.ConsumerGroup != "" {
+		return nil, newError(CategoryNotSupported, "a checkpoint consumer group is not supported yet", nil)
+	}
+	cc := newCheckpointConsumer(c, s, o, nil, nil)
+	watch := newDagWatch(depsFrom(c), o.Topic, true, cc.onLayout)
+	cc.feed = watch
+	l, err := startWatch(ctx, watch, c.internals.OperationTimeout)
+	if err == nil {
+		cc.from = startOf(o.StartPosition, l)
+		err = cc.start(ctx, l.topic, targetOfLayout(l))
+	}
+	if err != nil {
+		_ = cc.Close() // also closes the watch
+		return nil, err
+	}
+	return cc, nil
 }
 
 // validateCheckpointOptions checks the settings that a checkpoint consumer requires.
@@ -188,6 +238,8 @@ func newCheckpointConsumer[T any](c *Client, s *Schema[T], o CheckpointConsumerO
 		closing: make(chan struct{}),
 		done:    make(chan struct{}),
 		segs:    make(map[int64]*checkpointSegment),
+
+		probeInterval: sealedProbeInterval,
 	}
 	cfg := readerConfig{
 		name: o.Name, receiverQueueSize: o.ReceiverQueueSize, decryption: o.Decryption, schema: s.v4Schema(),
@@ -201,6 +253,54 @@ func newCheckpointConsumer[T any](c *Client, s *Schema[T], o CheckpointConsumerO
 		cc.lastID = func(seg readerSegment) (pulsar.MessageID, error) { return lastMessageIDOf(c, cfg, seg) }
 	}
 	return cc
+}
+
+// targetOfLayout returns the target of a consumer without a consumer group on the layout l: every
+// active and sealed segment of l, with the parents of each and the sealed ones.
+func targetOfLayout(l *segmentLayout) *checkpointTarget {
+	t := &checkpointTarget{
+		epoch:   l.epoch,
+		parents: make(map[int64][]int64),
+		sealed:  make(map[int64]bool, len(l.sealed)),
+	}
+	add := func(s segment) {
+		t.segments = append(t.segments, readerSegment{id: s.id, attachTopic: s.attachTopic, legacy: s.legacy})
+		if len(s.parents) > 0 {
+			t.parents[s.id] = s.parents
+		}
+	}
+	for _, s := range l.active {
+		add(s)
+	}
+	for _, s := range l.sealed {
+		add(s)
+		t.sealed[s.id] = true
+	}
+	slices.SortFunc(t.segments, func(a, b readerSegment) int { return cmp.Compare(a.id, b.id) })
+	return t
+}
+
+// startOf returns where a consumer without a consumer group that starts at p on the layout l starts
+// each segment: the latest position becomes the end of each segment of l, so that a segment created
+// after the consumer started is read from its first message. Any other p stays as it is.
+func startOf(p Checkpoint, l *segmentLayout) Checkpoint {
+	if p.kind != checkpointLatest {
+		return p
+	}
+	ids := make([]int64, 0, len(l.active)+len(l.sealed))
+	for _, s := range l.active {
+		ids = append(ids, s.id)
+	}
+	for _, s := range l.sealed {
+		ids = append(ids, s.id)
+	}
+	return latestOf(ids)
+}
+
+// onLayout is the callback of the DAG watch. It runs on the event goroutine of the watch, so it only
+// offers the target of l, which wakes the reconcile goroutine: it never blocks and takes no lock.
+func (c *CheckpointConsumer[T]) onLayout(l *segmentLayout) {
+	c.offer(targetOfLayout(l))
 }
 
 // offer makes t the newest target and wakes the reconcile goroutine, unless the newest target has
@@ -323,9 +423,11 @@ func (c *CheckpointConsumer[T]) reconcile() {
 }
 
 // apply converges the segments onto target: it stops reading each segment that left target, and
-// starts the goroutine of each segment of target that has none. A segment that turned out not to
-// exist keeps its goroutine, which has stopped, until it leaves target. apply never blocks. It
-// returns the segments it started.
+// starts the goroutine of each segment of target that has none, which is held while a parent of
+// the segment has not been read to its end. It marks the sealed segments, and ends the reads of
+// those newly sealed, so that their readers read them to their end. A segment that turned out not
+// to exist, or that has been read to its end, keeps its goroutine, which has stopped, until it
+// leaves target. apply never blocks. It returns the segments it started.
 func (c *CheckpointConsumer[T]) apply(target *checkpointTarget) []*checkpointSegment {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -344,31 +446,71 @@ func (c *CheckpointConsumer[T]) apply(target *checkpointTarget) []*checkpointSeg
 			removed = append(removed, id)
 		}
 	}
+	changed := target != c.applied
+	c.applied = target // the parents of the segments are those of target from now on
 	var started []*checkpointSegment
-	var added []int64
 	for _, seg := range target.segments {
-		if c.segs[seg.id] != nil {
-			continue
+		sc := c.segs[seg.id]
+		if sc == nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			sc = &checkpointSegment{
+				seg: seg, ctx: ctx, cancel: cancel, ready: make(chan struct{}), release: make(chan struct{}),
+				backoff: newBackoff(subscribeRetryInitial, subscribeRetryMax),
+			}
+			c.segs[seg.id] = sc
+			started = append(started, sc)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		sc := &checkpointSegment{
-			seg: seg, ctx: ctx, cancel: cancel, ready: make(chan struct{}),
-			backoff: newBackoff(subscribeRetryInitial, subscribeRetryMax),
+		sealed := target.sealed[seg.id]
+		if sealed && !sc.sealed && sc.cancelRead != nil {
+			sc.cancelRead() // the reader of the segment goes on in sealed mode
 		}
-		c.segs[seg.id] = sc
+		sc.sealed = sealed
+	}
+	// Every new segment is in segs before any is held, so that a segment added with its parents
+	// waits for them.
+	var added, held []int64
+	for _, sc := range started {
+		sc.held = !c.parentsDrainedLocked(sc.seg.id)
+		if sc.held {
+			held = append(held, sc.seg.id)
+		}
+		added = append(added, sc.seg.id)
 		c.tasks.Add(1)
 		go c.run(sc)
-		started = append(started, sc)
-		added = append(added, seg.id)
 	}
-	if target != c.applied || len(added) > 0 || len(removed) > 0 {
+	c.releaseLocked() // a parent may have left the layout
+	if changed || len(added) > 0 || len(removed) > 0 {
 		slices.Sort(removed)
 		c.log.WithFields(log.Fields{
 			"epoch": target.epoch, "segments": len(target.segments), "added": added, "removed": removed,
+			"held": held,
 		}).Info("Applying the segments to read")
 	}
-	c.applied = target
 	return started
+}
+
+// parentsDrainedLocked reports whether each parent of segment id has been read to its end, does
+// not exist, or is not in the target, as a parent pruned from the layout is not. A segment of a
+// consumer group has no parents. c.mu must be held.
+func (c *CheckpointConsumer[T]) parentsDrainedLocked(id int64) bool {
+	for _, p := range c.applied.parents[id] {
+		if ps := c.segs[p]; ps != nil && !ps.drained && !ps.gone {
+			return false
+		}
+	}
+	return true
+}
+
+// releaseLocked releases each held segment whose parents have all been read to their end. It is
+// called whenever a segment may no longer hold another: when a target is applied, and when a
+// segment is read to its end or turns out not to exist. c.mu must be held.
+func (c *CheckpointConsumer[T]) releaseLocked() {
+	for _, sc := range c.segs {
+		if sc.held && c.parentsDrainedLocked(sc.seg.id) {
+			sc.held = false
+			close(sc.release)
+		}
+	}
 }
 
 // Receive returns the next message, and waits until one arrives, ctx ends or the consumer is

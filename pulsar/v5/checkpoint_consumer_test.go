@@ -51,9 +51,18 @@ func TestCheckpointOptions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.ErrorIs(t, validateCheckpointOptions(tt.client, tt.schema, tt.opts), ErrInvalidConfiguration)
+			cc, err := NewCheckpointConsumer(testContext(t), tt.client, tt.schema, tt.opts)
+			assert.Nil(t, cc)
+			assert.ErrorIs(t, err, ErrInvalidConfiguration)
 		})
 	}
 	assert.NoError(t, validateCheckpointOptions(c, StringSchema(), valid))
+	// The fake client has no lookup service: the check comes before the consumer does any I/O.
+	grouped := valid
+	grouped.ConsumerGroup = "group-a"
+	cc, err := NewCheckpointConsumer(testContext(t), c, StringSchema(), grouped)
+	assert.Nil(t, cc)
+	assert.ErrorIs(t, err, ErrNotSupported)
 
 	o := withCheckpointDefaults(CheckpointConsumerOptions{})
 	assert.Regexp(t, `^v5-checkpoint-[a-z0-9]{8}$`, o.Name)
@@ -64,7 +73,8 @@ func TestCheckpointOptions(t *testing.T) {
 	assert.Equal(t, 1000, o.ReceiverQueueSize)
 	assert.Equal(t, 5, withCheckpointDefaults(CheckpointConsumerOptions{ReceiverQueueSize: 5}).ReceiverQueueSize)
 
-	cc := newTestCheckpointConsumer(c, newFakeSegmentReaders(), CheckpointConsumerOptions{})
+	cc = newTestCheckpointConsumer(c, newFakeSegmentReaders(), CheckpointConsumerOptions{})
+	assert.Equal(t, time.Second, cc.probeInterval, "a sealed segment is probed for its end every second")
 	name := cc.Name()
 	assert.Regexp(t, `^v5-checkpoint-[a-z0-9]{8}$`, name)
 	assert.Equal(t, name, cc.Name(), "the name is generated once")
@@ -449,6 +459,229 @@ func TestCheckpointMessage(t *testing.T) {
 		"Messages moves the checkpoint as Receive does")
 }
 
+func TestTargetOfLayout(t *testing.T) {
+	// A legacy partition, sealed, was split into segments 2 and 3.
+	l := &segmentLayout{
+		epoch: 7,
+		active: []segment{
+			{id: 3, hashStart: 0x0000, hashEnd: 0x7fff, attachTopic: "segment://public/default/t/0000-7fff-3",
+				parents: []int64{1}},
+			{id: 2, hashStart: 0x8000, hashEnd: 0xffff, attachTopic: "segment://public/default/t/8000-ffff-2",
+				parents: []int64{1}},
+		},
+		sealed: []segment{
+			{id: 1, hashStart: 0x0000, hashEnd: 0xffff, attachTopic: "persistent://public/default/t-partition-0",
+				legacy: true},
+		},
+	}
+	target := targetOfLayout(l)
+
+	assert.Equal(t, uint64(7), target.epoch)
+	assert.Equal(t, []readerSegment{
+		{id: 1, attachTopic: "persistent://public/default/t-partition-0", legacy: true},
+		{id: 2, attachTopic: "segment://public/default/t/8000-ffff-2"},
+		{id: 3, attachTopic: "segment://public/default/t/0000-7fff-3"},
+	}, target.segments)
+	assert.Equal(t, map[int64][]int64{2: {1}, 3: {1}}, target.parents)
+	assert.Equal(t, map[int64]bool{1: true}, target.sealed)
+}
+
+func TestStartOf(t *testing.T) {
+	l := &segmentLayout{active: []segment{{id: 2}, {id: 3}}, sealed: []segment{{id: 1}}}
+
+	latest := startOf(LatestCheckpoint(), l)
+	for _, id := range []int64{1, 2, 3} {
+		assert.True(t, isLatestID(latest.startFor(id)), "segment %d starts after its last message", id)
+	}
+	assert.Equal(t, pulsar.EarliestMessageID(), latest.startFor(4),
+		"a segment created after the consumer started is read from its first message")
+
+	assert.Equal(t, EarliestCheckpoint(), startOf(EarliestCheckpoint(), l))
+	positions := newCheckpoint(map[int64]pulsar.MessageID{1: pulsar.NewMessageID(5, 5, -1, 0)})
+	assert.Equal(t, positions, startOf(positions, l))
+}
+
+func TestCheckpointFollowsLayout(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := startTestCheckpointConsumer(t, fr, EarliestCheckpoint(), 1)
+	l := &segmentLayout{
+		epoch:  2,
+		active: []segment{{id: 2, attachTopic: "segment://public/default/t/0000-ffff-2", parents: []int64{1}}},
+		sealed: []segment{{id: 1, attachTopic: "segment://public/default/t/0000-ffff-1"}},
+	}
+
+	cc.onLayout(l)
+	assert.Equal(t, targetOfLayout(l), cc.latest.Load(), "the watch offers the target of its layout")
+	require.Eventually(t, func() bool { return appliedEpoch(cc) == 2 }, queueTestWait, time.Millisecond)
+	assert.Never(t, func() bool { return fr.attempts(2) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"the child is held while its parent is read")
+}
+
+func TestCheckpointHoldsChildUntilParentDrains(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1),
+		testProbeInterval)
+	ctx := testContext(t)
+	earliest := pulsar.EarliestMessageID()
+	assert.Zero(t, fr.attempts(2), "start does not wait for the held child, whose reader is not opened")
+	assert.Equal(t, map[int64]pulsar.MessageID{1: earliest, 2: earliest}, positionsIn(t, cc.Checkpoint()),
+		"the held child has its start position")
+
+	parent := fr.reader(1)
+	m1, m2 := pulsar.NewMessageID(5, 1, -1, 0), pulsar.NewMessageID(5, 2, -1, 0)
+	parent.deliver(m1, "p1")
+	parent.deliver(m2, "p2")
+	assert.Never(t, func() bool { return fr.attempts(2) > 0 }, 5*testProbeInterval, testProbeInterval,
+		"the child is held until its parent reaches its end")
+	parent.setEnd(true)
+	parent.setHasNext(false)
+
+	require.Eventually(t, func() bool { return fr.reader(2) != nil }, queueTestWait, time.Millisecond)
+	assert.Equal(t, []pulsar.MessageID{earliest}, fr.startsOf(2))
+	require.Eventually(t, parent.isClosed, queueTestWait, time.Millisecond, "the drained parent's reader closes")
+	c1 := pulsar.NewMessageID(6, 1, -1, 0)
+	fr.reader(2).deliver(c1, "c1")
+	for _, want := range []pulsar.MessageID{m1, m2, c1} {
+		m, err := cc.Receive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, want, m.ID().v4ID(), "the messages of the parent come before those of the child")
+	}
+}
+
+func TestCheckpointMergeWaitsForBothParents(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2, 3}, map[int64][]int64{3: {1, 2}}, 1, 2),
+		testProbeInterval)
+
+	fr.reader(1).setEnd(true)
+	require.Eventually(t, fr.reader(1).isClosed, queueTestWait, time.Millisecond, "segment 1 drains")
+	assert.Never(t, func() bool { return fr.attempts(3) > 0 }, 5*testProbeInterval, testProbeInterval,
+		"the merged segment waits for its other parent")
+	fr.reader(2).setEnd(true)
+	require.Eventually(t, func() bool { return fr.attempts(3) == 1 }, queueTestWait, time.Millisecond)
+}
+
+func TestCheckpointReleasesChildWhenParentLeavesLayout(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1),
+		testProbeInterval)
+	assert.Never(t, func() bool { return fr.attempts(2) > 0 }, 5*testProbeInterval, testProbeInterval)
+
+	// The parent, which never reaches its end, is pruned from the layout.
+	require.True(t, cc.offer(lineageTarget(2, []int64{2}, map[int64][]int64{2: {1}})))
+	require.Eventually(t, func() bool { return fr.attempts(2) == 1 }, queueTestWait, time.Millisecond)
+	require.Eventually(t, fr.reader(1).isClosed, queueTestWait, time.Millisecond)
+	assert.Equal(t, map[int64]pulsar.MessageID{2: pulsar.EarliestMessageID()}, positionsIn(t, cc.Checkpoint()))
+}
+
+func TestCheckpointReleasesChildWhenParentGone(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	fr.fail(1, newError(CategoryNotFound, "no such segment", nil))
+	cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1),
+		testProbeInterval)
+
+	require.Eventually(t, func() bool { return fr.attempts(2) == 1 }, queueTestWait, time.Millisecond)
+	assert.Equal(t, 1, fr.attempts(1))
+	assert.Equal(t, map[int64]pulsar.MessageID{2: pulsar.EarliestMessageID()}, positionsIn(t, cc.Checkpoint()))
+}
+
+func TestCheckpointSealedDrainNeedsEndOfTopic(t *testing.T) {
+	const probe = 20 * time.Millisecond
+	target := func() *checkpointTarget {
+		return lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1)
+	}
+
+	t.Run("end of topic", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		startLineageConsumer(t, fr, target(), probe)
+		parent := fr.reader(1)
+		parent.setHasNext(false)
+		parent.setEnd(false)
+		assert.Never(t, func() bool { return parent.isClosed() || fr.attempts(2) > 0 }, 5*probe, probe/4,
+			"a sealed segment with nothing to read is not drained before its end of topic")
+
+		parent.setEnd(true)
+		require.Eventually(t, func() bool { return parent.isClosed() && fr.attempts(2) == 1 },
+			queueTestWait, time.Millisecond)
+	})
+
+	t.Run("remaining messages", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		cc := startLineageConsumer(t, fr, target(), probe)
+		parent := fr.reader(1)
+		// The end of topic has arrived, and HasNext reports a message that has not.
+		parent.setHasNext(true)
+		parent.setEnd(true)
+		probes := parent.probes()
+		assert.Never(t, func() bool { return parent.isClosed() || fr.attempts(2) > 0 }, 5*probe, probe/4,
+			"a sealed segment is not drained while HasNext reports more")
+		// Once HasNext has reported more, the reader waits for that message.
+		require.Eventually(t, func() bool { return parent.probes() > probes }, queueTestWait, time.Millisecond)
+
+		last := pulsar.NewMessageID(5, 9, -1, 0)
+		parent.setHasNext(false)
+		parent.deliver(last, "last")
+		require.Eventually(t, func() bool { return parent.isClosed() && fr.attempts(2) == 1 },
+			queueTestWait, time.Millisecond)
+		assert.Equal(t, 1, queuedCount(cc.queue), "the remaining message is queued before the drain")
+		m, err := cc.Receive(testContext(t))
+		require.NoError(t, err)
+		assert.Equal(t, last, m.ID().v4ID())
+	})
+}
+
+func TestCheckpointSegmentSealedWhileReading(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1}, map[int64][]int64{}), testProbeInterval)
+	r := fr.reader(1)
+	m1 := pulsar.NewMessageID(5, 1, -1, 0)
+	r.deliver(m1, "a")
+	m, err := cc.Receive(testContext(t))
+	require.NoError(t, err)
+	require.Equal(t, m1, m.ID().v4ID())
+	require.Eventually(t, r.waiting, queueTestWait, time.Millisecond, "a Next is in flight")
+
+	// Segment 1 is split: it is sealed, and 2 is its child.
+	require.True(t, cc.offer(lineageTarget(2, []int64{1, 2}, map[int64][]int64{2: {1}}, 1)))
+	require.Eventually(t, func() bool { return appliedEpoch(cc) == 2 }, queueTestWait, time.Millisecond)
+	assert.Never(t, func() bool { return fr.attempts(1) > 1 || fr.attempts(2) > 0 },
+		5*testProbeInterval, testProbeInterval, "the reader is not opened again, and the child is held")
+
+	r.setEnd(true)
+	require.Eventually(t, func() bool { return r.isClosed() && fr.attempts(2) == 1 }, queueTestWait, time.Millisecond)
+	assert.Equal(t, 1, fr.attempts(1), "the segment switched to sealed mode without a reopen")
+}
+
+func TestCheckpointDrainedSegmentKeepsPosition(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	target := func(epoch uint64) *checkpointTarget {
+		return lineageTarget(epoch, []int64{1, 2}, map[int64][]int64{2: {1}}, 1)
+	}
+	cc := startLineageConsumer(t, fr, target(1), testProbeInterval)
+	ctx := testContext(t)
+	parent := fr.reader(1)
+	m1, m2 := pulsar.NewMessageID(5, 1, -1, 0), pulsar.NewMessageID(5, 2, -1, 0)
+	parent.deliver(m1, "a")
+	parent.deliver(m2, "b")
+	parent.setEnd(true)
+	require.Eventually(t, func() bool { return parent.isClosed() && fr.attempts(2) == 1 },
+		queueTestWait, time.Millisecond)
+
+	for _, want := range []pulsar.MessageID{m1, m2} {
+		m, err := cc.Receive(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, m.ID().v4ID())
+	}
+	want := map[int64]pulsar.MessageID{1: m2, 2: pulsar.EarliestMessageID()}
+	assert.Equal(t, want, positionsIn(t, cc.Checkpoint()), "the drained segment keeps its position")
+
+	require.True(t, cc.offer(target(2)))
+	require.Eventually(t, func() bool { return appliedEpoch(cc) == 2 }, queueTestWait, time.Millisecond)
+	assert.Never(t, func() bool { return fr.attempts(1) > 1 }, 5*testProbeInterval, testProbeInterval,
+		"a drained segment is not read again while it stays in the layout")
+	assert.Equal(t, want, positionsIn(t, cc.Checkpoint()))
+}
+
 // ckptTarget returns a target at epoch of the segments ids.
 func ckptTarget(epoch uint64, ids ...int64) *checkpointTarget {
 	ids = slices.Sorted(slices.Values(ids))
@@ -459,6 +692,35 @@ func ckptTarget(epoch uint64, ids ...int64) *checkpointTarget {
 		})
 	}
 	return t
+}
+
+// testProbeInterval is how often the consumers of the tests probe a sealed segment for its end.
+const testProbeInterval = 10 * time.Millisecond
+
+// lineageTarget returns a target at epoch of the segments ids, with the lineage that the target of
+// a layout has: the parents of each segment, and the sealed segments.
+func lineageTarget(epoch uint64, ids []int64, parents map[int64][]int64, sealed ...int64) *checkpointTarget {
+	t := ckptTarget(epoch, ids...)
+	t.parents = parents
+	t.sealed = make(map[int64]bool, len(sealed))
+	for _, id := range sealed {
+		t.sealed[id] = true
+	}
+	return t
+}
+
+// startLineageConsumer starts a checkpoint consumer of string values on a new fake client, which
+// reads target from the earliest position and probes a sealed segment for its end every probe. It
+// fails the test if the consumer does not start, and closes the consumer when the test ends.
+func startLineageConsumer(t *testing.T, fr *fakeSegmentReaders, target *checkpointTarget,
+	probe time.Duration) *CheckpointConsumer[string] {
+	t.Helper()
+	cc := newTestCheckpointConsumer(newFakeQueueClient(), fr,
+		CheckpointConsumerOptions{StartPosition: EarliestCheckpoint()})
+	cc.probeInterval = probe
+	require.NoError(t, cc.start(testContext(t), checkpointTestTopic, target))
+	t.Cleanup(func() { _ = cc.Close() })
+	return cc
 }
 
 // newTestCheckpointConsumer returns a checkpoint consumer of string values on c that is not
@@ -644,12 +906,14 @@ func (fr *fakeSegmentReaders) all() []*fakeSegmentReader {
 // fakeSegmentReader is a segmentReader that returns the messages passed to deliver, and records
 // its closes.
 type fakeSegmentReader struct {
-	mu      sync.Mutex
-	msgs    []pulsar.Message
-	changed chan struct{} // closed and replaced when a message is delivered
-	hasNext bool
-	end     bool
-	closes  int
+	mu       sync.Mutex
+	msgs     []pulsar.Message
+	changed  chan struct{} // closed and replaced when a message is delivered
+	hasNext  bool          // HasNext reports true even with no message delivered
+	end      bool
+	closes   int
+	hasNexts int // the calls of HasNext
+	waiters  int // the calls of Next waiting for a message
 
 	lostOnce  sync.Once
 	lost      chan struct{} // closed by closeOnItsOwn
@@ -679,7 +943,8 @@ func (f *fakeSegmentReader) setEnd(end bool) {
 	f.end = end
 }
 
-// setHasNext sets what HasNext reports.
+// setHasNext sets what HasNext reports while no delivered message waits to be read: true stands
+// for a message that the broker has and the reader has not received yet.
 func (f *fakeSegmentReader) setHasNext(hasNext bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -702,21 +967,45 @@ func (f *fakeSegmentReader) Next(ctx context.Context) (pulsar.Message, error) {
 			return m, nil
 		}
 		changed := f.changed
+		f.waiters++
 		f.mu.Unlock()
+		var err error
 		select {
 		case <-changed:
 		case <-f.lost:
 		case <-f.closed:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			err = ctx.Err()
+		}
+		f.mu.Lock()
+		f.waiters--
+		f.mu.Unlock()
+		if err != nil {
+			return nil, err
 		}
 	}
 }
 
+// HasNext reports whether a delivered message waits to be read, or what setHasNext set.
 func (f *fakeSegmentReader) HasNext() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.hasNext
+	f.hasNexts++
+	return f.hasNext || len(f.msgs) > 0
+}
+
+// probes returns the number of HasNext calls.
+func (f *fakeSegmentReader) probes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hasNexts
+}
+
+// waiting reports whether a Next call waits for a message.
+func (f *fakeSegmentReader) waiting() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.waiters > 0
 }
 
 func (f *fakeSegmentReader) ReachedEndOfTopic() bool {
