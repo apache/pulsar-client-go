@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
 
@@ -168,10 +169,10 @@ func NewCheckpointConsumer[T any](ctx context.Context, c *Client, s *Schema[T],
 	if err := validateCheckpointOptions(c, s, o); err != nil {
 		return nil, err
 	}
-	if o.ConsumerGroup != "" {
-		return nil, newError(CategoryNotSupported, "a checkpoint consumer group is not supported yet", nil)
-	}
 	cc := newCheckpointConsumer(c, s, o, nil, nil)
+	if o.ConsumerGroup != "" {
+		return startGroupedCheckpointConsumer(ctx, cc)
+	}
 	watch := newDagWatch(depsFrom(c), o.Topic, true, cc.onLayout)
 	cc.feed = watch
 	l, err := startWatch(ctx, watch, c.internals.OperationTimeout)
@@ -181,6 +182,26 @@ func NewCheckpointConsumer[T any](ctx context.Context, c *Client, s *Schema[T],
 	}
 	if err != nil {
 		_ = cc.Close() // also closes the watch
+		return nil, err
+	}
+	return cc, nil
+}
+
+// startGroupedCheckpointConsumer starts cc as a CHECKPOINT consumer of its consumer group: the
+// controller assigns it segments, which it reads independently. A Latest start resolves on each
+// segment when that segment is attached, so cc.from stays as given. On failure it closes cc,
+// which closes the session and so unsubscribes.
+func startGroupedCheckpointConsumer[T any](ctx context.Context,
+	cc *CheckpointConsumer[T]) (*CheckpointConsumer[T], error) {
+	session := newAssignmentSession(cc.client, cc.opts.Topic, cc.opts.ConsumerGroup, cc.Name(),
+		pb.ScalableConsumerType_CHECKPOINT, cc.onAssignment)
+	cc.feed = session
+	topic, initial, err := session.start(ctx)
+	if err == nil {
+		err = cc.start(ctx, topic, targetOfAssignment(initial))
+	}
+	if err != nil {
+		_ = cc.Close()
 		return nil, err
 	}
 	return cc, nil
@@ -301,6 +322,24 @@ func startOf(p Checkpoint, l *segmentLayout) Checkpoint {
 // offers the target of l, which wakes the reconcile goroutine: it never blocks and takes no lock.
 func (c *CheckpointConsumer[T]) onLayout(l *segmentLayout) {
 	c.offer(targetOfLayout(l))
+}
+
+// onAssignment is the callback of the controller session. Like onLayout, it only offers the target
+// of a, which wakes the reconcile goroutine.
+func (c *CheckpointConsumer[T]) onAssignment(a *assignment) {
+	c.offer(targetOfAssignment(a))
+}
+
+// targetOfAssignment returns the target of a consumer in a consumer group on the assignment a: the
+// segments the controller assigned, which it assigns whole, so bucket ranges are ignored. There
+// are no parents and no sealed segments: each segment is read independently.
+func targetOfAssignment(a *assignment) *checkpointTarget {
+	t := &checkpointTarget{epoch: a.epoch}
+	for _, s := range a.segments {
+		t.segments = append(t.segments, readerSegment{id: s.id, attachTopic: s.attachTopic, legacy: s.legacy})
+	}
+	slices.SortFunc(t.segments, func(x, y readerSegment) int { return cmp.Compare(x.id, y.id) })
+	return t
 }
 
 // offer makes t the newest target and wakes the reconcile goroutine, unless the newest target has

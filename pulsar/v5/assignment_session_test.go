@@ -435,7 +435,8 @@ func newSessionFakes(operationTimeout time.Duration) *sessionFakes {
 // newSession returns a session that locates its controller with f.loc and passes its
 // assignments to f.rec. The test closes it.
 func (f *sessionFakes) newSession(t *testing.T) *assignmentSession {
-	s := newAssignmentSession(f.client, "stream", ctrlTestSub, ctrlTestName, f.rec.onAssignment)
+	s := newAssignmentSession(f.client, "stream", ctrlTestSub, ctrlTestName, pb.ScalableConsumerType_STREAM,
+		f.rec.onAssignment)
 	s.locate = f.loc.locate
 	t.Cleanup(s.close)
 	return s
@@ -574,6 +575,19 @@ func TestAssignmentSessionSubscribes(t *testing.T) {
 	require.Len(t, got, 1, "onAssignment gets the initial assignment too")
 	assert.Same(t, r.initial, got[0])
 	assert.Same(t, c, s.connection())
+}
+
+func TestAssignmentSessionSendsConsumerType(t *testing.T) {
+	f := newSessionFakes(dagWatchWait)
+	s := newAssignmentSession(f.client, "stream", "group-a", ctrlTestName, pb.ScalableConsumerType_CHECKPOINT,
+		f.rec.onAssignment)
+	s.locate = f.loc.locate
+	t.Cleanup(s.close)
+	_ = startSessionAsync(s)
+
+	_, sub := f.awaitSubscribe(t, 0)
+	assert.Equal(t, pb.ScalableConsumerType_CHECKPOINT, sub.GetConsumerType())
+	assert.Equal(t, "group-a", sub.GetSubscription())
 }
 
 func TestAssignmentSessionStartFailsOnErrorResponse(t *testing.T) {
@@ -893,7 +907,7 @@ func TestLocateController(t *testing.T) {
 				},
 				children: make(map[child]struct{}),
 			}
-			s := newAssignmentSession(c, "orders", ctrlTestSub, ctrlTestName, nil)
+			s := newAssignmentSession(c, "orders", ctrlTestSub, ctrlTestName, pb.ScalableConsumerType_STREAM, nil)
 			t.Cleanup(s.close)
 
 			type locateResult struct {
@@ -985,7 +999,7 @@ func TestLocateControllerBoundedByTimeout(t *testing.T) {
 			},
 			children: make(map[child]struct{}),
 		}
-		s := newAssignmentSession(c, "orders", ctrlTestSub, ctrlTestName, nil)
+		s := newAssignmentSession(c, "orders", ctrlTestSub, ctrlTestName, pb.ScalableConsumerType_STREAM, nil)
 		t.Cleanup(s.close)
 		return f, pool, s
 	}

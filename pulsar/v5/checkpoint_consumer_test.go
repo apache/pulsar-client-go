@@ -57,13 +57,6 @@ func TestCheckpointOptions(t *testing.T) {
 		})
 	}
 	assert.NoError(t, validateCheckpointOptions(c, StringSchema(), valid))
-	// The fake client has no lookup service: the check comes before the consumer does any I/O.
-	grouped := valid
-	grouped.ConsumerGroup = "group-a"
-	cc, err := NewCheckpointConsumer(testContext(t), c, StringSchema(), grouped)
-	assert.Nil(t, cc)
-	assert.ErrorIs(t, err, ErrNotSupported)
-
 	o := withCheckpointDefaults(CheckpointConsumerOptions{})
 	assert.Regexp(t, `^v5-checkpoint-[a-z0-9]{8}$`, o.Name)
 	assert.NotEqual(t, o.Name, withCheckpointDefaults(CheckpointConsumerOptions{}).Name)
@@ -73,7 +66,7 @@ func TestCheckpointOptions(t *testing.T) {
 	assert.Equal(t, 1000, o.ReceiverQueueSize)
 	assert.Equal(t, 5, withCheckpointDefaults(CheckpointConsumerOptions{ReceiverQueueSize: 5}).ReceiverQueueSize)
 
-	cc = newTestCheckpointConsumer(c, newFakeSegmentReaders(), CheckpointConsumerOptions{})
+	cc := newTestCheckpointConsumer(c, newFakeSegmentReaders(), CheckpointConsumerOptions{})
 	assert.Equal(t, time.Second, cc.probeInterval, "a sealed segment is probed for its end every second")
 	name := cc.Name()
 	assert.Regexp(t, `^v5-checkpoint-[a-z0-9]{8}$`, name)
@@ -1056,4 +1049,99 @@ func (f *fakeSegmentReader) closeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.closes
+}
+
+func TestTargetOfAssignment(t *testing.T) {
+	a := &assignment{
+		epoch: 4,
+		segments: []assignedSegment{
+			{id: 2, attachTopic: "segment://public/default/t/8000-ffff-2", bucketRanges: []int{0, 7}},
+			{id: 1, attachTopic: "persistent://public/default/t-partition-0", legacy: true,
+				bucketRanges: []int{8, 15}},
+		},
+	}
+	target := targetOfAssignment(a)
+
+	assert.Equal(t, uint64(4), target.epoch)
+	assert.Equal(t, []readerSegment{
+		{id: 1, attachTopic: "persistent://public/default/t-partition-0", legacy: true},
+		{id: 2, attachTopic: "segment://public/default/t/8000-ffff-2"},
+	}, target.segments)
+	assert.Nil(t, target.parents)
+	assert.Nil(t, target.sealed)
+}
+
+// groupedAssignment returns an assignment at epoch of the segments ids.
+func groupedAssignment(epoch uint64, ids ...int64) *assignment {
+	a := &assignment{epoch: epoch}
+	for _, id := range ids {
+		a.segments = append(a.segments, assignedSegment{
+			id: id, attachTopic: fmt.Sprintf("segment://public/default/t/0000-ffff-%d", id),
+		})
+	}
+	return a
+}
+
+// startGroupedConsumer starts a checkpoint consumer that starts at from and is assigned the segments
+// ids at epoch 1, as a consumer of a group is. It is closed when the test ends.
+func startGroupedConsumer(t *testing.T, fr *fakeSegmentReaders, from Checkpoint,
+	ids ...int64) *CheckpointConsumer[string] {
+	t.Helper()
+	cc := newTestCheckpointConsumer(newFakeQueueClient(), fr, CheckpointConsumerOptions{StartPosition: from})
+	require.NoError(t, cc.start(testContext(t), checkpointTestTopic, targetOfAssignment(groupedAssignment(1, ids...))))
+	t.Cleanup(func() { _ = cc.Close() })
+	return cc
+}
+
+func TestCheckpointGroupedReadsSegmentsIndependently(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	// Segment 1 is a sealed parent of 2 in the topic, but a group's assignment says nothing of that.
+	cc := startGroupedConsumer(t, fr, EarliestCheckpoint(), 1, 2)
+
+	assert.Equal(t, 1, fr.attempts(1))
+	assert.Equal(t, 1, fr.attempts(2), "the child is not held for its parent")
+	assert.Equal(t, map[int64]pulsar.MessageID{1: pulsar.EarliestMessageID(), 2: pulsar.EarliestMessageID()},
+		positionsIn(t, cc.Checkpoint()))
+}
+
+func TestCheckpointGroupedRebalance(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := startGroupedConsumer(t, fr, EarliestCheckpoint(), 1, 2)
+	gone := fr.reader(2)
+
+	cc.onAssignment(groupedAssignment(1, 1))
+	require.Eventually(t, gone.isClosed, queueTestWait, time.Millisecond, "an equal epoch replaces the target")
+	assert.Equal(t, map[int64]pulsar.MessageID{1: pulsar.EarliestMessageID()}, positionsIn(t, cc.Checkpoint()))
+
+	cc.onAssignment(&assignment{epoch: 0, segments: groupedAssignment(0, 3).segments})
+	assert.Never(t, func() bool { return fr.attempts(3) > 0 }, 5*testProbeInterval, testProbeInterval,
+		"an older epoch is ignored")
+}
+
+func TestCheckpointGroupedLatestResolvesPerSegment(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	last1 := pulsar.NewMessageID(7, 3, -1, 0)
+	fr.setLastID(1, last1)
+	cc := startGroupedConsumer(t, fr, Checkpoint{}, 1)
+	assert.Equal(t, map[int64]pulsar.MessageID{1: last1}, positionsIn(t, cc.Checkpoint()))
+
+	last3 := pulsar.NewMessageID(9, 4, -1, 0)
+	fr.setLastID(3, last3)
+	cc.onAssignment(groupedAssignment(2, 1, 3))
+	require.Eventually(t, func() bool { return fr.attempts(3) == 1 }, queueTestWait, time.Millisecond)
+	assert.Equal(t, []pulsar.MessageID{last3}, fr.startsOf(3), "a segment added later resolves when it attaches")
+	assert.Equal(t, map[int64]pulsar.MessageID{1: last1, 3: last3}, positionsIn(t, cc.Checkpoint()))
+}
+
+func TestCheckpointCloseClosesSession(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := newTestCheckpointConsumer(newFakeQueueClient(), fr,
+		CheckpointConsumerOptions{StartPosition: EarliestCheckpoint()})
+	session := &fakeCheckpointFeed{fr: fr}
+	cc.feed = session
+	require.NoError(t, cc.start(testContext(t), checkpointTestTopic, targetOfAssignment(groupedAssignment(1, 1, 2))))
+
+	require.NoError(t, cc.Close())
+	assert.Equal(t, int32(1), session.closes.Load())
+	assert.Equal(t, int32(0), session.openAtClose.Load(), "every reader is closed before the session")
 }
