@@ -32,6 +32,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -199,6 +200,82 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 		memLimit.ReleaseMemory(int64(m.size()))
 	}
 	assert.Zero(t, memLimit.CurrentUsage())
+}
+
+// TestDispatcherReconnectReleasesDroppedBatchMemory verifies that, with the auto-scaled receiver
+// queue, when the consumer reconnects while the dispatcher holds a batch that was not dispatched
+// yet, the memory reserved for the dropped batch is released and incomingMessages is decremented.
+// On the connectedCh (reconnect) event the dispatcher drops its local batch without releasing the
+// reservations of its messages.
+// This is the regression test for the reconnect part of
+// https://github.com/apache/pulsar-client-go/issues/1635
+func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc := &partitionConsumer{
+		client:                     &client{memLimit: memLimit},
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		messageCh:                  make(chan ConsumerMessage), // nobody reads it, so the dispatcher keeps its batch locally
+		closeCh:                    make(chan struct{}),
+		connectedCh:                make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		compressionProviders:       sync.Map{},
+		options:                    &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000},
+		metrics:                    newTestMetrics(),
+		decryptor:                  crypto.NewNoopDecryptor(),
+		log:                        log.DefaultNopLogger(),
+		dlq:                        &dlqRouter{},
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	// The consumer is paused, so on reconnect the dispatcher only re-adds the initial permits
+	// instead of sending a flow command; the re-added permits signal that the reconnect branch
+	// has run.
+	pc.paused.Store(true)
+	pc.currentQueueSize.Store(1000)
+
+	// Deliver a batch of 10 messages: each message is charged to the memory limit and counted
+	// in incomingMessages.
+	if err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)); err != nil {
+		t.Fatal(err)
+	}
+	assert.Greater(t, memLimit.CurrentUsage(), int64(0))
+	assert.Equal(t, int32(10), pc.incomingMessages.Load())
+
+	dispatcherDone := make(chan struct{})
+	go func() {
+		defer close(dispatcherDone)
+		pc.dispatcher()
+	}()
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it took the batch
+	// into its local batch.
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	// Simulate a reconnect while the batch is held locally.
+	pc.connectedCh <- struct{}{}
+	require.Eventually(t, func() bool { return pc.availablePermits.get() == 1000 },
+		time.Second, time.Millisecond)
+
+	// Barrier: the dispatcher handles this event only after the reconnect branch completed, so
+	// whatever the branch drops has been dropped by now.
+	pc.dispatcherSeekingControlCh <- struct{}{}
+	require.Eventually(t, func() bool { return pc.isSeeking.Load() },
+		time.Second, time.Millisecond)
+
+	close(pc.closeCh)
+	<-dispatcherDone
+
+	// The messages of the dropped batch were never handed to the application, so their
+	// reservations must be released.
+	assert.Zero(t, memLimit.CurrentUsage(),
+		"memory reserved for the batch dropped on reconnect is not released")
+	assert.Zero(t, pc.incomingMessages.Load(),
+		"incomingMessages is not decremented for the batch dropped on reconnect")
 }
 
 // TestProcessingTimeMetric verifies that pulsar_client_consumer_processing_time_seconds records the time
