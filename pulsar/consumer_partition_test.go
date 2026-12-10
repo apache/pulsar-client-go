@@ -205,8 +205,8 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 // failingDecryptor is a Decryptor that always fails, simulating an undecryptable message.
 type failingDecryptor struct{}
 
-func (f *failingDecryptor) Decrypt(payload []byte, msgID *pb.MessageIdData,
-	msgMetadata *pb.MessageMetadata) ([]byte, error) {
+func (f *failingDecryptor) Decrypt(_ []byte, _ *pb.MessageIdData,
+	_ *pb.MessageMetadata) ([]byte, error) {
 	return nil, fmt.Errorf("decryption failed")
 }
 
