@@ -90,7 +90,12 @@ var (
 	// CreateSegmentProducer takes a pulsar.ProducerOptions and returns a pulsar.Producer.
 	CreateSegmentProducer func(client any, options any, seg SegmentProducerOptions) (any, error)
 	SubscribeSegment      func(client any, options any, seg SegmentConsumerOptions) (any, error)
-	MessageSequenceID     func(msg any) (int64, bool)
+	// CreateSegmentReader takes a pulsar.ReaderOptions and returns a pulsar.Reader of one segment.
+	CreateSegmentReader func(client any, options any, seg SegmentConsumerOptions) (any, error)
+	// ReachedEndOfTopic reports whether the broker told the reader, made by CreateSegmentReader, that
+	// it has read every message of its terminated topic; false for anything else.
+	ReachedEndOfTopic func(reader any) bool
+	MessageSequenceID func(msg any) (int64, bool)
 	// BatchIndexAckID takes a pulsar.MessageID that names one message of a batch, with a batch
 	// index of 0 or more in a batch of more than one message, and that has no batch tracker, as an
 	// id restored from its bytes. It returns a pulsar.MessageID for the same message with a fresh

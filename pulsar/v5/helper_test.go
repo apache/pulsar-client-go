@@ -325,6 +325,22 @@ func createPartitionedTopic(t *testing.T, persistentTopic string, n int) {
 	adminDo(t, http.MethodPut, path, n, http.StatusNoContent)
 }
 
+// pinSegments subscribes a queue consumer named pin at the earliest message that never
+// acknowledges, so that the broker keeps the sealed segments of topic and their messages (design
+// §7.1, "Sealed-segment cleanup"). The consumer is closed when the test ends.
+func pinSegments(t *testing.T, c *Client, topic string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	q, err := SubscribeQueue(ctx, c, StringSchema(), QueueConsumerOptions{
+		Topic:           topic,
+		Subscription:    "pin",
+		InitialPosition: SubscriptionPositionEarliest,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = q.Close() })
+}
+
 // readSegment reads the first n messages of a segment topic, or of the topic a legacy segment
 // wraps, with a v4 Exclusive consumer that starts at the earliest message. It fails the test if
 // they do not all arrive within 10 seconds.

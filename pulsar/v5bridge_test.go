@@ -612,3 +612,23 @@ func TestClientInternalsTLSEnabled(t *testing.T) {
 		c.Close()
 	}
 }
+
+func TestCreateSegmentReaderRejectsWrongTypes(t *testing.T) {
+	c, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650"})
+	require.NoError(t, err)
+	defer c.Close()
+
+	_, err = v5bridge.CreateSegmentReader(42, ReaderOptions{}, v5bridge.SegmentConsumerOptions{})
+	var perr *Error
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, InvalidConfiguration, perr.Result())
+
+	_, err = v5bridge.CreateSegmentReader(c, ConsumerOptions{}, v5bridge.SegmentConsumerOptions{})
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, InvalidConfiguration, perr.Result())
+}
+
+func TestReachedEndOfTopicOfNonReader(t *testing.T) {
+	assert.False(t, v5bridge.ReachedEndOfTopic(42))
+	assert.False(t, v5bridge.ReachedEndOfTopic(nil))
+}
