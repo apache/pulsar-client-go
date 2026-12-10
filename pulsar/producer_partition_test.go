@@ -2344,6 +2344,42 @@ func TestSendTimeoutCallbackClosesProducerWhileOtherPartitionCallbackWaits(t *te
 	require.Equal(t, producerState(producerClosed), p1.getProducerState())
 }
 
+// A send error callback that SendAsync runs itself, because the message is invalid, calls the public Close while a
+// send error callback of another partition waits for a lock the caller holds. Close must not wait for that callback.
+func TestInvalidMessageCallbackClosesProducerWhileOtherPartitionCallbackWaits(t *testing.T) {
+	p0, p1 := newClosableTestProducer(t, 4), newClosableTestProducer(t, 4)
+	pp := newTestPartitionedProducer(t, p0, p1)
+
+	var mu sync.Mutex
+	locked, otherEntered, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	otherDone := make(chan struct{})
+	// SendAsync runs the callback before it returns, so it must not block the test.
+	go p0.SendAsync(context.Background(), &ProducerMessage{Value: "value", Payload: []byte("payload")},
+		func(_ MessageID, _ *ProducerMessage, err error) {
+			if !errors.Is(err, ErrInvalidMessage) {
+				t.Errorf("callback error = %v, want %v", err, ErrInvalidMessage)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			close(locked)
+			<-otherEntered
+			pp.Close()
+			close(closed)
+		})
+	awaitSignal(t, locked, "the invalid message callback of partition 0 to take the lock")
+	failSendOffLoop(p1, func(_ MessageID, _ *ProducerMessage, _ error) {
+		close(otherEntered)
+		mu.Lock()
+		mu.Unlock() //nolint:staticcheck // the callback only waits for the lock
+		close(otherDone)
+	})
+
+	awaitSignal(t, closed, "Close called from the invalid message callback of partition 0 to return")
+	awaitSignal(t, otherDone, "the callback of partition 1 to return")
+	require.Equal(t, producerState(producerClosed), p0.getProducerState())
+	require.Equal(t, producerState(producerClosed), p1.getProducerState())
+}
+
 // A send error callback holds a lock and calls the public Close. The close fails a message that is still in the open
 // batch of the other partition, and that message's callback, run by the close, waits for the lock. Close must return
 // once the partitions are closed, without waiting for that callback.

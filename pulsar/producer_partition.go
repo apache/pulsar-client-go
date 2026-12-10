@@ -1457,7 +1457,11 @@ func (p *partitionProducer) internalSendAsync(
 ) {
 	if err := p.validateMsg(msg); err != nil {
 		p.log.Error(err)
-		runCallback(callback, nil, msg, err)
+		// This is a send error callback too, so a Close called from it must not wait for the others.
+		func() {
+			defer p.errorCallbackGoroutines.enter()()
+			runCallback(callback, nil, msg, err)
+		}()
 		return
 	}
 
