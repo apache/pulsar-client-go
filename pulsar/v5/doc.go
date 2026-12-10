@@ -66,6 +66,46 @@
 //	// Process m.Value(), then:
 //	err = q.Ack(ctx, m.ID())
 //
+// # Stream consumer
+//
+// SubscribeStream creates a StreamConsumer[T], which receives the messages of each key in the
+// order they were published, also across splits and merges. The topic's controller divides the
+// segments of the topic among the consumers of the subscription, so the messages of a key go to
+// one consumer at a time: a consumer reads a segment that it owns alone in full, and from a
+// segment that it shares with other consumers it receives the messages of the keys assigned to it.
+// Receive returns the next message, ReceiveBatch the messages that have arrived, and Messages
+// iterates over them.
+//
+// AckCumulative acknowledges the message with the given id and every message that the consumer
+// received before it, on every segment (see StreamConsumer.AckCumulative for the details).
+// Acknowledgments are explicit: the consumer never acknowledges anything on the application's
+// behalf, Close included, and the messages that it received but that were not acknowledged are
+// redelivered.
+//
+// When the controller moves a segment to other consumers, as when a consumer joins or leaves the
+// subscription, or changes whether the consumer shares it, the consumer stops taking messages from
+// the segment at once. It releases the segment only once the application has acknowledged every
+// message that the segment had already put into the consumer's queue, including the ones that the
+// application has not received yet, which keeps each key in order across the move. A consumer that
+// stops acknowledging therefore holds up the rebalance of its segments: it logs a warning about
+// every 10 seconds while it waits, and applies no newer assignment until the move completes. A
+// consumer that joins while another one still holds a segment assigned to it waits for the
+// segment, and SubscribeStream fails with ErrConsumerBusy if the wait outlasts the client's
+// operation timeout.
+//
+//	s, err := pulsarv5.SubscribeStream(ctx, client, pulsarv5.StringSchema(),
+//		pulsarv5.StreamConsumerOptions{Topic: "topic://public/default/orders", Subscription: "shipping"})
+//	if err != nil {
+//		return err
+//	}
+//	defer s.Close()
+//	ms, err := s.ReceiveBatch(ctx, 100)
+//	if err != nil {
+//		return err
+//	}
+//	// Process the values of ms in order, then acknowledge them all:
+//	err = s.AckCumulative(ctx, ms[len(ms)-1].ID())
+//
 // # Errors
 //
 // The errors of the package have a category, which errors.Is matches against the Err* sentinels,

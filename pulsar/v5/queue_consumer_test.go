@@ -585,21 +585,23 @@ func attachedSegments[T any](q *QueueConsumer[T]) []int64 {
 
 // fakeReceivers creates fakeReceivers as the consumers of segments.
 type fakeReceivers struct {
-	mu       sync.Mutex
-	bySeg    map[int64][]*fakeReceiver // the receivers created for each segment, in order
-	tries    map[int64]int             // the subscribes of each segment
-	failNext map[int64][]error         // the outcomes of the next subscribes of a segment
-	held     map[int64]chan struct{}   // the segments whose subscribes wait until released
-	waiting  map[int64]chan struct{}   // closed once a subscribe of a held segment waits
+	mu         sync.Mutex
+	bySeg      map[int64][]*fakeReceiver // the receivers created for each segment, in order
+	tries      map[int64]int             // the subscribes of each segment
+	failNext   map[int64][]error         // the outcomes of the next subscribes of a segment
+	held       map[int64]chan struct{}   // the segments whose subscribes wait until released
+	waiting    map[int64]chan struct{}   // closed once a subscribe of a held segment waits
+	streamSegs map[int64]assignedSegment // the segment of the last stream subscribe of each id
 }
 
 func newFakeReceivers() *fakeReceivers {
 	return &fakeReceivers{
-		bySeg:    make(map[int64][]*fakeReceiver),
-		tries:    make(map[int64]int),
-		failNext: make(map[int64][]error),
-		held:     make(map[int64]chan struct{}),
-		waiting:  make(map[int64]chan struct{}),
+		bySeg:      make(map[int64][]*fakeReceiver),
+		tries:      make(map[int64]int),
+		failNext:   make(map[int64][]error),
+		held:       make(map[int64]chan struct{}),
+		waiting:    make(map[int64]chan struct{}),
+		streamSegs: make(map[int64]assignedSegment),
 	}
 }
 
@@ -622,25 +624,76 @@ func (fr *fakeReceivers) fail(id int64, errs ...error) {
 }
 
 func (fr *fakeReceivers) subscribe(seg segment) (segmentReceiver, error) {
+	r, err := fr.newReceiver(seg.id)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// subscribeStream subscribes a stream consumer to seg, as subscribe does, and records seg.
+func (fr *fakeReceivers) subscribeStream(seg assignedSegment) (streamReceiver, error) {
 	fr.mu.Lock()
-	if held, ok := fr.held[seg.id]; ok {
-		w := fr.waiting[seg.id]
-		delete(fr.held, seg.id)
-		delete(fr.waiting, seg.id)
+	fr.streamSegs[seg.id] = seg
+	fr.mu.Unlock()
+	r, err := fr.newReceiver(seg.id)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// newReceiver is a subscribe of segment id: it waits while the segment is held, then fails with
+// the next error queued by fail, if any, or creates a receiver.
+func (fr *fakeReceivers) newReceiver(id int64) (*fakeReceiver, error) {
+	fr.mu.Lock()
+	if held, ok := fr.held[id]; ok {
+		w := fr.waiting[id]
+		delete(fr.held, id)
+		delete(fr.waiting, id)
 		fr.mu.Unlock()
 		close(w)
 		<-held
 		fr.mu.Lock()
 	}
 	defer fr.mu.Unlock()
-	fr.tries[seg.id]++
-	if errs := fr.failNext[seg.id]; len(errs) > 0 {
-		fr.failNext[seg.id] = errs[1:]
+	fr.tries[id]++
+	if errs := fr.failNext[id]; len(errs) > 0 {
+		fr.failNext[id] = errs[1:]
 		return nil, errs[0]
 	}
 	r := &fakeReceiver{msgs: make(chan pulsar.Message, 16), closed: make(chan struct{})}
-	fr.bySeg[seg.id] = append(fr.bySeg[seg.id], r)
+	fr.bySeg[id] = append(fr.bySeg[id], r)
 	return r, nil
+}
+
+// streamSegment returns the segment of the last stream subscribe of segment id.
+func (fr *fakeReceivers) streamSegment(id int64) assignedSegment {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	return fr.streamSegs[id]
+}
+
+// all returns every receiver created so far.
+func (fr *fakeReceivers) all() []*fakeReceiver {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	var out []*fakeReceiver
+	for _, rs := range fr.bySeg {
+		out = append(out, rs...)
+	}
+	return out
+}
+
+// open returns the number of receivers that are not closed.
+func (fr *fakeReceivers) open() int {
+	n := 0
+	for _, r := range fr.all() {
+		if !r.isClosed() {
+			n++
+		}
+	}
+	return n
 }
 
 // receiver returns the last receiver created for segment id, or nil.
@@ -659,19 +712,25 @@ func (fr *fakeReceivers) attempts(id int64) int {
 	return fr.tries[id]
 }
 
-// fakeReceiver is a segmentReceiver that delivers the messages passed to deliver and records the
-// acks and nacks.
+// fakeReceiver is a segmentReceiver and a streamReceiver that delivers the messages passed to
+// deliver and records the acks, cumulative acks, nacks and closes.
 type fakeReceiver struct {
 	msgs chan pulsar.Message
 
-	mu        sync.Mutex
-	acks      []pulsar.MessageID
-	nacks     []pulsar.MessageID
-	closeOnce sync.Once
-	closed    chan struct{}
+	mu         sync.Mutex
+	acks       []pulsar.MessageID
+	cumulative []pulsar.MessageID
+	nacks      []pulsar.MessageID
+	ackHook    func() error // see setAckHook
+	closes     int
+	closeOnce  sync.Once
+	closed     chan struct{}
 }
 
-var _ segmentReceiver = (*fakeReceiver)(nil)
+var (
+	_ segmentReceiver = (*fakeReceiver)(nil)
+	_ streamReceiver  = (*fakeReceiver)(nil)
+)
 
 // deliver makes Receive return a message with the given id and payload.
 func (f *fakeReceiver) deliver(id pulsar.MessageID, payload string) {
@@ -704,10 +763,46 @@ func (f *fakeReceiver) AckID(id pulsar.MessageID) error {
 	if p := id.PartitionIdx(); p != 0 {
 		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
 	}
+	if err := f.runAckHook(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.acks = append(f.acks, id)
 	return nil
+}
+
+// AckIDCumulative records the cumulative ack of id. It fails for an id whose partition index is
+// not 0, as AckID does.
+func (f *fakeReceiver) AckIDCumulative(id pulsar.MessageID) error {
+	if p := id.PartitionIdx(); p != 0 {
+		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
+	}
+	if err := f.runAckHook(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cumulative = append(f.cumulative, id)
+	return nil
+}
+
+// setAckHook makes every later AckID and AckIDCumulative call hook first, outside the receiver's
+// lock, and fail with the error hook returns, if any, without recording the ack.
+func (f *fakeReceiver) setAckHook(hook func() error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ackHook = hook
+}
+
+func (f *fakeReceiver) runAckHook() error {
+	f.mu.Lock()
+	hook := f.ackHook
+	f.mu.Unlock()
+	if hook == nil {
+		return nil
+	}
+	return hook()
 }
 
 // NackID records the nack of id. Like the v4 consumer of a segment, it drops an id whose partition
@@ -721,7 +816,19 @@ func (f *fakeReceiver) NackID(id pulsar.MessageID) {
 	f.nacks = append(f.nacks, id)
 }
 
-func (f *fakeReceiver) Close() { f.closeOnce.Do(func() { close(f.closed) }) }
+func (f *fakeReceiver) Close() {
+	f.mu.Lock()
+	f.closes++
+	f.mu.Unlock()
+	f.closeOnce.Do(func() { close(f.closed) })
+}
+
+// closeCount returns the number of Close calls.
+func (f *fakeReceiver) closeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closes
+}
 
 func (f *fakeReceiver) isClosed() bool {
 	select {
@@ -736,6 +843,12 @@ func (f *fakeReceiver) acked() []pulsar.MessageID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.acks)
+}
+
+func (f *fakeReceiver) cumulativeAcked() []pulsar.MessageID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cumulative)
 }
 
 func (f *fakeReceiver) nacked() []pulsar.MessageID {

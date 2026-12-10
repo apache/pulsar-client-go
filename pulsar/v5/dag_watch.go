@@ -68,6 +68,9 @@ type dagWatch struct {
 	mu     sync.Mutex
 	events []dagWatchEvent // guarded by mu
 	wake   chan struct{}   // capacity 1: events are queued
+	// cnx is the connection of the registered session, nil if none. The event goroutine writes
+	// it under mu and may read it without.
+	cnx internal.Connection
 
 	dialed chan dialResult // capacity 1: the result of the dial in flight
 
@@ -81,7 +84,6 @@ type dagWatch struct {
 	done      chan struct{} // closed when the event goroutine has exited
 
 	// Owned by the event goroutine.
-	cnx       internal.Connection
 	sessionID uint64 // the registered session, 0 if none
 	backoff   *backoff
 	retry     *time.Timer // the pending reconnect, if any
@@ -151,6 +153,13 @@ func (w *dagWatch) start(ctx context.Context) (*segmentLayout, error) {
 		return nil, w.initErr
 	}
 	return w.layout.Load(), nil
+}
+
+// connection returns the connection of the registered session, or nil if there is none.
+func (w *dagWatch) connection() internal.Connection {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cnx
 }
 
 // current returns the last applied layout, or nil before the initial one.
@@ -265,7 +274,9 @@ func (w *dagWatch) attach(r dialResult) {
 		w.retryOrFail(newError(CategoryNotConnected, "cannot register the DAG-watch session", err))
 		return
 	}
+	w.mu.Lock()
 	w.cnx, w.sessionID = r.cnx, id
+	w.mu.Unlock()
 	err := w.deps.rpc.RequestOnCnxNoWait(context.Background(), r.cnx, pb.BaseCommand_SCALABLE_TOPIC_LOOKUP,
 		&pb.CommandScalableTopicLookup{
 			SessionId:       proto.Uint64(id),
@@ -363,7 +374,9 @@ func (w *dagWatch) detach() {
 	if w.cnx != nil {
 		w.cnx.UnregisterScalableSession(internal.ScalableSessionDagWatch, w.sessionID)
 	}
+	w.mu.Lock()
 	w.cnx, w.sessionID = nil, 0
+	w.mu.Unlock()
 }
 
 // shutdown runs as the event goroutine exits: it closes the registered session, if any, and

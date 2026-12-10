@@ -37,6 +37,8 @@ type ClientInternals struct {
 	MemLimit         internal.MemoryLimitController
 	Logger           log.Logger
 	OperationTimeout time.Duration
+	// TLSEnabled reports whether the client connects with TLS.
+	TLSEnabled bool
 }
 
 // SegmentProducerOptions customizes a v4 producer that publishes to one segment. When such a
@@ -75,7 +77,12 @@ type SegmentProducerOptions struct {
 }
 
 // SegmentConsumerOptions customizes a v4 consumer that subscribes to one segment.
-type SegmentConsumerOptions struct{} // later plans add fields
+type SegmentConsumerOptions struct {
+	// EntryBucketDispatch makes the consumer subscribe with KeySharedMeta.entryBucketDispatch, so
+	// the broker routes whole entries by their entry_hash_min/max stamp. It is meaningful only
+	// with a Key_Shared STICKY policy whose HashRanges are the segment's bucket boundary list.
+	EntryBucketDispatch bool
+}
 
 // Hooks registered by package pulsar.
 var (
