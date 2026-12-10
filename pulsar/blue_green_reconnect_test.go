@@ -2189,8 +2189,9 @@ func TestProducerDirectToProxyMigrationHandoffUsesAssigningConnProxyMode(t *test
 			if calls.Add(1) == 1 {
 				// While the PRODUCER request to green-broker-a (via green-proxy) is in
 				// flight, green-broker-a closes and assigns green-broker-b. The retry
-				// must still dial green-broker-b via green-proxy even though the
-				// pre-migration connection was direct.
+				// must still dial green-broker-b via green-proxy. This is an
+				// end-to-end handoff check: grabCnx keeps the new proxied connection,
+				// so it does not exercise the stored-vs-assigning proxy-mode mismatch.
 				mc := cnx.(*migrationMockConn)
 				go func() {
 					mc.mu.Lock()
@@ -2255,7 +2256,7 @@ func TestProducerDirectToProxyMigrationHandoffUsesAssigningConnProxyMode(t *test
 		{logicalHost: "green-broker-a:6650", physicalHost: "green-proxy:6650"},
 		{logicalHost: "green-broker-b:6650", physicalHost: "green-proxy:6650"},
 	}, pool.getDials(),
-		"handoff retry must dial green-broker-b via green-proxy rather than using restored direct blue conn")
+		"handoff retry must dial green-broker-b via green-proxy when the assigning connection was proxied")
 	assert.Equal(t, greenProxiedB, p._getConn())
 }
 
