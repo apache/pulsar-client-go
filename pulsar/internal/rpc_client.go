@@ -77,6 +77,20 @@ type RPCClient interface {
 	LookupService(URL string) (LookupService, error)
 }
 
+// ProducerRequester sends a PRODUCER command and reports the answers that say the producer is not
+// ready yet. The RPC client implements it.
+type ProducerRequester interface {
+	// RequestProducerOnCnx is RequestOnCnx for the PRODUCER command cmd. onNotReady, when set, is
+	// called each time the broker answers that the producer is not ready yet, as while a
+	// WaitForExclusive producer waits for exclusive access. It runs on the calling goroutine,
+	// which then waits for the next answer without a timeout, as RequestOnCnx does, so it must not
+	// block.
+	RequestProducerOnCnx(cnx Connection, requestID uint64, cmd *pb.CommandProducer,
+		onNotReady func()) (*RPCResult, error)
+}
+
+var _ ProducerRequester = (*rpcClient)(nil)
+
 type rpcClient struct {
 	pool                    ConnectionPool
 	requestTimeout          time.Duration
@@ -182,6 +196,18 @@ func (c *rpcClient) RequestWithCnxKeySuffix(logicalAddr *url.URL, physicalAddr *
 
 func (c *rpcClient) RequestOnCnx(cnx Connection, requestID uint64, cmdType pb.BaseCommand_Type,
 	message proto.Message) (*RPCResult, error) {
+	return c.requestOnCnx(cnx, requestID, cmdType, message, nil)
+}
+
+func (c *rpcClient) RequestProducerOnCnx(cnx Connection, requestID uint64, cmd *pb.CommandProducer,
+	onNotReady func()) (*RPCResult, error) {
+	return c.requestOnCnx(cnx, requestID, pb.BaseCommand_PRODUCER, cmd, onNotReady)
+}
+
+// requestOnCnx is RequestOnCnx, which also calls onNotReady, when it is set, for each answer that
+// says the producer is not ready yet.
+func (c *rpcClient) requestOnCnx(cnx Connection, requestID uint64, cmdType pb.BaseCommand_Type,
+	message proto.Message, onNotReady func()) (*RPCResult, error) {
 	c.metrics.RPCRequestCount.Inc()
 
 	ch := make(chan result, 1)
@@ -202,6 +228,9 @@ func (c *rpcClient) RequestOnCnx(cnx Connection, requestID uint64, cmdType pb.Ba
 			if res.error == nil && res.Response != nil && *res.RPCResult.Response.Type == pb.BaseCommand_PRODUCER_SUCCESS {
 				if !res.RPCResult.Response.ProducerSuccess.GetProducerReady() {
 					timeoutCh = nil
+					if onNotReady != nil {
+						onNotReady()
+					}
 					break
 				}
 			}

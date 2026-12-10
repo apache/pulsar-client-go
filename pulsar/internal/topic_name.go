@@ -39,7 +39,40 @@ const (
 	publicTenant           = "public"
 	defaultNamespace       = "default"
 	partitionedTopicSuffix = "-partition-"
+
+	// DomainTopic is the domain of a scalable topic (topic://tenant/namespace/name).
+	DomainTopic = "topic"
+	// DomainSegment is the domain of a segment of a scalable topic
+	// (segment://tenant/namespace/parent/descriptor).
+	DomainSegment = "segment"
 )
+
+// IsScalableDomain reports whether the topic uses the scalable-topics domains (topic:// or segment://).
+func IsScalableDomain(tn *TopicName) bool {
+	return tn != nil && (tn.Domain == DomainTopic || tn.Domain == DomainSegment)
+}
+
+// parseScalableTopicName parses topic:// and segment:// names. For a segment, Topic is "<parent>/<descriptor>".
+func parseScalableTopicName(domain, rest, full string) (*TopicName, error) {
+	parts := strings.SplitN(rest, "/", 3)
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return nil, errors.New("Invalid topic name: " + full)
+	}
+	last := parts[2]
+	slashes := strings.Count(last, "/")
+	if (domain == DomainTopic && slashes != 0) ||
+		(domain == DomainSegment && (slashes != 1 || strings.HasPrefix(last, "/") || strings.HasSuffix(last, "/"))) {
+		return nil, errors.New("Invalid topic name: " + full)
+	}
+	return &TopicName{
+		Domain:    domain,
+		Tenant:    parts[0],
+		Namespace: parts[0] + "/" + parts[1],
+		Topic:     last,
+		Name:      full,
+		Partition: -1,
+	}, nil
+}
 
 // ParseTopicName parse the given topic name and return TopicName.
 func ParseTopicName(topic string) (*TopicName, error) {
@@ -69,6 +102,9 @@ func ParseTopicName(topic string) (*TopicName, error) {
 	// legacy: persistent://tenant/cluster/namespace/topic
 	parts := strings.SplitN(topic, "://", 2)
 	domain := parts[0]
+	if domain == DomainTopic || domain == DomainSegment {
+		return parseScalableTopicName(domain, parts[1], topic)
+	}
 	if domain != "persistent" && domain != "non-persistent" {
 		return nil, errors.New("Invalid topic domain: " + domain)
 	}

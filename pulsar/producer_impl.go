@@ -150,7 +150,9 @@ func newProducer(client *client, options *ProducerOptions) (*producer, error) {
 		return nil, err
 	}
 
-	p.stopDiscovery = p.runBackgroundPartitionDiscovery(options.PartitionsAutoDiscoveryInterval)
+	if options.segment == nil {
+		p.stopDiscovery = p.runBackgroundPartitionDiscovery(options.PartitionsAutoDiscoveryInterval)
+	}
 
 	p.metrics.ProducersOpened.Inc()
 	return p, nil
@@ -183,9 +185,16 @@ func (p *producer) runBackgroundPartitionDiscovery(period time.Duration) (cancel
 }
 
 func (p *producer) internalCreatePartitionsProducers() error {
-	partitions, err := p.client.TopicPartitions(p.topic)
-	if err != nil {
-		return err
+	var partitions []string
+	var err error
+	if p.options.segment != nil {
+		// a segment is a single non-partitioned topic; no metadata lookup is needed
+		partitions = []string{p.topic}
+	} else {
+		partitions, err = p.client.TopicPartitions(p.topic)
+		if err != nil {
+			return err
+		}
 	}
 
 	oldNumPartitions := 0
@@ -353,7 +362,9 @@ func (p *producer) FlushWithCtx(ctx context.Context) error {
 func (p *producer) Close() {
 	var waits []func()
 	p.closeOnce.Do(func() {
-		p.stopDiscovery()
+		if p.stopDiscovery != nil {
+			p.stopDiscovery()
+		}
 
 		producers := p.getProducers()
 		for _, pp := range producers {

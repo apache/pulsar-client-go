@@ -1,0 +1,94 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+// Package v5bridge lets the V5 client package reuse v4 internals without
+// adding anything to the v4 public API. It must not import package pulsar,
+// so the v4 types are passed as `any` and registered by package pulsar.
+package v5bridge
+
+import (
+	"context"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar/internal"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+)
+
+// ClientInternals exposes the internals of a v4 client.
+type ClientInternals struct {
+	CnxPool          internal.ConnectionPool
+	RPCClient        internal.RPCClient
+	LookupService    internal.LookupService
+	MemLimit         internal.MemoryLimitController
+	Logger           log.Logger
+	OperationTimeout time.Duration
+}
+
+// SegmentProducerOptions customizes a v4 producer that publishes to one segment. When such a
+// producer is closed while it reconnects and waits for the broker to accept it, as while it waits
+// for exclusive access again, its PRODUCER request fails, the broker is told to close the
+// producer, and the reconnection ends.
+type SegmentProducerOptions struct {
+	// AccessMode overrides ProducerOptions.ProducerAccessMode.
+	AccessMode pb.ProducerAccessMode
+	// InitialSequenceID, when set, makes the first message use InitialSequenceID+1.
+	InitialSequenceID *int64
+	// EntryBucketSplits are the bucket boundaries when batching; nil means one bucket.
+	EntryBucketSplits []uint32
+	// MemoryAdmittedUpstream means the caller admitted the memory of each message and holds it
+	// until the send completes, so the segment producer neither reserves nor releases client
+	// memory, and never blocks on it. The caller must also release the memory of a send that the
+	// producer never calls back, as when the producer closes itself and drops its batched
+	// messages. The pending-message semaphore still applies, so callers must not call SendAsync
+	// from a send callback or connection goroutine.
+	MemoryAdmittedUpstream bool
+	// CreateCtx, when set, bounds the wait for the broker to accept the producer when it is created,
+	// as while a WaitForExclusive producer waits for exclusive access. Once it ends, the PRODUCER
+	// request fails with an error that wraps its cause, the broker is told to close the producer,
+	// and the creation fails. It does not apply to the reconnections of the producer, which end
+	// when the producer is closed.
+	CreateCtx context.Context
+	// ExclusiveAccessLost, when set, is called when the producer, once created, reconnects and the
+	// broker answers that it must wait for exclusive access again (a ProducerSuccess that is not
+	// ready), as when another WaitForExclusive producer was granted the segment while it was
+	// disconnected, including after it dropped a stale topic epoch. The broker answers so as well
+	// when it still holds the producer's own registration from a connection that it has not yet
+	// seen die (a half-open connection): the producer cannot tell the two apart. It runs on the
+	// producer's reconnection goroutine, which then waits until the broker grants the access or the
+	// producer is closed, so it must not block, nor close the producer itself.
+	ExclusiveAccessLost func()
+}
+
+// SegmentConsumerOptions customizes a v4 consumer that subscribes to one segment.
+type SegmentConsumerOptions struct{} // later plans add fields
+
+// Hooks registered by package pulsar.
+var (
+	ClientInternalsOf func(client any) (*ClientInternals, bool)
+	// CreateSegmentProducer takes a pulsar.ProducerOptions and returns a pulsar.Producer.
+	CreateSegmentProducer func(client any, options any, seg SegmentProducerOptions) (any, error)
+	SubscribeSegment      func(client any, options any, seg SegmentConsumerOptions) (any, error)
+	MessageSequenceID     func(msg any) (int64, bool)
+	// BatchIndexAckID takes a pulsar.MessageID that names one message of a batch, with a batch
+	// index of 0 or more in a batch of more than one message, and that has no batch tracker, as an
+	// id restored from its bytes. It returns a pulsar.MessageID for the same message with a fresh
+	// batch tracker of the id's batch size, so that a consumer with batch-index acknowledgment
+	// acknowledges only that message instead of the whole batch. It reports false for any other
+	// id, which needs no change.
+	BatchIndexAckID func(id any) (any, bool)
+)
