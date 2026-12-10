@@ -1127,6 +1127,90 @@ func TestCloseWaitsForBatchErrorCallback(t *testing.T) {
 	require.EqualValues(t, 1, enc.calls.Load())
 }
 
+// expandingEncryptor prepends overhead bytes to every payload, so a payload that fits the max
+// message size uncompressed can exceed it once encrypted, which is when serializeMessage returns
+// ErrExceedMaxMessageSize.
+type expandingEncryptor struct {
+	overhead int
+}
+
+func (e *expandingEncryptor) Encrypt(payload []byte, _ *pb.MessageMetadata) ([]byte, error) {
+	out := make([]byte, e.overhead, e.overhead+len(payload))
+	return append(out, payload...), nil
+}
+
+// smallMaxWriteConnection reports a small max message size and counts the frames written to it.
+type smallMaxWriteConnection struct {
+	dummyConnection
+	writes atomic.Int32
+}
+
+func (c *smallMaxWriteConnection) WriteData(_ context.Context, _ internal.Buffer) { c.writes.Add(1) }
+
+func (c *smallMaxWriteConnection) GetMaxMessageSize() int32 { return 1024 }
+
+// Regression for #1642: when one batch of the key-based batcher fails to serialize with
+// ErrExceedMaxMessageSize, the remaining batches must still be written, so their send callbacks
+// run. FlushBatches has already reset the builder, so a flush that returns after failing the
+// oversized batch drops the remaining batches: they are never written and never failed, and their
+// callbacks never run.
+func TestFlushWritesRemainingBatchesWhenOneExceedsMaxMessageSize(t *testing.T) {
+	p := newClosableTestProducer(t, 10)
+	cnx := &smallMaxWriteConnection{}
+	p._setConn(cnx)
+
+	// The builder's max message size matches the connection's, as when the producer connects. The
+	// overhead pushes a 900-byte payload past the 1024-byte limit once encrypted.
+	enc := &expandingEncryptor{overhead: 512}
+	bb, err := internal.NewKeyBasedBatchBuilder(1000, 128*1024, 1024, "test", 1,
+		pb.CompressionType_NONE, compression.Level(0), buffersPool, p.client.metrics, p.log, enc)
+	require.NoError(t, err)
+	p.batchBuilder = bb
+	p.encryptor = enc
+	p.sequenceIDGenerator = new(uint64)
+
+	// The payload of key "big" fits the max message size uncompressed (900 <= 1024), but its
+	// encrypted payload (900 + 512) plus metadata does not, so its batch fails to serialize.
+	bigErr := make(chan error, 1)
+	bigSR := prepareSend(t, p, &ProducerMessage{Key: "big", Payload: make([]byte, 900)}, false)
+	bigSR.callback = func(_ MessageID, _ *ProducerMessage, err error) { bigErr <- err }
+	p.internalSend(bigSR)
+
+	// The payload of key "small" fits even encrypted, so its batch serializes fine.
+	smallErr := make(chan error, 1)
+	smallSR := prepareSend(t, p, &ProducerMessage{Key: "small", Payload: []byte("payload")}, false)
+	smallSR.callback = func(_ MessageID, _ *ProducerMessage, err error) { smallErr <- err }
+	p.internalSend(smallSR)
+	require.Zero(t, p.pendingQueue.Size(), "the messages must be held in the open batches")
+
+	// The flush the event loop runs for the batch ticker or an explicit Flush.
+	p.internalFlushCurrentBatch()
+
+	// The oversized batch fails its callback with the serialize error.
+	select {
+	case err := <-bigErr:
+		require.ErrorIs(t, err, internal.ErrExceedMaxMessageSize)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the oversized batch did not fail its callback")
+	}
+
+	// The remaining batch must be written, not dropped.
+	require.EqualValues(t, 1, cnx.writes.Load(), "the batch of the second key was dropped without being written")
+	require.Equal(t, 1, p.pendingQueue.Size())
+
+	// The broker's receipt for the written batch completes the send.
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(1),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+	})
+	select {
+	case err := <-smallErr:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the send of the second key never completed")
+	}
+}
+
 // goroutineID must tell goroutines apart. Otherwise Close stops waiting for the send error callbacks.
 func TestGoroutineID(t *testing.T) {
 	id := goroutineID()
