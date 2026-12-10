@@ -153,6 +153,9 @@ type partitionProducer struct {
 	ctx                  context.Context
 	cancelFunc           context.CancelFunc
 	backOffPolicyFunc    func() backoff.Policy
+	// created is set once newPartitionProducer has connected the producer: every later grabCnx is a
+	// reconnection. It is written before the event loop starts, and only read after.
+	created bool
 }
 
 type schemaCache struct {
@@ -268,6 +271,7 @@ func newPartitionProducer(client *client, topic string, options *ProducerOptions
 	})
 
 	p.log.WithField("cnx", p._getConn().ID()).Info("Created producer")
+	p.created = true
 	p.setProducerState(producerReady)
 
 	if p.options.SendTimeout > 0 {
@@ -345,7 +349,7 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 		Schema:                   pbSchema,
 		Epoch:                    proto.Uint64(atomic.LoadUint64(&p.epoch)),
 		UserProvidedProducerName: proto.Bool(p.userProvidedProducerName),
-		ProducerAccessMode:       toProtoProducerAccessMode(p.options.ProducerAccessMode).Enum(),
+		ProducerAccessMode:       producerAccessModeFor(p.options).Enum(),
 		InitialSubscriptionName:  proto.String(p.options.initialSubscriptionName),
 	}
 
@@ -375,12 +379,25 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 		p.log.WithError(err).Errorf("Failed to register listener: {%d}", p.producerID)
 	}
 
-	res, err := p.client.rpcClient.RequestOnCnx(connectCtx, cnx, id, pb.BaseCommand_PRODUCER, cmdProducer)
+	cancelled := false
+	var stopCancel func() bool
+	waitCtx, waitEnd, onNotReady := p.segmentConnectHooks()
+	if waitCtx != nil {
+		// A segment producer whose wait ends while the broker has not accepted it, as while it waits
+		// for exclusive access, fails the request, and tells the broker to close it.
+		stopCancel = context.AfterFunc(waitCtx, func() {
+			cnx.CloseRequest(id, fmt.Errorf("%s: %w", waitEnd, context.Cause(waitCtx)))
+		})
+	}
+	res, err := p.requestProducer(connectCtx, cnx, id, cmdProducer, onNotReady)
+	if stopCancel != nil {
+		cancelled = !stopCancel()
+	}
 	err = mergeConnectCancelError(err, finishConnect())
 	if err != nil {
 		p._getConn().UnregisterListener(p.producerID)
 		p.log.WithError(err).Error("Failed to create producer at send PRODUCER request")
-		if errors.Is(err, internal.ErrRequestTimeOut) {
+		if errors.Is(err, internal.ErrRequestTimeOut) || cancelled {
 			id := p.client.rpcClient.NewRequestID()
 			_, _ = p.client.rpcClient.RequestOnCnx(context.Background(), cnx, id, pb.BaseCommand_CLOSE_PRODUCER,
 				&pb.CommandCloseProducer{
@@ -409,6 +426,12 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 	}
 
 	if p.sequenceIDGenerator == nil {
+		p.sequenceIDGenerator = initialSequenceIDGenerator(p.options)
+		if p.sequenceIDGenerator != nil {
+			atomic.StoreInt64(&p.lastSequenceID, *p.options.segment.InitialSequenceID)
+		}
+	}
+	if p.sequenceIDGenerator == nil {
 		nextSequenceID := uint64(res.Response.ProducerSuccess.GetLastSequenceId() + 1)
 		p.sequenceIDGenerator = &nextSequenceID
 	}
@@ -420,9 +443,15 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 	}
 
 	if !p.options.DisableBatching && p.batchBuilder == nil {
-		provider, err := GetBatcherBuilderProvider(p.options.BatcherBuilderType)
-		if err != nil {
-			return err
+		var provider internal.BatcherBuilderProvider
+		var err error
+		if p.options.segment != nil {
+			provider = internal.NewEntryBucketBatcherBuilderProvider(p.options.segment.EntryBucketSplits)
+		} else {
+			provider, err = GetBatcherBuilderProvider(p.options.BatcherBuilderType)
+			if err != nil {
+				return err
+			}
 		}
 		maxMessageSize := uint32(p._getConn().GetMaxMessageSize())
 		p.batchBuilder, err = provider(p.options.BatchingMaxMessages, p.options.BatchingMaxSize,
@@ -902,9 +931,10 @@ func (p *partitionProducer) reconnectToBroker(connectionClosed *connectionClosed
 // retrying, instead of permanently fencing the producer. This only applies to
 // WaitForExclusive producers rejected because the topic epoch has already
 // moved forward: on the next attempt the broker either grants the ownership
-// back with a new epoch or queues the producer behind the current owner.
+// back with a new epoch or queues the producer behind the current owner. The
+// access mode is the one the producer requests (see producerAccessModeFor).
 func (p *partitionProducer) canRecoverFromFenced(errMsg string) bool {
-	return p.options.ProducerAccessMode == ProducerAccessModeWaitForExclusive &&
+	return producerAccessModeFor(p.options) == pb.ProducerAccessMode_WaitForExclusive &&
 		p.topicEpoch != nil &&
 		strings.Contains(errMsg, errMsgTopicEpochMoved)
 }
@@ -1887,7 +1917,8 @@ func (p *partitionProducer) ReceivedSendReceipt(response *pb.CommandSendReceipt)
 	p.metrics.PublishRPCLatency.Observe(float64(now-sentAt.UnixNano()) / 1.0e9)
 	batchSize := int32(len(pi.sendRequests))
 	// For a batch, pi.sequenceID is the first message's id and the receipt's highest_sequence_id
-	// is the last message's id.
+	// is the last message's id. For an entry-bucket batch of a segment producer, pi.sequenceID is
+	// already the last message's id, and the batch has no highest_sequence_id.
 	lastSequenceID := int64(pi.sequenceID)
 	if highest := int64(response.GetHighestSequenceId()); highest > lastSequenceID {
 		lastSequenceID = highest
@@ -2539,10 +2570,13 @@ func (sr *sendRequest) releasePermits() {
 	}
 }
 
-// releaseMemory returns the client memory reserved by sr, if it still holds it.
+// releaseMemory returns the client memory reserved by sr, if it still holds it. A producer whose
+// memory is admitted upstream reserved none (see reserveMem), so only the gauge is updated.
 func (sr *sendRequest) releaseMemory() {
 	if sr.memLimit != nil {
-		sr.memLimit.ReleaseMemory(sr.reservedMem)
+		if !sr.producer.memoryAdmittedUpstream() {
+			sr.memLimit.ReleaseMemory(sr.reservedMem)
+		}
 		sr.producer.metrics.BytesPending.Sub(float64(sr.reservedMem))
 		sr.memLimit = nil
 	}
@@ -2551,6 +2585,10 @@ func (sr *sendRequest) releaseMemory() {
 func (p *partitionProducer) blockIfQueueFull() bool {
 	// DisableBlockIfQueueFull == false means enable block
 	return !p.options.DisableBlockIfQueueFull
+}
+
+func (p *partitionProducer) memoryAdmittedUpstream() bool {
+	return p.options.segment != nil && p.options.segment.MemoryAdmittedUpstream
 }
 
 // contextExpiredError is returned when the send context ends while a send waits for resources.
@@ -2600,11 +2638,15 @@ func (p *partitionProducer) reserveMem(sr *sendRequest) error {
 		requiredMem = int64(sr.compressedSize)
 	}
 
-	if p.blockIfQueueFull() {
+	switch {
+	case p.memoryAdmittedUpstream():
+		// The caller admitted the memory of the message and holds it until the send completes: the
+		// producer neither reserves nor releases it (see sendRequest.releaseMemory), and only counts it.
+	case p.blockIfQueueFull():
 		if !p.client.memLimit.ReserveMemory(sr.ctx, requiredMem) {
 			return contextExpiredError(sr.ctx)
 		}
-	} else {
+	default:
 		if !p.client.memLimit.TryReserveMemory(requiredMem) {
 			return ErrMemoryBufferIsFull
 		}
@@ -2690,6 +2732,64 @@ func (c *chunkRecorder) setFirstChunkID(msgID *messageID) {
 
 func (c *chunkRecorder) setLastChunkID(msgID *messageID) {
 	c.chunkedMsgID.messageID = msgID
+}
+
+// RecoversFromSendError reports whether a send error that the connection does not otherwise handle
+// makes only this producer reconnect, rather than close the connection (see
+// internal.SendErrorRecoverer). A segment producer does: when a segment is sealed, the writes in
+// flight to it can fail with a PersistenceError, and closing the connection would lose the receipts
+// of the messages that the producers of the other segments have in flight, which the V5 producer
+// would then send again to their successors once those segments are sealed too. A v4 producer
+// closes the connection, as before.
+func (p *partitionProducer) RecoversFromSendError() bool {
+	return p.options.segment != nil
+}
+
+func producerAccessModeFor(o *ProducerOptions) pb.ProducerAccessMode {
+	if o.segment != nil {
+		return o.segment.AccessMode
+	}
+	return toProtoProducerAccessMode(o.ProducerAccessMode)
+}
+
+// segmentConnectHooks returns what bounds and observes the connection in progress of a segment
+// producer: the ctx whose end fails the PRODUCER request, and makes the producer tell the broker to
+// close it, with the reason the request then fails with; and the function to call when the broker
+// answers that the producer must wait for exclusive access. While newPartitionProducer creates the
+// producer, that ctx is its creation ctx, if any, and there is no such function: that wait is the
+// creation's. On a reconnection, that ctx is the producer's, which Close ends, and the function is
+// ExclusiveAccessLost, if any. A v4 producer has none of them, and connects as before.
+func (p *partitionProducer) segmentConnectHooks() (ctx context.Context, reason string, onNotReady func()) {
+	seg := p.options.segment
+	switch {
+	case seg == nil:
+		return nil, "", nil
+	case !p.created:
+		return seg.CreateCtx, "the creation of the producer was cancelled", nil
+	default:
+		return p.ctx, "the producer was closed while it reconnected", seg.ExclusiveAccessLost
+	}
+}
+
+// requestProducer sends cmd, the PRODUCER command with request id id, on cnx, and fails when ctx
+// ends. onNotReady, when set, is called each time the broker answers that the producer is not ready
+// yet (see internal.ProducerRequester); a producer without it sends the command with RequestOnCnx.
+func (p *partitionProducer) requestProducer(ctx context.Context, cnx internal.Connection, id uint64,
+	cmd *pb.CommandProducer, onNotReady func()) (*internal.RPCResult, error) {
+	if r, ok := p.client.rpcClient.(internal.ProducerRequester); ok && onNotReady != nil {
+		return r.RequestProducerOnCnx(ctx, cnx, id, cmd, onNotReady)
+	}
+	return p.client.rpcClient.RequestOnCnx(ctx, cnx, id, pb.BaseCommand_PRODUCER, cmd)
+}
+
+// initialSequenceIDGenerator returns the sequence id generator for a segment producer
+// with an explicit initial sequence id, or nil when unset.
+func initialSequenceIDGenerator(o *ProducerOptions) *uint64 {
+	if o.segment == nil || o.segment.InitialSequenceID == nil {
+		return nil
+	}
+	next := uint64(*o.segment.InitialSequenceID + 1)
+	return &next
 }
 
 func toProtoProducerAccessMode(accessMode ProducerAccessMode) pb.ProducerAccessMode {

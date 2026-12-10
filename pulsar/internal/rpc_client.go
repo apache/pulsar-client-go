@@ -85,6 +85,20 @@ type RPCClient interface {
 	LookupService(URL string) (LookupService, error)
 }
 
+// ProducerRequester sends a PRODUCER command and reports the answers that say the producer is not
+// ready yet. The RPC client implements it.
+type ProducerRequester interface {
+	// RequestProducerOnCnx is RequestOnCnx for the PRODUCER command cmd. onNotReady, when set, is
+	// called each time the broker answers that the producer is not ready yet, as while a
+	// WaitForExclusive producer waits for exclusive access. It runs on the calling goroutine,
+	// which then waits for the next answer without a client-side timeout, as RequestOnCnx does, so
+	// it must not block. Only the end of ctx then ends the wait.
+	RequestProducerOnCnx(ctx context.Context, cnx Connection, requestID uint64, cmd *pb.CommandProducer,
+		onNotReady func()) (*RPCResult, error)
+}
+
+var _ ProducerRequester = (*rpcClient)(nil)
+
 type rpcClient struct {
 	pool                    ConnectionPool
 	requestTimeout          time.Duration
@@ -195,6 +209,18 @@ func (c *rpcClient) RequestWithCnxKeySuffix(logicalAddr *url.URL, physicalAddr *
 // timeout, leaving only caller cancellation able to interrupt the wait.
 func (c *rpcClient) RequestOnCnx(ctx context.Context, cnx Connection, requestID uint64,
 	cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error) {
+	return c.requestOnCnx(ctx, cnx, requestID, cmdType, message, nil)
+}
+
+func (c *rpcClient) RequestProducerOnCnx(ctx context.Context, cnx Connection, requestID uint64,
+	cmd *pb.CommandProducer, onNotReady func()) (*RPCResult, error) {
+	return c.requestOnCnx(ctx, cnx, requestID, pb.BaseCommand_PRODUCER, cmd, onNotReady)
+}
+
+// requestOnCnx is RequestOnCnx, which also calls onNotReady, when it is set, for each answer that
+// says the producer is not ready yet.
+func (c *rpcClient) requestOnCnx(ctx context.Context, cnx Connection, requestID uint64,
+	cmdType pb.BaseCommand_Type, message proto.Message, onNotReady func()) (*RPCResult, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
@@ -251,6 +277,9 @@ func (c *rpcClient) RequestOnCnx(ctx context.Context, cnx Connection, requestID 
 			!res.RPCResult.Response.ProducerSuccess.GetProducerReady() {
 			cancelTimeout()
 			timeoutCh = nil
+			if onNotReady != nil {
+				onNotReady()
+			}
 		} else {
 			return res.RPCResult, nil
 		}
@@ -269,6 +298,9 @@ func (c *rpcClient) RequestOnCnx(ctx context.Context, cnx Connection, requestID 
 				if !res.RPCResult.Response.ProducerSuccess.GetProducerReady() {
 					cancelTimeout()
 					timeoutCh = nil
+					if onNotReady != nil {
+						onNotReady()
+					}
 					break
 				}
 			}

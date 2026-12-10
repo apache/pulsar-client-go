@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -31,7 +32,9 @@ type MemoryLimitController interface {
 	CurrentUsage() int64
 	CurrentUsagePercent() float64
 	IsMemoryLimited() bool
-	RegisterTrigger(trigger func())
+	// RegisterTrigger registers trigger, which is called when the usage crosses the threshold. It
+	// returns a function that unregisters trigger; calling it again does nothing.
+	RegisterTrigger(trigger func()) (unregister func())
 }
 
 type memoryLimitController struct {
@@ -39,7 +42,10 @@ type memoryLimitController struct {
 	limit        int64
 	chCond       *chCond
 
-	triggers []*thresholdTrigger
+	// triggers is replaced, never modified, so that checkTrigger reads it without a lock;
+	// triggersMu serializes the replacements.
+	triggers   atomic.Pointer[[]*thresholdTrigger]
+	triggersMu sync.Mutex
 	// valid range is (0, 1.0)
 	triggerThreshold float64
 }
@@ -127,19 +133,42 @@ func (m *memoryLimitController) IsMemoryLimited() bool {
 	return m.limit > 0
 }
 
-func (m *memoryLimitController) RegisterTrigger(trigger func()) {
-	m.chCond.L.Lock()
-	defer m.chCond.L.Unlock()
-	m.triggers = append(m.triggers, &thresholdTrigger{
+func (m *memoryLimitController) RegisterTrigger(trigger func()) func() {
+	t := &thresholdTrigger{
 		triggerFunc: trigger,
-	})
+	}
+	m.triggersMu.Lock()
+	defer m.triggersMu.Unlock()
+	triggers := append(slices.Clone(m.loadTriggers()), t)
+	m.triggers.Store(&triggers)
+	return func() { m.unregisterTrigger(t) }
+}
+
+func (m *memoryLimitController) unregisterTrigger(t *thresholdTrigger) {
+	m.triggersMu.Lock()
+	defer m.triggersMu.Unlock()
+	old := m.loadTriggers()
+	i := slices.Index(old, t)
+	if i < 0 {
+		return
+	}
+	triggers := slices.Delete(slices.Clone(old), i, i+1)
+	m.triggers.Store(&triggers)
+}
+
+// loadTriggers returns the registered triggers, which the caller must not modify.
+func (m *memoryLimitController) loadTriggers() []*thresholdTrigger {
+	if p := m.triggers.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 func (m *memoryLimitController) checkTrigger(prevUsage int64, nextUsage int64) {
 	nextUsagePercent := float64(nextUsage) / float64(m.limit)
 	prevUsagePercent := float64(prevUsage) / float64(m.limit)
 	if nextUsagePercent >= m.triggerThreshold && prevUsagePercent < m.triggerThreshold {
-		for _, trigger := range m.triggers {
+		for _, trigger := range m.loadTriggers() {
 			if trigger.canTryRunning() {
 				go func(trigger *thresholdTrigger) {
 					trigger.triggerFunc()
