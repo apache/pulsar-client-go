@@ -189,6 +189,20 @@ type partitionConsumerOpts struct {
 	// after the drain at close. The trigger that shrinks the receiver queue is unregistered when the
 	// consumer closes or its subscribe fails.
 	exactMemoryAccounting bool
+	// entryBucketDispatch, set for the consumer of a V5 segment, subscribes with
+	// KeySharedMeta.entryBucketDispatch so that the broker routes whole entries by their
+	// entry-bucket stamp. It takes effect only together with a keySharedPolicy.
+	entryBucketDispatch bool
+}
+
+// subscribeKeySharedMeta returns the KeySharedMeta of the SUBSCRIBE command, or nil without a
+// key-shared policy. Without entryBucketDispatch it is the same as toProtoKeySharedMeta.
+func subscribeKeySharedMeta(o *partitionConsumerOpts) *pb.KeySharedMeta {
+	meta := toProtoKeySharedMeta(o.keySharedPolicy)
+	if meta != nil && o.entryBucketDispatch {
+		meta.EntryBucketDispatch = proto.Bool(true)
+	}
+	return meta
 }
 
 type ConsumerEventListener interface {
@@ -2544,7 +2558,7 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 
 	subType := toProtoSubType(pc.options.subscriptionType)
 	initialPosition := toProtoInitialPosition(pc.options.subscriptionInitPos)
-	keySharedMeta := toProtoKeySharedMeta(pc.options.keySharedPolicy)
+	keySharedMeta := subscribeKeySharedMeta(pc.options)
 	requestID := pc.client.rpcClient.NewRequestID()
 
 	var pbSchema *pb.Schema

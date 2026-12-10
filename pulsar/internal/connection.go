@@ -695,6 +695,12 @@ func (c *connection) receivedCommand(cmd *pb.BaseCommand, headersAndPayload Buff
 	case pb.BaseCommand_SCALABLE_TOPIC_UPDATE:
 		c.handleScalableTopicUpdate(cmd)
 
+	case pb.BaseCommand_SCALABLE_TOPIC_ASSIGNMENT_UPDATE:
+		c.handleScalableTopicAssignmentUpdate(cmd)
+
+	case pb.BaseCommand_SCALABLE_TOPIC_SUBSCRIBE_RESPONSE:
+		c.handleResponse(cmd.GetScalableTopicSubscribeResponse().GetRequestId(), cmd)
+
 	default:
 		c.log.Errorf("Received invalid command type: %s", cmd.Type)
 		c.Close()

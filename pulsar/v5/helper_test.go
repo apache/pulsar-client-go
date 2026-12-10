@@ -96,10 +96,26 @@ const dedupNamespace = "public/v5-dedup"
 // it.
 func ensureDedupNamespace(t *testing.T) {
 	t.Helper()
-	status, body := adminRequest(t, http.MethodPut, "/admin/v2/namespaces/"+dedupNamespace, nil)
-	require.Contains(t, []int{http.StatusNoContent, http.StatusConflict}, status,
-		"creating namespace %s: %s", dedupNamespace, body)
+	ensureNamespace(t, dedupNamespace)
 	adminDo(t, http.MethodPost, "/admin/v2/namespaces/"+dedupNamespace+"/deduplication", true, http.StatusNoContent)
+}
+
+// ensureNamespace creates the namespace ns (tenant/namespace) if it does not exist.
+func ensureNamespace(t *testing.T, ns string) {
+	t.Helper()
+	status, body := adminRequest(t, http.MethodPut, "/admin/v2/namespaces/"+ns, nil)
+	require.Contains(t, []int{http.StatusNoContent, http.StatusConflict}, status,
+		"creating namespace %s: %s", ns, body)
+}
+
+// unloadNamespace unloads the namespace ns (tenant/namespace): the broker closes every topic of
+// ns, including the segments of its scalable topics, and the clients reconnect to them. The
+// controllers of the scalable topics, which are elected through the metadata store rather than
+// owned with the namespace, stay in place. Tests that unload use a namespace of their own, so that
+// the tests of other packages, which share the broker, are not disturbed.
+func unloadNamespace(t *testing.T, ns string) {
+	t.Helper()
+	adminDo(t, http.MethodPut, "/admin/v2/namespaces/"+ns+"/unload", nil, http.StatusNoContent)
 }
 
 var adminClient = &http.Client{Timeout: 30 * time.Second}

@@ -566,3 +566,49 @@ func TestV4ProducerReconnectWaitIsUnchanged(t *testing.T) {
 	assert.Zero(t, notifying, "a v4 producer sends its PRODUCER commands with RequestOnCnx")
 	assert.Equal(t, []uint64{7}, closedProducers, "only Close tells the broker to close the producer")
 }
+
+func TestSubscribeKeySharedMetaEntryBucketDispatch(t *testing.T) {
+	sticky := &KeySharedPolicy{Mode: KeySharedPolicyModeSticky, HashRanges: []int{0, 0x7fff, 0x8000, 0xffff}}
+	meta := subscribeKeySharedMeta(&partitionConsumerOpts{keySharedPolicy: sticky, entryBucketDispatch: true})
+	require.NotNil(t, meta)
+	assert.True(t, meta.GetEntryBucketDispatch())
+	assert.Equal(t, pb.KeySharedMode_STICKY, meta.GetKeySharedMode())
+	require.Len(t, meta.HashRanges, 2)
+	assert.Equal(t, [2]int32{0, 0x7fff}, [2]int32{meta.HashRanges[0].GetStart(), meta.HashRanges[0].GetEnd()})
+	assert.Equal(t, [2]int32{0x8000, 0xffff}, [2]int32{meta.HashRanges[1].GetStart(), meta.HashRanges[1].GetEnd()})
+
+	// Without the flag the field is not sent, and the meta is the v4 one.
+	plain := subscribeKeySharedMeta(&partitionConsumerOpts{keySharedPolicy: sticky})
+	require.NotNil(t, plain)
+	assert.Nil(t, plain.EntryBucketDispatch)
+	assert.True(t, proto.Equal(toProtoKeySharedMeta(sticky), plain))
+
+	// A nil policy gives a nil meta even with the flag.
+	assert.Nil(t, subscribeKeySharedMeta(&partitionConsumerOpts{entryBucketDispatch: true}))
+
+	// A one-value range passes through unchanged.
+	one := &KeySharedPolicy{Mode: KeySharedPolicyModeSticky, HashRanges: []int{5, 5}}
+	m := subscribeKeySharedMeta(&partitionConsumerOpts{keySharedPolicy: one, entryBucketDispatch: true})
+	require.Len(t, m.HashRanges, 1)
+	assert.Equal(t, [2]int32{5, 5}, [2]int32{m.HashRanges[0].GetStart(), m.HashRanges[0].GetEnd()})
+}
+
+func TestSegmentConsumerOptsEntryBucketDispatch(t *testing.T) {
+	seg := ConsumerOptions{Topic: "t", SubscriptionName: "s",
+		segment: &v5bridge.SegmentConsumerOptions{EntryBucketDispatch: true}}
+	assert.True(t, newPartitionConsumerOpts("t", "c", 0, seg).entryBucketDispatch)
+	seg.segment = &v5bridge.SegmentConsumerOptions{}
+	assert.False(t, newPartitionConsumerOpts("t", "c", 0, seg).entryBucketDispatch)
+	assert.False(t, newPartitionConsumerOpts("t", "c", 0, ConsumerOptions{}).entryBucketDispatch)
+}
+
+func TestClientInternalsTLSEnabled(t *testing.T) {
+	for url, want := range map[string]bool{"pulsar+ssl://localhost:6651": true, "pulsar://localhost:6650": false} {
+		c, err := NewClient(ClientOptions{URL: url})
+		require.NoError(t, err)
+		internals, ok := v5bridge.ClientInternalsOf(c)
+		require.True(t, ok)
+		assert.Equal(t, want, internals.TLSEnabled, url)
+		c.Close()
+	}
+}
