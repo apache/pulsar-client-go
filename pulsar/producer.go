@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/backoff"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 type HashingScheme int
@@ -227,6 +228,9 @@ type ProducerOptions struct {
 	// If this field is set but the broker's `allowAutoSubscriptionCreation` is disabled, the DLQ producer
 	// will fail to be created.
 	initialSubscriptionName string
+
+	// segment is set by the V5 client to customize a producer bound to one scalable-topic segment.
+	segment *v5bridge.SegmentProducerOptions
 }
 
 // Producer is used to publish messages on a topic

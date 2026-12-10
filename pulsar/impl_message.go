@@ -320,6 +320,7 @@ type message struct {
 	brokerPublishTime   *time.Time
 	conn                internal.Connection
 	isNullValue         bool
+	sequenceID          int64
 }
 
 func (msg *message) Topic() string {

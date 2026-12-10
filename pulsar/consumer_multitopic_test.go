@@ -371,6 +371,22 @@ func (dummyConnection) IsProxied() bool {
 	return false
 }
 
+func (dummyConnection) SupportsScalableTopics() bool {
+	return false
+}
+
+func (dummyConnection) SupportsTCMetadataDiscovery() bool {
+	return false
+}
+
+func (dummyConnection) RegisterScalableSession(_ internal.ScalableSessionKind, _ uint64,
+	_ internal.ScalableSessionHandler) error {
+	return nil
+}
+
+func (dummyConnection) UnregisterScalableSession(_ internal.ScalableSessionKind, _ uint64) {
+}
+
 func TestMultiTopicAckIDListTimeout(t *testing.T) {
 	topic := fmt.Sprintf("multiTopicAckIDListTimeout%v", time.Now().UnixNano())
 	assert.NoError(t, createPartitionedTopic(topic, 5))

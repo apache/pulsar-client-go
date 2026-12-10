@@ -205,9 +205,9 @@ type newTxnOp struct {
 func (t *transactionHandler) newTransaction(op *newTxnOp) {
 	requestID := t.tc.client.rpcClient.NewRequestID()
 	cmdNewTxn := &pb.CommandNewTxn{
-		RequestId:     proto.Uint64(requestID),
-		TcId:          &t.partition,
-		TxnTtlSeconds: proto.Uint64(uint64(op.timeout.Milliseconds())),
+		RequestId:    proto.Uint64(requestID),
+		TcId:         &t.partition,
+		TxnTtlMillis: proto.Uint64(uint64(op.timeout.Milliseconds())),
 	}
 	res, err := t.tc.client.rpcClient.RequestOnCnx(
 		context.Background(), t.getConn(), requestID, pb.BaseCommand_NEW_TXN, cmdNewTxn)

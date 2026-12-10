@@ -1,0 +1,542 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/apache/pulsar-client-go/pulsar/internal"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+)
+
+const (
+	dagWatchTestTopic = "topic://public/default/orders"
+	dagWatchWait      = 5 * time.Second
+)
+
+// fakeLookup resolves every topic to the same broker.
+type fakeLookup struct {
+	internal.LookupService // only Lookup is implemented
+
+	mu     sync.Mutex
+	topics []string
+}
+
+func (f *fakeLookup) Lookup(topic string) (*internal.LookupResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.topics = append(f.topics, topic)
+	addr := &url.URL{Scheme: "pulsar", Host: "broker:6650"}
+	return &internal.LookupResult{LogicalAddr: addr, PhysicalAddr: addr}, nil
+}
+
+func (f *fakeLookup) lookedUp() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.topics)
+}
+
+// fakePool hands out a new fakeConn on every GetConnection call.
+type fakePool struct {
+	internal.ConnectionPool // only GetConnection and GenerateRoundRobinIndex are implemented
+
+	scalable bool // whether new connections support scalable topics
+
+	mu    sync.Mutex
+	conns []*fakeConn
+}
+
+func (p *fakePool) GetConnection(_, _ *url.URL, _ int32) (internal.Connection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := &fakeConn{
+		scalable: p.scalable,
+		sessions: make(map[uint64]internal.ScalableSessionHandler),
+		handlers: make(map[uint64]internal.ScalableSessionHandler),
+	}
+	p.conns = append(p.conns, c)
+	return c, nil
+}
+
+func (p *fakePool) GenerateRoundRobinIndex() int32 { return 0 }
+
+func (p *fakePool) getConnectionCalls() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.conns)
+}
+
+// connAt returns the connection the i-th GetConnection call handed out, or nil.
+func (p *fakePool) connAt(i int) *fakeConn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i < len(p.conns) {
+		return p.conns[i]
+	}
+	return nil
+}
+
+type sentCommand struct {
+	cmdType pb.BaseCommand_Type
+	msg     proto.Message
+}
+
+// fakeConn is an internal.Connection that records its scalable-session registrations and the
+// commands fakeRPC sends on it.
+type fakeConn struct {
+	scalable bool
+
+	mu           sync.Mutex
+	closed       bool
+	sessions     map[uint64]internal.ScalableSessionHandler // registered now
+	handlers     map[uint64]internal.ScalableSessionHandler // ever registered
+	unregistered []uint64
+	sent         []sentCommand
+}
+
+var _ internal.Connection = (*fakeConn)(nil)
+
+func (c *fakeConn) SupportsScalableTopics() bool { return c.scalable }
+
+func (c *fakeConn) RegisterScalableSession(kind internal.ScalableSessionKind, id uint64,
+	h internal.ScalableSessionHandler) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case kind != internal.ScalableSessionDagWatch:
+		return errors.New("unexpected session kind")
+	case c.closed:
+		return errors.New("connection closed")
+	case c.sessions[id] != nil:
+		return errors.New("session already registered")
+	}
+	c.sessions[id] = h
+	c.handlers[id] = h
+	return nil
+}
+
+func (c *fakeConn) UnregisterScalableSession(_ internal.ScalableSessionKind, id uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.sessions, id)
+	c.unregistered = append(c.unregistered, id)
+}
+
+// Close drops the registered sessions and notifies them, as internal.connection does.
+func (c *fakeConn) Close() {
+	c.mu.Lock()
+	c.closed = true
+	sessions := c.sessions
+	c.sessions = make(map[uint64]internal.ScalableSessionHandler)
+	c.mu.Unlock()
+	for _, h := range sessions {
+		h.ScalableSessionClosed()
+	}
+}
+
+func (c *fakeConn) record(cmdType pb.BaseCommand_Type, msg proto.Message) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errors.New("connection closed")
+	}
+	c.sent = append(c.sent, sentCommand{cmdType: cmdType, msg: msg})
+	return nil
+}
+
+func (c *fakeConn) commandCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.sent)
+}
+
+func (c *fakeConn) registrationCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.handlers)
+}
+
+// handler returns the handler registered under id, even if it was unregistered since.
+func (c *fakeConn) handler(id uint64) internal.ScalableSessionHandler {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.handlers[id]
+}
+
+func (c *fakeConn) registered(id uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessions[id] != nil
+}
+
+func (c *fakeConn) unregisteredIDs() []uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.unregistered)
+}
+
+func (c *fakeConn) lookups() []*pb.CommandScalableTopicLookup {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*pb.CommandScalableTopicLookup
+	for _, s := range c.sent {
+		if s.cmdType == pb.BaseCommand_SCALABLE_TOPIC_LOOKUP {
+			out = append(out, s.msg.(*pb.CommandScalableTopicLookup))
+		}
+	}
+	return out
+}
+
+func (c *fakeConn) closes() []*pb.CommandScalableTopicClose {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*pb.CommandScalableTopicClose
+	for _, s := range c.sent {
+		if s.cmdType == pb.BaseCommand_SCALABLE_TOPIC_CLOSE {
+			out = append(out, s.msg.(*pb.CommandScalableTopicClose))
+		}
+	}
+	return out
+}
+
+// The rest of internal.Connection is not used by the DAG watch.
+func (c *fakeConn) SendRequest(context.Context, uint64, *pb.BaseCommand, func(*pb.BaseCommand, error)) {
+}
+func (c *fakeConn) SendRequestNoWait(context.Context, *pb.BaseCommand) error   { return nil }
+func (c *fakeConn) CloseRequest(uint64, error)                                 {}
+func (c *fakeConn) WriteData(context.Context, internal.Buffer)                 {}
+func (c *fakeConn) RegisterListener(uint64, internal.ConnectionListener) error { return nil }
+func (c *fakeConn) UnregisterListener(uint64)                                  {}
+func (c *fakeConn) AddConsumeHandler(uint64, internal.ConsumerHandler) error   { return nil }
+func (c *fakeConn) DeleteConsumeHandler(uint64)                                {}
+func (c *fakeConn) ID() string                                                 { return "fake" }
+func (c *fakeConn) GetMaxMessageSize() int32                                   { return 0 }
+func (c *fakeConn) WaitForClose() <-chan struct{}                              { return nil }
+func (c *fakeConn) IsProxied() bool                                            { return false }
+func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return false }
+
+// fakeRPC records the commands sent with RequestOnCnxNoWait on the fakeConn they target.
+type fakeRPC struct {
+	internal.RPCClient // only RequestOnCnxNoWait is implemented
+}
+
+func (fakeRPC) RequestOnCnxNoWait(_ context.Context, cnx internal.Connection, cmdType pb.BaseCommand_Type,
+	msg proto.Message) error {
+	return cnx.(*fakeConn).record(cmdType, msg)
+}
+
+type dagWatchFakes struct {
+	lookup *fakeLookup
+	pool   *fakePool
+}
+
+func newDagWatchFakes(scalable bool) *dagWatchFakes {
+	return &dagWatchFakes{lookup: &fakeLookup{}, pool: &fakePool{scalable: scalable}}
+}
+
+func (f *dagWatchFakes) deps() dagWatchDeps {
+	return dagWatchDeps{lookup: f.lookup, pool: f.pool, rpc: fakeRPC{}, logger: log.DefaultNopLogger()}
+}
+
+// awaitLookup waits for the lookup sent on the connection of the i-th GetConnection call.
+func (f *dagWatchFakes) awaitLookup(t *testing.T, i int) (*fakeConn, *pb.CommandScalableTopicLookup) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c := f.pool.connAt(i)
+		return c != nil && len(c.lookups()) > 0
+	}, dagWatchWait, time.Millisecond)
+	c := f.pool.connAt(i)
+	return c, c.lookups()[0]
+}
+
+// startedWatch returns a watch whose initial layout, at epoch 5, arrived on the first
+// connection, with that connection and the session id.
+func (f *dagWatchFakes) startedWatch(t *testing.T, onLayout func(*segmentLayout)) (*dagWatch, *fakeConn, uint64) {
+	t.Helper()
+	w := newDagWatch(f.deps(), dagWatchTestTopic, true, onLayout)
+	t.Cleanup(w.close)
+	res := startAsync(w)
+	c, lookup := f.awaitLookup(t, 0)
+	id := lookup.GetSessionId()
+	c.handler(id).HandleScalableCommand(layoutUpdate(id, 5))
+	require.NoError(t, awaitStart(t, res).err)
+	return w, c, id
+}
+
+type startResult struct {
+	layout *segmentLayout
+	err    error
+}
+
+// startAsync calls w.start on another goroutine, since start blocks until the first update.
+func startAsync(w *dagWatch) <-chan startResult {
+	ch := make(chan startResult, 1)
+	go func() {
+		l, err := w.start(context.Background())
+		ch <- startResult{layout: l, err: err}
+	}()
+	return ch
+}
+
+func awaitStart(t *testing.T, ch <-chan startResult) startResult {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(dagWatchWait):
+		require.FailNow(t, "start did not return")
+		return startResult{}
+	}
+}
+
+func layoutUpdate(sessionID, epoch uint64) *pb.BaseCommand {
+	return &pb.BaseCommand{
+		Type: pb.BaseCommand_SCALABLE_TOPIC_UPDATE.Enum(),
+		ScalableTopicUpdate: &pb.CommandScalableTopicUpdate{
+			SessionId:         proto.Uint64(sessionID),
+			ResolvedTopicName: proto.String(dagWatchTestTopic),
+			Dag: &pb.ScalableTopicDAG{
+				Epoch:    proto.Uint64(epoch),
+				Segments: []*pb.SegmentInfoProto{seg(0, 0x0000, 0xffff, pb.SegmentState_ACTIVE)},
+			},
+		},
+	}
+}
+
+func errorUpdate(sessionID uint64, se pb.ServerError, msg string) *pb.BaseCommand {
+	return &pb.BaseCommand{
+		Type: pb.BaseCommand_SCALABLE_TOPIC_UPDATE.Enum(),
+		ScalableTopicUpdate: &pb.CommandScalableTopicUpdate{
+			SessionId: proto.Uint64(sessionID),
+			Error:     se.Enum(),
+			Message:   proto.String(msg),
+		},
+	}
+}
+
+// layoutRecorder records the epochs of the layouts passed to onLayout.
+type layoutRecorder struct {
+	mu     sync.Mutex
+	epochs []uint64
+}
+
+func (r *layoutRecorder) onLayout(l *segmentLayout) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.epochs = append(r.epochs, l.epoch)
+}
+
+func (r *layoutRecorder) get() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.epochs)
+}
+
+// await waits until onLayout has received the layout at epoch.
+func (r *layoutRecorder) await(t *testing.T, epoch uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return slices.Contains(r.get(), epoch) }, dagWatchWait, time.Millisecond)
+}
+
+func TestDagWatchInitialLayout(t *testing.T) {
+	f := newDagWatchFakes(true)
+	w := newDagWatch(f.deps(), "orders", true, nil)
+	defer w.close()
+	res := startAsync(w)
+
+	c, lookup := f.awaitLookup(t, 0)
+	id := lookup.GetSessionId()
+	assert.True(t, c.registered(id), "the lookup carries the registered session id")
+	assert.Equal(t, 1, c.registrationCount())
+	assert.Equal(t, "orders", lookup.GetTopic())
+	assert.True(t, lookup.GetCreateIfMissing())
+	assert.Equal(t, []string{"orders"}, f.lookup.lookedUp())
+	assert.Equal(t, "orders", w.resolvedTopic(), "the topic as given until the broker resolves it")
+
+	c.handler(id).HandleScalableCommand(layoutUpdate(id, 3))
+	r := awaitStart(t, res)
+	require.NoError(t, r.err)
+	assert.Equal(t, uint64(3), r.layout.epoch)
+	assert.Equal(t, dagWatchTestTopic, r.layout.topic)
+	require.Len(t, r.layout.active, 1)
+	assert.Equal(t, "segment://public/default/orders/0000-ffff-0", r.layout.active[0].attachTopic)
+	assert.Equal(t, dagWatchTestTopic, w.resolvedTopic())
+	assert.Same(t, r.layout, w.current())
+}
+
+func TestDagWatchInitialNotFound(t *testing.T) {
+	f := newDagWatchFakes(true)
+	w := newDagWatch(f.deps(), dagWatchTestTopic, false, nil)
+	defer w.close()
+	res := startAsync(w)
+
+	c, lookup := f.awaitLookup(t, 0)
+	assert.False(t, lookup.GetCreateIfMissing())
+	id := lookup.GetSessionId()
+	c.handler(id).HandleScalableCommand(errorUpdate(id, pb.ServerError_TopicNotFound, "topic not found"))
+
+	r := awaitStart(t, res)
+	assert.True(t, errors.Is(r.err, ErrNotFound), "got %v", r.err)
+	assert.Nil(t, r.layout)
+	assert.Nil(t, w.current())
+	assert.False(t, c.registered(id), "a failed start leaves no session registered")
+}
+
+func TestDagWatchBrokerWithoutScalableSupport(t *testing.T) {
+	f := newDagWatchFakes(false)
+	w := newDagWatch(f.deps(), dagWatchTestTopic, true, nil)
+	defer w.close()
+	ctx, cancel := context.WithTimeout(context.Background(), dagWatchWait)
+	defer cancel()
+
+	_, err := w.start(ctx)
+	assert.True(t, errors.Is(err, ErrNotSupported), "got %v", err)
+	c := f.pool.connAt(0)
+	require.NotNil(t, c)
+	assert.Equal(t, 0, c.commandCount())
+	assert.Equal(t, 0, c.registrationCount())
+}
+
+func TestDagWatchIgnoresStaleEpoch(t *testing.T) {
+	f := newDagWatchFakes(true)
+	rec := &layoutRecorder{}
+	w, c, id := f.startedWatch(t, rec.onLayout)
+
+	h := c.handler(id)
+	h.HandleScalableCommand(layoutUpdate(id, 4))
+	h.HandleScalableCommand(layoutUpdate(id, 5))
+	h.HandleScalableCommand(layoutUpdate(id, 6))
+	rec.await(t, 6)
+	// Updates are handled in arrival order, so epochs 4 and 5 were dropped before 6 arrived.
+	assert.Equal(t, []uint64{6}, rec.get())
+	assert.Equal(t, uint64(6), w.current().epoch)
+}
+
+func TestDagWatchReconnectsOnConnectionClose(t *testing.T) {
+	f := newDagWatchFakes(true)
+	rec := &layoutRecorder{}
+	w, c1, _ := f.startedWatch(t, rec.onLayout)
+
+	c1.Close()
+	c2, lookup := f.awaitLookup(t, 1)
+	assert.Equal(t, 2, f.pool.getConnectionCalls())
+	assert.Equal(t, []string{dagWatchTestTopic, dagWatchTestTopic}, f.lookup.lookedUp())
+	assert.Equal(t, uint64(5), w.current().epoch, "the cached layout stays usable while reconnecting")
+
+	id2 := lookup.GetSessionId()
+	c2.handler(id2).HandleScalableCommand(layoutUpdate(id2, 7))
+	rec.await(t, 7)
+	assert.Equal(t, []uint64{7}, rec.get())
+	assert.Equal(t, uint64(7), w.current().epoch)
+}
+
+func TestDagWatchReconnectsAfterErrorUpdate(t *testing.T) {
+	f := newDagWatchFakes(true)
+	w, c1, id1 := f.startedWatch(t, nil)
+
+	c1.handler(id1).HandleScalableCommand(errorUpdate(id1, pb.ServerError_ServiceNotReady, "metadata unavailable"))
+	_, lookup := f.awaitLookup(t, 1)
+	assert.Equal(t, dagWatchTestTopic, lookup.GetTopic())
+	assert.Len(t, f.lookup.lookedUp(), 2)
+	assert.False(t, c1.registered(id1), "the failed session is unregistered")
+	assert.Equal(t, uint64(5), w.current().epoch)
+}
+
+func TestDagWatchIgnoresSupersededSession(t *testing.T) {
+	f := newDagWatchFakes(true)
+	rec := &layoutRecorder{}
+	_, c1, id1 := f.startedWatch(t, rec.onLayout)
+	old := c1.handler(id1)
+
+	c1.Close()
+	c2, lookup := f.awaitLookup(t, 1)
+	id2 := lookup.GetSessionId()
+	assert.NotEqual(t, id1, id2)
+
+	// A connection can still deliver to a session it no longer holds; those events are dropped.
+	old.HandleScalableCommand(layoutUpdate(id1, 9))
+	old.ScalableSessionClosed()
+	c2.handler(id2).HandleScalableCommand(layoutUpdate(id2, 7))
+	rec.await(t, 7)
+	assert.Equal(t, []uint64{7}, rec.get())
+	assert.True(t, c2.registered(id2), "the current session is kept")
+	assert.Equal(t, 2, f.pool.getConnectionCalls())
+}
+
+func TestDagWatchConnectionClosedBeforeInitialLayout(t *testing.T) {
+	f := newDagWatchFakes(true)
+	w := newDagWatch(f.deps(), dagWatchTestTopic, true, nil)
+	defer w.close()
+	res := startAsync(w)
+
+	c, _ := f.awaitLookup(t, 0)
+	c.Close()
+	r := awaitStart(t, res)
+	assert.True(t, errors.Is(r.err, ErrNotConnected), "got %v", r.err)
+	assert.Nil(t, w.current())
+}
+
+func TestDagWatchStartHonorsContext(t *testing.T) {
+	f := newDagWatchFakes(true)
+	w := newDagWatch(f.deps(), dagWatchTestTopic, true, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := w.start(ctx)
+		errCh <- err
+	}()
+
+	c, lookup := f.awaitLookup(t, 0)
+	cancel()
+	select {
+	case err := <-errCh:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(dagWatchWait):
+		require.FailNow(t, "start did not return")
+	}
+	id := lookup.GetSessionId()
+	assert.False(t, c.registered(id), "start closed the watch")
+	require.Len(t, c.closes(), 1)
+	assert.Equal(t, id, c.closes()[0].GetSessionId())
+}
+
+func TestDagWatchCloseSendsClose(t *testing.T) {
+	f := newDagWatchFakes(true)
+	w, c, id := f.startedWatch(t, nil)
+
+	w.close()
+	closes := c.closes()
+	require.Len(t, closes, 1)
+	assert.Equal(t, id, closes[0].GetSessionId())
+	assert.False(t, c.registered(id))
+	assert.Equal(t, []uint64{id}, c.unregisteredIDs())
+
+	w.close()
+	assert.Len(t, c.closes(), 1, "close is idempotent")
+}

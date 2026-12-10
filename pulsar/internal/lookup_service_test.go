@@ -600,6 +600,10 @@ func (c *MockHTTPClient) Get(endpoint string, obj interface{}, _ map[string]stri
 	return errors.New("not supported request")
 }
 
+func (c *MockHTTPClient) GetEscapedPath(endpoint string, obj interface{}, params map[string]string) error {
+	return c.Get(endpoint, obj, params)
+}
+
 func mockHTTPGetLookupResult(obj interface{}) error {
 	jsonResponse := `{
    		"brokerUrl": "pulsar://broker-1:6650",
