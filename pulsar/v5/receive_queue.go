@@ -54,27 +54,42 @@ func (q *receiveQueue[T]) signalLocked() {
 }
 
 func (q *receiveQueue[T]) push(ctx context.Context, m *Message[T]) error {
+	_, err := q.pushWith(ctx, func() *Message[T] { return m })
+	return err
+}
+
+// pushWith waits until the queue has room, then calls build with q.mu held and enqueues the
+// message that build returns, so that build sees the queue's order. It reports whether it
+// enqueued a message: a nil one from build enqueues nothing. It fails with ctx's error, without
+// calling build, if ctx ends while it waits, and with ErrAlreadyClosed once the queue is closed.
+// build must not take q.mu.
+func (q *receiveQueue[T]) pushWith(ctx context.Context, build func() *Message[T]) (bool, error) {
 	for {
 		q.mu.Lock()
 		if q.closed {
 			q.mu.Unlock()
-			return ErrAlreadyClosed
+			return false, ErrAlreadyClosed
 		}
 		if len(q.items) < q.capacity {
+			m := build()
+			if m == nil {
+				q.mu.Unlock()
+				return false, nil
+			}
 			if q.lim != nil {
 				q.lim.ForceReserveMemory(int64(m.Size()))
 			}
 			q.items = append(q.items, m)
 			q.signalLocked()
 			q.mu.Unlock()
-			return nil
+			return true, nil
 		}
 		wait := q.changed
 		q.mu.Unlock()
 		select {
 		case <-wait:
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
 }

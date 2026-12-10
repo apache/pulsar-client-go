@@ -1050,7 +1050,7 @@ func TestProducerReleasesMemoryAcrossSplits(t *testing.T) {
 func TestProducerRoutesLegacyPartitionedTopic(t *testing.T) {
 	ctx := testContext(t)
 	c := newTestClient(t)
-	topic := fmt.Sprintf("persistent://public/default/legacy-%d", time.Now().UnixNano())
+	topic := fmt.Sprintf("persistent://%s/legacy-%d", testNamespace, time.Now().UnixNano())
 	const partitions = 3
 	createPartitionedTopic(t, topic, partitions)
 

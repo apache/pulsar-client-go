@@ -534,6 +534,7 @@ func newPartitionConsumerOpts(topic, consumerName string, idx int, options Consu
 		autoReceiverQueueSize:       options.EnableAutoScaledReceiverQueueSize,
 		enableZeroQueueConsumer:     options.EnableZeroQueueConsumer,
 		exactMemoryAccounting:       options.segment != nil,
+		entryBucketDispatch:         options.segment != nil && options.segment.EntryBucketDispatch,
 	}
 }
 

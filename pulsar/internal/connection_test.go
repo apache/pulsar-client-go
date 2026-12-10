@@ -315,6 +315,68 @@ func TestConnectionDispatchesScalableTopicUpdate(t *testing.T) {
 	assert.Equal(t, int32(1), h.commands.Load())
 }
 
+func TestConnectionDispatchesScalableAssignmentUpdate(t *testing.T) {
+	c := newTestConnection()
+	dag := &fakeScalableHandler{}
+	assign := &fakeScalableHandler{}
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionDagWatch, 7, dag))
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionAssignment, 7, assign))
+
+	send := func(id uint64) {
+		c.receivedCommand(&pb.BaseCommand{
+			Type: pb.BaseCommand_SCALABLE_TOPIC_ASSIGNMENT_UPDATE.Enum(),
+			ScalableTopicAssignmentUpdate: &pb.CommandScalableTopicAssignmentUpdate{
+				ConsumerId: proto.Uint64(id),
+			},
+		}, nil)
+	}
+	send(7)
+	assert.Equal(t, int32(1), assign.commands.Load())
+	assert.Equal(t, int32(0), dag.commands.Load())
+	send(8)
+	assert.Equal(t, int32(1), assign.commands.Load())
+	assert.False(t, c.closed())
+
+	c.UnregisterScalableSession(ScalableSessionAssignment, 7)
+	send(7)
+	assert.Equal(t, int32(1), assign.commands.Load())
+	assert.Equal(t, int32(0), dag.commands.Load())
+}
+
+func TestConnectionCompletesScalableSubscribeResponse(t *testing.T) {
+	c := newTestConnection()
+	var got *pb.BaseCommand
+	var gotErr error
+	calls := 0
+	c.pendingReqs[42] = &request{
+		id: proto.Uint64(42),
+		callback: func(cmd *pb.BaseCommand, err error) {
+			calls++
+			got, gotErr = cmd, err
+		},
+	}
+
+	send := func(id uint64) {
+		c.receivedCommand(&pb.BaseCommand{
+			Type: pb.BaseCommand_SCALABLE_TOPIC_SUBSCRIBE_RESPONSE.Enum(),
+			ScalableTopicSubscribeResponse: &pb.CommandScalableTopicSubscribeResponse{
+				RequestId: proto.Uint64(id),
+				Error:     pb.ServerError_TopicNotFound.Enum(),
+			},
+		}, nil)
+	}
+	send(42)
+	require.Equal(t, 1, calls)
+	require.NoError(t, gotErr)
+	assert.Equal(t, pb.BaseCommand_SCALABLE_TOPIC_SUBSCRIBE_RESPONSE, got.GetType())
+	assert.Equal(t, pb.ServerError_TopicNotFound, got.GetScalableTopicSubscribeResponse().GetError())
+	_, pending := c.pendingReqs[42]
+	assert.False(t, pending)
+
+	send(43)
+	assert.False(t, c.closed())
+}
+
 func TestConnectionNotifiesScalableSessionsOnClose(t *testing.T) {
 	c := newTestConnection()
 	h := &fakeScalableHandler{}

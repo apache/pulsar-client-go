@@ -176,3 +176,58 @@ func TestReceiveQueueCloseAndContext(t *testing.T) {
 		assert.Equal(t, []byte{want}, m.Payload())
 	}
 }
+
+func TestReceiveQueuePushWith(t *testing.T) {
+	ctx := context.Background()
+	q := newReceiveQueue[[]byte](1, nil)
+
+	ok, err := q.pushWith(ctx, func() *Message[[]byte] { return nil })
+	require.NoError(t, err)
+	assert.False(t, ok, "a nil message is not queued")
+	ok, err = q.pushWith(ctx, func() *Message[[]byte] { return qmsg(1) })
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	// The queue is full: pushWith waits for room before it builds the message.
+	built := make(chan struct{})
+	pushed := make(chan error, 1)
+	go func() {
+		_, err := q.pushWith(ctx, func() *Message[[]byte] { close(built); return qmsg(2) })
+		pushed <- err
+	}()
+	select {
+	case <-built:
+		t.Fatal("pushWith built a message while the queue was full")
+	case <-time.After(100 * time.Millisecond):
+	}
+	m, err := q.pop(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{1}, m.Payload(), "the nil message was not queued")
+	require.NoError(t, <-pushed)
+	m, err = q.pop(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{2}, m.Payload())
+
+	// A ctx that ends while pushWith waits fails it without building the message.
+	require.NoError(t, q.push(ctx, qmsg(3)))
+	cctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(50*time.Millisecond, cancel)
+	called := false
+	ok, err = q.pushWith(cctx, func() *Message[[]byte] { called = true; return qmsg(4) })
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, ok)
+	assert.False(t, called)
+
+	// A closed queue fails pushWith, also one that waits.
+	go func() {
+		_, err := q.pushWith(ctx, func() *Message[[]byte] { return qmsg(5) })
+		pushed <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	q.close()
+	assert.ErrorIs(t, <-pushed, ErrAlreadyClosed)
+	ok, err = q.pushWith(ctx, func() *Message[[]byte] { called = true; return qmsg(6) })
+	assert.ErrorIs(t, err, ErrAlreadyClosed)
+	assert.False(t, ok)
+	assert.False(t, called)
+}
