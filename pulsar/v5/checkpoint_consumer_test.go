@@ -336,6 +336,29 @@ func TestCheckpointStartGivesUpAtDeadline(t *testing.T) {
 	assert.ErrorIs(t, err, ErrAlreadyClosed)
 }
 
+func TestCheckpointStartSkipsSegmentRemovedBeforeOpen(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	busy := newError(CategoryConsumerBusy, "busy", nil)
+	fr.fail(2, slices.Repeat([]error{busy}, 100)...)
+	c := newFakeQueueClient()
+	c.internals.OperationTimeout = time.Minute
+	cc := newTestCheckpointConsumer(c, fr, CheckpointConsumerOptions{StartPosition: EarliestCheckpoint()})
+	t.Cleanup(func() { _ = cc.Close() })
+	started := make(chan error, 1)
+	go func() { started <- cc.start(testContext(t), checkpointTestTopic, ckptTarget(1, 1, 2)) }()
+	require.Eventually(t, func() bool { return fr.attempts(2) >= 1 }, queueTestWait, time.Millisecond)
+
+	// Segment 2 leaves the target before its reader ever opens: start no longer waits for it.
+	require.True(t, cc.offer(ckptTarget(2, 1)))
+	select {
+	case err := <-started:
+		require.NoError(t, err)
+	case <-time.After(queueTestWait):
+		require.FailNow(t, "start still waits for a segment that left the target")
+	}
+	assert.Equal(t, map[int64]pulsar.MessageID{1: pulsar.EarliestMessageID()}, positionsIn(t, cc.Checkpoint()))
+}
+
 func TestCheckpointCloseDuringOpen(t *testing.T) {
 	fr := newFakeSegmentReaders()
 	waiting, release := fr.hold(1)

@@ -263,14 +263,19 @@ func (c *CheckpointConsumer[T]) start(ctx context.Context, topic string, initial
 	return nil
 }
 
-// awaitReady waits until sc is ready, and returns the failure that made it ready, if any. It fails
-// with ctx's error once ctx ends, with the last failure of sc once deadline fires, and with
-// ErrAlreadyClosed once the consumer closes.
+// awaitReady waits until sc is ready, and returns the failure that made it ready, if any, or until
+// sc leaves the target, as a newer target may remove it before its reader ever opens: its goroutine
+// then stops without making it ready, and start no longer waits for it. It fails with ctx's error
+// once ctx ends, with the last failure of sc once deadline fires, and with ErrAlreadyClosed once
+// the consumer closes.
 func (c *CheckpointConsumer[T]) awaitReady(ctx context.Context, sc *checkpointSegment,
 	deadline <-chan time.Time) error {
 	select {
 	case <-sc.ready:
 		return sc.err
+	case <-sc.ctx.Done():
+		// Also when the consumer closes, which start reports once it has waited for every segment.
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.closing:
