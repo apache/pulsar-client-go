@@ -1,0 +1,488 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"iter"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+)
+
+var errCheckpointConsumerClosed = newError(CategoryAlreadyClosed, "the consumer is closed", nil)
+
+// CheckpointConsumerOptions configures a CheckpointConsumer.
+type CheckpointConsumerOptions struct {
+	// Topic is the topic to read. It is required.
+	Topic string
+	// StartPosition is where the consumer starts reading each segment of the topic: after the
+	// position that it holds for the segment, or at the first message of a segment that it holds
+	// no position for. The zero value is LatestCheckpoint, which starts after the last message of
+	// each segment; EarliestCheckpoint starts at the first one. A checkpoint that
+	// CheckpointConsumer.Checkpoint returned, also through Bytes and ParseCheckpoint, resumes after
+	// the messages it covers.
+	StartPosition Checkpoint
+	// ConsumerGroup, when set, makes the consumers of the topic that share it, in any process,
+	// share the segments of the topic. "" reads every segment.
+	ConsumerGroup string
+	// Name is the consumer name. The reader of each segment is named <Name>-seg-<segment id>. ""
+	// means a generated name: "v5-checkpoint-" followed by 8 random characters.
+	Name string
+	// ReceiverQueueSize is the largest number of messages that the consumer, and the reader of
+	// each segment, buffer ahead of Receive. 0 or less means the default of 1000.
+	ReceiverQueueSize int
+	// Decryption, when set, decrypts end-to-end encrypted payloads.
+	Decryption *MessageDecryptionInfo
+}
+
+// CheckpointConsumer reads a scalable topic without a subscription: it reads each segment of the
+// topic with a reader of its own, and keeps, for each segment, the position of the highest message
+// that Receive, ReceiveBatch or Messages has returned from it. Checkpoint returns these positions
+// as one atomic snapshot, which the application can store, as with Checkpoint.Bytes, and pass back
+// as CheckpointConsumerOptions.StartPosition to resume after the messages that the snapshot covers.
+// The consumer never acknowledges anything, and the broker keeps no position for it: the messages
+// it can read are those that the topic's retention keeps. A message that the consumer has queued
+// from a segment that it has stopped reading since is still delivered, but no longer moves the
+// checkpoint. The messages it buffers ahead of the application count against the client's memory
+// limit (see ClientOptions.MemoryLimitBytes) until Receive, ReceiveBatch or Messages returns them,
+// or Close drops them. A CheckpointConsumer is safe for concurrent use.
+type CheckpointConsumer[T any] struct {
+	client  *Client
+	schema  *Schema[T]
+	opts    CheckpointConsumerOptions // with the defaults and the effective name in place
+	created time.Time                 // when the consumer was created, which bounds the wait of start
+	topic   string                    // the resolved topic, set by start
+	// from is where each segment starts reading. It is set before start, and not changed after.
+	from   Checkpoint
+	queue  *receiveQueue[T]
+	open   func(readerSegment, pulsar.MessageID) (segmentReader, error)
+	lastID func(readerSegment) (pulsar.MessageID, error)
+	// feed delivers the targets: the DAG watch of the topic, or the session with the controller of
+	// the consumer group. It is nil until set, before start.
+	feed streamSession
+	log  log.Logger
+
+	latest  atomic.Pointer[checkpointTarget] // the newest target, which the reconcile goroutine applies
+	wake    chan struct{}                    // capacity 1: a newer target arrived
+	running atomic.Bool                      // set when the reconcile goroutine starts
+	closing chan struct{}                    // closed by Close
+	done    chan struct{}                    // closed when the reconcile goroutine exits
+	tasks   sync.WaitGroup                   // the segment goroutines
+
+	mu     sync.Mutex
+	closed bool // guarded by mu
+	// segs are the segments of the applied target; Close keeps them, so that Checkpoint still
+	// answers. Guarded by mu.
+	segs    map[int64]*checkpointSegment
+	applied *checkpointTarget // the target applied last; guarded by mu
+
+	closeOnce sync.Once
+}
+
+// checkpointTarget is the set of segments that a checkpoint consumer reads: those of the topic's
+// layout, or those that the controller of its consumer group assigned to it.
+type checkpointTarget struct {
+	epoch    uint64
+	segments []readerSegment   // sorted by id
+	parents  map[int64][]int64 // the parents of each segment; nil for a consumer group
+	sealed   map[int64]bool    // the sealed segments; nil for a consumer group
+}
+
+// checkpointSegment is a segment of the target and its goroutine, which reads it from the
+// position that the segment starts at.
+type checkpointSegment struct {
+	seg readerSegment
+	// ctx ends when the segment leaves the target or the consumer closes: the segment's goroutine
+	// stops, and a message it has read but not queued is dropped.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// ready is closed once the reader of the segment first opens, once the segment turns out not
+	// to exist, or once an open fails in a way that retrying cannot fix, which sets err first.
+	ready chan struct{}
+	err   error
+
+	// Guarded by the CheckpointConsumer's mu.
+	position pulsar.MessageID // the position of the checkpoint; nil until the start is resolved
+	gone     bool             // the segment does not exist
+	reader   segmentReader    // the open reader of the segment, nil if none
+	lastErr  error            // the latest failure to open the segment or to resolve its start
+
+	// Used only by the segment's goroutine.
+	resume  pulsar.MessageID // the reader opens after it: the start, then the last message queued
+	backoff *backoff         // paces the retries; reset after each successful open
+}
+
+// validateCheckpointOptions checks the settings that a checkpoint consumer requires.
+func validateCheckpointOptions[T any](c *Client, s *Schema[T], o CheckpointConsumerOptions) error {
+	switch {
+	case c == nil:
+		return newError(CategoryInvalidConfiguration, "a client is required", nil)
+	case o.Topic == "":
+		return newError(CategoryInvalidConfiguration, "a topic is required", nil)
+	case s == nil:
+		return newError(CategoryInvalidConfiguration, "a schema is required", nil)
+	}
+	return nil
+}
+
+// withCheckpointDefaults returns o with the defaults in place of the settings that are not set,
+// including a generated name.
+func withCheckpointDefaults(o CheckpointConsumerOptions) CheckpointConsumerOptions {
+	if o.Name == "" {
+		o.Name = "v5-checkpoint-" + strings.ToLower(rand.Text()[:8])
+	}
+	if o.ReceiverQueueSize <= 0 {
+		o.ReceiverQueueSize = defaultReceiverQueueSize
+	}
+	return o
+}
+
+// newCheckpointConsumer returns a consumer that is not started, whose readers open creates and
+// for which lastID resolves the latest position of a segment. A nil open or lastID uses v4
+// readers.
+func newCheckpointConsumer[T any](c *Client, s *Schema[T], o CheckpointConsumerOptions,
+	open func(readerSegment, pulsar.MessageID) (segmentReader, error),
+	lastID func(readerSegment) (pulsar.MessageID, error)) *CheckpointConsumer[T] {
+	// Snapshot what the caller may change or share: every segment, including those added later,
+	// is read with the snapshot.
+	o = withCheckpointDefaults(o)
+	if o.Decryption != nil {
+		dec := *o.Decryption
+		o.Decryption = &dec
+	}
+	cc := &CheckpointConsumer[T]{
+		client:  c,
+		schema:  s,
+		opts:    o,
+		created: time.Now(),
+		from:    o.StartPosition,
+		queue:   newReceiveQueue[T](o.ReceiverQueueSize, c.internals.MemLimit),
+		open:    open,
+		lastID:  lastID,
+		log:     c.internals.Logger.SubLogger(log.Fields{"topic": o.Topic, "consumerName": o.Name}),
+		wake:    make(chan struct{}, 1),
+		closing: make(chan struct{}),
+		done:    make(chan struct{}),
+		segs:    make(map[int64]*checkpointSegment),
+	}
+	cfg := readerConfig{
+		name: o.Name, receiverQueueSize: o.ReceiverQueueSize, decryption: o.Decryption, schema: s.v4Schema(),
+	}
+	if cc.open == nil {
+		cc.open = func(seg readerSegment, start pulsar.MessageID) (segmentReader, error) {
+			return openSegmentReader(c, cfg, seg, start)
+		}
+	}
+	if cc.lastID == nil {
+		cc.lastID = func(seg readerSegment) (pulsar.MessageID, error) { return lastMessageIDOf(c, cfg, seg) }
+	}
+	return cc
+}
+
+// offer makes t the newest target and wakes the reconcile goroutine, unless the newest target has
+// a higher epoch. An equal epoch replaces it, since a rebalance of a consumer group keeps the
+// layout epoch. It reports whether it did.
+func (c *CheckpointConsumer[T]) offer(t *checkpointTarget) bool {
+	for {
+		cur := c.latest.Load()
+		if cur != nil && t.epoch < cur.epoch {
+			return false
+		}
+		if c.latest.CompareAndSwap(cur, t) {
+			notify(c.wake)
+			return true
+		}
+	}
+}
+
+// start applies the newest target and waits until the reader of each of its segments has opened,
+// or the segment turned out not to exist. topic is the resolved topic and initial the feed's
+// initial target. If an open fails in a way that retrying cannot fix, ctx ends, or the client's
+// operation timeout elapses since the consumer was created, start closes the consumer and returns
+// the failure. It returns only once no open is in flight.
+func (c *CheckpointConsumer[T]) start(ctx context.Context, topic string, initial *checkpointTarget) error {
+	c.topic = topic
+	// The feed may have offered the initial target, or a newer one, already: the initial target
+	// stands in only if nothing as recent was offered, so that it never replaces a newer target of
+	// the same epoch.
+	for {
+		cur := c.latest.Load()
+		if (cur != nil && cur.epoch >= initial.epoch) || c.latest.CompareAndSwap(cur, initial) {
+			break
+		}
+	}
+	segs := c.apply(c.latest.Load())
+	c.running.Store(true)
+	go c.reconcile()
+	if err := c.client.addChild(c); err != nil {
+		_ = c.Close()
+		return err
+	}
+	var deadline <-chan time.Time
+	if timeout := c.client.internals.OperationTimeout; timeout > 0 {
+		timer := time.NewTimer(time.Until(c.created.Add(timeout)))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	for _, sc := range segs {
+		if err := c.awaitReady(ctx, sc, deadline); err != nil {
+			_ = c.Close()
+			return err
+		}
+	}
+	if c.isClosed() {
+		// The consumer was closed meanwhile, as by the client, maybe before addChild.
+		_ = c.Close()
+		c.client.removeChild(c)
+		return errCheckpointConsumerClosed
+	}
+	return nil
+}
+
+// awaitReady waits until sc is ready, and returns the failure that made it ready, if any. It fails
+// with ctx's error once ctx ends, with the last failure of sc once deadline fires, and with
+// ErrAlreadyClosed once the consumer closes.
+func (c *CheckpointConsumer[T]) awaitReady(ctx context.Context, sc *checkpointSegment,
+	deadline <-chan time.Time) error {
+	select {
+	case <-sc.ready:
+		return sc.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closing:
+		return errCheckpointConsumerClosed
+	case <-deadline:
+		c.mu.Lock()
+		err := sc.lastErr
+		c.mu.Unlock()
+		if err == nil {
+			err = newError(CategoryTimeout,
+				fmt.Sprintf("the reader of segment %d did not open within the operation timeout", sc.seg.id), nil)
+		}
+		return err
+	}
+}
+
+// isFatalReaderError reports whether err, the failure to open the reader of a segment, fails start
+// because retrying cannot fix it. A segment that is not found is not read, which does not fail
+// start.
+func isFatalReaderError(err error) bool {
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Category {
+	case CategoryAuthentication, CategoryAuthorization, CategoryIncompatibleSchema, CategoryInvalidConfiguration:
+		return true
+	default:
+		return false
+	}
+}
+
+// reconcile is the reconcile goroutine. It applies the newest target whenever one arrives, until
+// the consumer closes; the targets that arrive meanwhile are coalesced.
+func (c *CheckpointConsumer[T]) reconcile() {
+	defer close(c.done)
+	for {
+		select {
+		case <-c.closing:
+			return
+		case <-c.wake:
+			c.apply(c.latest.Load())
+		}
+	}
+}
+
+// apply converges the segments onto target: it stops reading each segment that left target, and
+// starts the goroutine of each segment of target that has none. A segment that turned out not to
+// exist keeps its goroutine, which has stopped, until it leaves target. apply never blocks. It
+// returns the segments it started.
+func (c *CheckpointConsumer[T]) apply(target *checkpointTarget) []*checkpointSegment {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	wanted := make(map[int64]bool, len(target.segments))
+	for _, seg := range target.segments {
+		wanted[seg.id] = true
+	}
+	var removed []int64
+	for id, sc := range c.segs {
+		if !wanted[id] {
+			sc.cancel() // the goroutine closes the reader
+			delete(c.segs, id)
+			removed = append(removed, id)
+		}
+	}
+	var started []*checkpointSegment
+	var added []int64
+	for _, seg := range target.segments {
+		if c.segs[seg.id] != nil {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		sc := &checkpointSegment{
+			seg: seg, ctx: ctx, cancel: cancel, ready: make(chan struct{}),
+			backoff: newBackoff(subscribeRetryInitial, subscribeRetryMax),
+		}
+		c.segs[seg.id] = sc
+		c.tasks.Add(1)
+		go c.run(sc)
+		started = append(started, sc)
+		added = append(added, seg.id)
+	}
+	if target != c.applied || len(added) > 0 || len(removed) > 0 {
+		slices.Sort(removed)
+		c.log.WithFields(log.Fields{
+			"epoch": target.epoch, "segments": len(target.segments), "added": added, "removed": removed,
+		}).Info("Applying the segments to read")
+	}
+	c.applied = target
+	return started
+}
+
+// Receive returns the next message, and waits until one arrives, ctx ends or the consumer is
+// closed. The checkpoint moves to the message, unless it already covers it. Receive fails with
+// ctx's error, or with ErrAlreadyClosed once the consumer is closed.
+func (c *CheckpointConsumer[T]) Receive(ctx context.Context) (*Message[T], error) {
+	m, err := c.queue.pop(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.advance(m)
+	return m, nil
+}
+
+// ReceiveBatch waits until at least one message has arrived, then returns the messages that have
+// arrived, up to maxMessages, which must be positive. It moves the checkpoint and fails as Receive
+// does.
+func (c *CheckpointConsumer[T]) ReceiveBatch(ctx context.Context, maxMessages int) ([]*Message[T], error) {
+	ms, err := c.queue.popBatch(ctx, maxMessages)
+	if err != nil {
+		return nil, err
+	}
+	c.advance(ms...)
+	return ms, nil
+}
+
+// Messages returns an iterator over the messages that Receive returns. The iteration stops after
+// yielding the first error, such as ctx's error or ErrAlreadyClosed.
+func (c *CheckpointConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T], error] {
+	return func(yield func(*Message[T], error) bool) {
+		for {
+			m, err := c.Receive(ctx)
+			if !yield(m, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+// advance moves the position of the segment of each of ms to the message, if it is higher. A
+// message whose segment has left the target since it was queued, or whose segment was read again
+// since, moves nothing.
+func (c *CheckpointConsumer[T]) advance(ms ...*Message[T]) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range ms {
+		sc := m.source
+		if sc == nil || sc.gone || c.segs[sc.seg.id] != sc {
+			continue
+		}
+		if id := m.id.v4ID(); compareV4(id, sc.position) > 0 {
+			sc.position = id
+		}
+	}
+}
+
+// Checkpoint returns the position of each segment that the consumer reads, as one atomic snapshot:
+// the position of the highest message of the segment that Receive, ReceiveBatch or Messages has
+// returned, or the position at which the segment started if none. A consumer started with the
+// checkpoint reads each segment after its position. A segment that does not exist, or whose start
+// has not been resolved yet, has no position. Checkpoint still answers after Close.
+func (c *CheckpointConsumer[T]) Checkpoint() Checkpoint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	positions := make(map[int64]pulsar.MessageID, len(c.segs))
+	for id, sc := range c.segs {
+		if sc.gone || sc.position == nil {
+			continue
+		}
+		positions[id] = detachedID(sc.position)
+	}
+	return Checkpoint{kind: checkpointPositions, positions: positions}
+}
+
+// detachedID returns a copy of id that holds no reference to the v4 consumer that returned id.
+func detachedID(id pulsar.MessageID) pulsar.MessageID {
+	if cp, err := pulsar.DeserializeMessageID(id.Serialize()); err == nil {
+		return cp
+	}
+	return id // not reached: what Serialize returns deserializes
+}
+
+func (c *CheckpointConsumer[T]) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+// Topic returns the canonical name of the topic, as resolved by the broker.
+func (c *CheckpointConsumer[T]) Topic() string { return c.topic }
+
+// Name returns the consumer name: the one from the options, or the generated one if none was set.
+func (c *CheckpointConsumer[T]) Name() string { return c.opts.Name }
+
+// Close stops reading and closes the reader of each segment, then stops following the segments of
+// the topic. It waits for the opens of readers in flight. Close acknowledges nothing, since a
+// checkpoint consumer never does: Checkpoint still returns the positions of the messages received
+// before Close, from which a new consumer can resume. Afterwards Receive fails with
+// ErrAlreadyClosed. Close is idempotent.
+func (c *CheckpointConsumer[T]) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		for _, sc := range c.segs {
+			sc.cancel() // the goroutine of the segment closes its reader
+		}
+		c.mu.Unlock()
+		close(c.closing)
+		c.queue.close() // releases the goroutines waiting in pushWith, and the callers of Receive
+		if c.running.Load() {
+			<-c.done
+		}
+		c.tasks.Wait()
+		if c.feed != nil {
+			c.feed.close()
+		}
+		c.client.removeChild(c)
+	})
+	return nil
+}
+
+func (c *CheckpointConsumer[T]) closeByClient() { _ = c.Close() }
