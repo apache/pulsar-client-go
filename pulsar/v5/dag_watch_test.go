@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,21 +68,32 @@ type fakePool struct {
 	internal.ConnectionPool // only GetConnection and GenerateRoundRobinIndex are implemented
 
 	scalable bool // whether new connections support scalable topics
+	proxied  bool // whether new connections run through a proxy
 
 	mu    sync.Mutex
 	conns []*fakeConn
+	addrs [][2]string // the (logical, physical) URLs of each GetConnection call
 }
 
-func (p *fakePool) GetConnection(_, _ *url.URL, _ int32) (internal.Connection, error) {
+func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.Connection, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := &fakeConn{
 		scalable: p.scalable,
+		proxied:  p.proxied,
 		sessions: make(map[uint64]internal.ScalableSessionHandler),
 		handlers: make(map[uint64]internal.ScalableSessionHandler),
 	}
 	p.conns = append(p.conns, c)
+	p.addrs = append(p.addrs, [2]string{logical.String(), physical.String()})
 	return c, nil
+}
+
+// getConnectionAddrs returns the (logical, physical) URLs of each GetConnection call.
+func (p *fakePool) getConnectionAddrs() [][2]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.addrs)
 }
 
 func (p *fakePool) GenerateRoundRobinIndex() int32 { return 0 }
@@ -111,6 +123,7 @@ type sentCommand struct {
 // commands fakeRPC sends on it.
 type fakeConn struct {
 	scalable bool
+	proxied  bool
 
 	mu           sync.Mutex
 	closed       bool
@@ -238,18 +251,25 @@ func (c *fakeConn) DeleteConsumeHandler(uint64)                                {
 func (c *fakeConn) ID() string                                                 { return "fake" }
 func (c *fakeConn) GetMaxMessageSize() int32                                   { return 0 }
 func (c *fakeConn) WaitForClose() <-chan struct{}                              { return nil }
-func (c *fakeConn) IsProxied() bool                                            { return false }
+func (c *fakeConn) IsProxied() bool                                            { return c.proxied }
 func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return false }
 
-// fakeRPC records the commands sent with RequestOnCnxNoWait on the fakeConn they target.
+// fakeRPC records the commands sent with RequestOnCnxNoWait on the fakeConn they target, and
+// hands out consumer and request ids from counters, starting at 1.
 type fakeRPC struct {
-	internal.RPCClient // only RequestOnCnxNoWait is implemented
+	internal.RPCClient // only RequestOnCnxNoWait, NewConsumerID and NewRequestID are implemented
+
+	consumerIDs, requestIDs atomic.Uint64
 }
 
-func (fakeRPC) RequestOnCnxNoWait(_ context.Context, cnx internal.Connection, cmdType pb.BaseCommand_Type,
+func (*fakeRPC) RequestOnCnxNoWait(_ context.Context, cnx internal.Connection, cmdType pb.BaseCommand_Type,
 	msg proto.Message) error {
 	return cnx.(*fakeConn).record(cmdType, msg)
 }
+
+func (r *fakeRPC) NewConsumerID() uint64 { return r.consumerIDs.Add(1) }
+
+func (r *fakeRPC) NewRequestID() uint64 { return r.requestIDs.Add(1) }
 
 type dagWatchFakes struct {
 	lookup *fakeLookup
@@ -261,7 +281,7 @@ func newDagWatchFakes(scalable bool) *dagWatchFakes {
 }
 
 func (f *dagWatchFakes) deps() dagWatchDeps {
-	return dagWatchDeps{lookup: f.lookup, pool: f.pool, rpc: fakeRPC{}, logger: log.DefaultNopLogger()}
+	return dagWatchDeps{lookup: f.lookup, pool: f.pool, rpc: &fakeRPC{}, logger: log.DefaultNopLogger()}
 }
 
 // awaitLookup waits for the lookup sent on the connection of the i-th GetConnection call.

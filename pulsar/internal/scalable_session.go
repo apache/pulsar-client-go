@@ -27,8 +27,10 @@ import (
 type ScalableSessionKind int
 
 const (
-	// ScalableSessionDagWatch is a segment-DAG watch session. More kinds arrive in later plans.
+	// ScalableSessionDagWatch is a segment-DAG watch session, keyed by session_id.
 	ScalableSessionDagWatch ScalableSessionKind = 1
+	// ScalableSessionAssignment is a stream-consumer assignment session, keyed by consumer_id.
+	ScalableSessionAssignment ScalableSessionKind = 2
 )
 
 // ScalableSessionHandler receives commands for a scalable-topic session.
@@ -102,5 +104,14 @@ func (c *connection) handleScalableTopicUpdate(cmd *pb.BaseCommand) {
 		h.HandleScalableCommand(cmd)
 	} else {
 		c.log.WithField("sessionID", id).Debug("Scalable topic update for unknown session, ignoring")
+	}
+}
+
+func (c *connection) handleScalableTopicAssignmentUpdate(cmd *pb.BaseCommand) {
+	id := cmd.GetScalableTopicAssignmentUpdate().GetConsumerId()
+	if h, ok := c.scalableSession(ScalableSessionAssignment, id); ok {
+		h.HandleScalableCommand(cmd)
+	} else {
+		c.log.WithField("consumerID", id).Debug("Scalable topic assignment update for unknown consumer, ignoring")
 	}
 }

@@ -299,3 +299,24 @@ func TestMessageIDJavaDecodesGoVectors(t *testing.T) {
 		assert.True(t, v.JavaDecodesEqual, "Java decodes %s to its id", v.Name)
 	}
 }
+
+func TestStreamMessageIDRoundTripsPositions(t *testing.T) {
+	a := pulsar.NewMessageID(11, 2, -1, 0)
+	b := pulsar.NewMessageID(22, 3, 1, 0)
+	positions := map[int64]pulsar.MessageID{1: b, 2: a}
+	id := newStreamMessageID(2, a, positions)
+	assert.Equal(t, int64(2), id.segment())
+	assert.Equal(t, a, id.v4ID())
+
+	got, err := ParseMessageID(id.Bytes())
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), got.segment())
+	require.Len(t, got.positions, len(positions))
+	for seg, want := range positions {
+		p := got.positions[seg]
+		require.NotNil(t, p, "segment %d", seg)
+		assert.Equal(t, want.LedgerID(), p.LedgerID(), "segment %d", seg)
+		assert.Equal(t, want.EntryID(), p.EntryID(), "segment %d", seg)
+		assert.Equal(t, want.BatchIdx(), p.BatchIdx(), "segment %d", seg)
+	}
+}

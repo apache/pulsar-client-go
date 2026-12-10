@@ -2622,11 +2622,15 @@ func TestDispatcherAccessLostBeforeTheProducerIsInstalled(t *testing.T) {
 		return fs.creationCount(1) == 2 && d.segs[1].sender != nil && d.segs[2].sender != nil
 	}, 5*time.Second, time.Millisecond, "the producer of segment 1 is created again")
 	assert.Equal(t, []int64{1, 1, 2}, []int64{<-started, <-started, <-started}, "in ascending order")
+	// The dispatcher closes the old producer on goroutines of its own, which nothing orders before
+	// the creation of its replacement: wait for the close, without holding mu, which configure takes.
 	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, seg1, 2)
-	assert.True(t, seg1[0].isClosed(), "the producer that lost exclusive access is closed")
-	assert.False(t, seg1[1].isClosed())
+	got := slices.Clone(seg1)
+	mu.Unlock()
+	require.Len(t, got, 2)
+	require.Eventually(t, got[0].isClosed, 5*time.Second, time.Millisecond,
+		"the producer that lost exclusive access is closed")
+	assert.False(t, got[1].isClosed())
 	assert.Equal(t, 1, fs.creationCount(2))
 }
 

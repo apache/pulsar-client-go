@@ -38,6 +38,20 @@ type MessageID struct {
 	v4        pulsar.MessageID
 	// positions is the per-segment position vector used for cumulative ack.
 	positions map[int64]pulsar.MessageID
+	// incarnations holds, for each entry of positions, the attach of the segment by the stream
+	// consumer that delivered it, so that the position is never acknowledged on a later attach of
+	// the segment. It is never serialized: an id restored from its bytes has none.
+	incarnations map[int64]uint64
+	// sequence numbers the message among those that the stream consumer that delivered it put into
+	// its queue, from 1 in queue order, so that a cumulative acknowledgment covers exactly the
+	// messages received before it on a shared segment. 0 means none. Like incarnations, it is never
+	// serialized: an id restored from its bytes has none.
+	sequence uint64
+	// consumer identifies the stream consumer that delivered the message, among all of the
+	// process's, so that incarnations and sequence, which every consumer numbers from 1, are
+	// trusted only by the consumer that set them. 0 means none. Like incarnations, it is never
+	// serialized: an id restored from its bytes has none.
+	consumer uint64
 	// parentTopic is set only by multi-topic consumers; nil otherwise.
 	parentTopic *string
 	// multiTopic is the cross-topic position vector; nil when absent.
@@ -56,6 +70,12 @@ func LatestMessageID() MessageID {
 
 func newMessageID(segmentID int64, v4 pulsar.MessageID) MessageID {
 	return MessageID{segmentID: segmentID, v4: v4}
+}
+
+// newStreamMessageID returns the id of a message of a stream consumer, which carries the position
+// vector positions for cumulative acknowledgment.
+func newStreamMessageID(segmentID int64, v4 pulsar.MessageID, positions map[int64]pulsar.MessageID) MessageID {
+	return MessageID{segmentID: segmentID, v4: v4, positions: positions}
 }
 
 // segment returns the id of the segment of the message.
@@ -275,24 +295,32 @@ func (r *idReader) readID() (MessageID, error) {
 // one segment this matches publish order. The zero MessageID sorts before every
 // other id, and two zero ids compare equal.
 func (id MessageID) Compare(o MessageID) int {
+	if id.v4 != nil && o.v4 != nil {
+		if c := cmp.Compare(id.segmentID, o.segmentID); c != 0 {
+			return c
+		}
+	}
+	return compareV4(id.v4, o.v4)
+}
+
+// compareV4 orders the v4 ids of two messages of one segment by ledger, entry and batch index,
+// which is publish order. nil sorts before every id, and two nil ids compare equal.
+func compareV4(a, b pulsar.MessageID) int {
 	switch {
-	case id.v4 == nil && o.v4 == nil:
+	case a == nil && b == nil:
 		return 0
-	case id.v4 == nil:
+	case a == nil:
 		return -1
-	case o.v4 == nil:
+	case b == nil:
 		return 1
 	}
-	if c := cmp.Compare(id.segmentID, o.segmentID); c != 0 {
+	if c := cmp.Compare(a.LedgerID(), b.LedgerID()); c != 0 {
 		return c
 	}
-	if c := cmp.Compare(id.v4.LedgerID(), o.v4.LedgerID()); c != 0 {
+	if c := cmp.Compare(a.EntryID(), b.EntryID()); c != 0 {
 		return c
 	}
-	if c := cmp.Compare(id.v4.EntryID(), o.v4.EntryID()); c != 0 {
-		return c
-	}
-	return cmp.Compare(id.v4.BatchIdx(), o.v4.BatchIdx())
+	return cmp.Compare(a.BatchIdx(), b.BatchIdx())
 }
 
 // String returns MessageIdV5{segment=<id>, id=<v4 id>, positions=<n>}, as Java

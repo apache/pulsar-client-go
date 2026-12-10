@@ -34,6 +34,7 @@ func init() {
 			MemLimit:         cl.memLimit,
 			Logger:           cl.log,
 			OperationTimeout: cl.operationTimeout,
+			TLSEnabled:       cl.tlsEnabled,
 		}, true
 	}
 	v5bridge.CreateSegmentProducer = func(c any, options any, seg v5bridge.SegmentProducerOptions) (any, error) {
