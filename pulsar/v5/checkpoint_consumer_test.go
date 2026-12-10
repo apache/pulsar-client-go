@@ -652,6 +652,33 @@ func TestCheckpointSegmentSealedWhileReading(t *testing.T) {
 	assert.Equal(t, 1, fr.attempts(1), "the segment switched to sealed mode without a reopen")
 }
 
+func TestCheckpointSealedSegmentReopensAfterReaderLoss(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1),
+		testProbeInterval)
+	first := fr.reader(1)
+	m1 := pulsar.NewMessageID(5, 1, -1, 0)
+	first.deliver(m1, "a")
+	require.Eventually(t, func() bool { return queuedCount(cc.queue) == 1 }, queueTestWait, time.Millisecond)
+	// Nothing left and no end of topic: the reader waits for a message while it probes.
+	require.Eventually(t, first.waiting, queueTestWait, time.Millisecond)
+
+	probes := first.probes()
+	first.closeOnItsOwn()
+	require.Eventually(t, func() bool { return fr.attempts(1) == 2 }, queueTestWait, time.Millisecond,
+		"a sealed segment whose reader closed on its own is opened again")
+	assert.Equal(t, []pulsar.MessageID{pulsar.EarliestMessageID(), m1}, fr.startsOf(1),
+		"the reader opens again after the last message queued")
+	assert.LessOrEqual(t, first.probes()-probes, 2, "the lost reader is not probed in a loop")
+	assert.Equal(t, 1, first.closeCount(), "the lost reader is closed")
+	assert.Zero(t, fr.attempts(2), "the child is still held")
+
+	// The new reader reads the sealed segment to its end.
+	require.Eventually(t, func() bool { return fr.reader(1) != first }, queueTestWait, time.Millisecond)
+	fr.reader(1).setEnd(true)
+	require.Eventually(t, func() bool { return fr.attempts(2) == 1 }, queueTestWait, time.Millisecond)
+}
+
 func TestCheckpointDrainedSegmentKeepsPosition(t *testing.T) {
 	fr := newFakeSegmentReaders()
 	target := func(epoch uint64) *checkpointTarget {

@@ -166,12 +166,13 @@ func (c *CheckpointConsumer[T]) read(readCtx context.Context, sc *checkpointSegm
 			}
 		}
 		m, err := r.Next(ctx)
+		ended := ctx.Err() != nil // before cancel, which ends ctx
 		cancel()
 		if err != nil {
 			switch {
 			case sc.ctx.Err() != nil:
 				return readStopped
-			case ctx.Err() != nil:
+			case ended:
 				continue // apply sealed the segment, or the probe interval elapsed
 			}
 			c.log.WithError(err).WithField("segmentID", sc.seg.id).Warn("The reader of a segment closed, opening it again")
