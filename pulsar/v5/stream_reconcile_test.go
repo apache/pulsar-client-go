@@ -182,6 +182,36 @@ func TestStreamDrainCompletesAfterSharedRedelivery(t *testing.T) {
 	}
 }
 
+// TestStreamDrainCompletesAfterExclusiveReplay drains a segment owned alone while the broker replays
+// it: messages 3 to 6 are queued, then 3 and 4 again, as after a reconnect of its v4 consumer. The
+// drain waits for an acknowledgment that covers message 6, and acknowledging the replayed message 4
+// covers it, since 5 and 6 were received before it.
+func TestStreamDrainCompletesAfterExclusiveReplay(t *testing.T) {
+	d := func(entry int64) pulsar.MessageID { return pulsar.NewMessageID(11, entry, -1, 0) }
+	fr := newFakeReceivers()
+	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+	ctx := testContext(t)
+	r1 := fr.receiver(1)
+	streamDeliver(t, s, r1, d(3))
+	m4 := streamDeliver(t, s, r1, d(4)).ID()
+	streamDeliver(t, s, r1, d(5))
+	streamDeliver(t, s, r1, d(6))
+	streamDeliver(t, s, r1, d(3))
+	replayed := streamDeliver(t, s, r1, d(4))
+
+	s.onAssignment(streamAssignment(2, 2))
+	requireDraining(t, s, 1)
+	require.NoError(t, s.AckCumulative(ctx, m4))
+	assert.Never(t, func() bool { return r1.isClosed() || !isDraining(s, 1) }, streamQuiet,
+		10*time.Millisecond, "messages 5 and 6 are still queued, so the drain goes on")
+
+	require.NoError(t, s.AckCumulative(ctx, replayed.ID()))
+	require.Eventually(t, func() bool { return r1.isClosed() && !isDraining(s, 1) }, queueTestWait,
+		time.Millisecond, "the drain completes")
+	assert.Equal(t, []pulsar.MessageID{d(4), d(6)}, r1.cumulativeAcked(),
+		"acknowledging the replayed message covers the messages received before it")
+}
+
 func TestStreamModeFlipResubscribesAfterDrain(t *testing.T) {
 	fr := newFakeReceivers()
 	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1), StreamConsumerOptions{})

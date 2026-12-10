@@ -103,10 +103,10 @@ var _ streamSession = (*assignmentSession)(nil)
 // consumer stops receiving from the segment at once but releases it only once the application has
 // acknowledged every message that the segment put into the consumer's queue, which keeps the order
 // of each key across the move: a consumer that stops acknowledging holds up the move. The id of
-// each message carries the position of the latest message delivered from every segment of the
-// consumer. The messages it buffers ahead of the application count against the client's memory
-// limit (see ClientOptions.MemoryLimitBytes) until Receive, ReceiveBatch or Messages returns them,
-// or Close drops them. A StreamConsumer is safe for concurrent use.
+// each message carries a position for every segment of the consumer (see AckCumulative). The
+// messages it buffers ahead of the application count against the client's memory limit (see
+// ClientOptions.MemoryLimitBytes) until Receive, ReceiveBatch or Messages returns them, or Close
+// drops them. A StreamConsumer is safe for concurrent use.
 type StreamConsumer[T any] struct {
 	client    *Client
 	schema    *Schema[T]
@@ -165,6 +165,10 @@ type streamSegment struct {
 	draining bool           // delivery has stopped, and the consumer closes once drained
 	// delivered is the id of the latest message put into the queue from the segment, nil if none.
 	delivered pulsar.MessageID
+	// highest is the id of the highest message put into the queue from a segment that the consumer
+	// owns alone, nil if none. Once the broker replays the segment, as after a reconnect of its
+	// consumer, it is above delivered until the replay catches up.
+	highest pulsar.MessageID
 	// unacked are the messages put into the queue from a shared segment and not yet acknowledged,
 	// by position. A message delivered again while unacknowledged has one entry, for its latest
 	// delivery.
@@ -370,9 +374,10 @@ func (s *StreamConsumer[T]) receive(sc *streamSegment) {
 
 // build returns the message to put into the queue for m, received from sc. The queue calls it
 // with its lock held, so the queue's order is the order of delivery: build numbers m with the next
-// sequence, records it as the latest message delivered from sc and stamps it with the position
-// vector. Once delivery from sc has stopped, as when sc drains, build returns nil, which drops m:
-// m stays unacknowledged, for the next owner of the segment.
+// sequence, records it as the latest message delivered from sc, and as the highest one when sc is
+// owned alone, and stamps it with the position vector. Once delivery from sc has stopped, as when
+// sc drains, build returns nil, which drops m: m stays unacknowledged, for the next owner of the
+// segment.
 func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[T] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -387,6 +392,9 @@ func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[
 	}
 	sc.delivered = id
 	s.enqueued++
+	if !sc.seg.shared() && compareV4(id, sc.highest) > 0 { // a nil highest sorts before every id
+		sc.highest = id
+	}
 	if sc.seg.shared() {
 		if sc.unacked == nil {
 			sc.unacked = make(map[positionKey]unackedMessage)
@@ -401,16 +409,22 @@ func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[
 	return newMessage(m, mid, s.topic, s.schema)
 }
 
-// vectorLocked returns a snapshot of the position vector, the id of the latest message put into
-// the queue from each attached or draining segment, and the incarnation of the segment that each
-// position comes from. A lost segment has left the vector, as has a drained one once its consumer
-// is closed.
+// vectorLocked returns a snapshot of the position vector and the incarnation of the segment that
+// each position comes from. For each attached or draining segment, the vector holds the id of the
+// latest message put into the queue from a shared segment, and of the highest one from a segment
+// owned alone: the consumer of such a segment receives it in order, so every message up to the
+// highest one has been put into the queue, also when the broker replays the segment. A lost
+// segment has left the vector, as has a drained one once its consumer is closed.
 func (s *StreamConsumer[T]) vectorLocked() (map[int64]pulsar.MessageID, map[int64]uint64) {
 	n := len(s.segs) + len(s.draining)
 	positions, incarnations := make(map[int64]pulsar.MessageID, n), make(map[int64]uint64, n)
 	add := func(sc *streamSegment) {
-		if sc.delivered != nil {
-			positions[sc.seg.id], incarnations[sc.seg.id] = sc.delivered, sc.incarnation
+		pos := sc.highest
+		if sc.seg.shared() {
+			pos = sc.delivered
+		}
+		if pos != nil {
+			positions[sc.seg.id], incarnations[sc.seg.id] = pos, sc.incarnation
 		}
 	}
 	for _, sc := range s.segs {
@@ -514,14 +528,16 @@ func (s *StreamConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T],
 }
 
 // AckCumulative acknowledges the message with id and the messages received before it, on every
-// segment of the consumer. The id holds, for each segment, the position of the latest message
-// received from the segment up to the message with id. On a segment that the consumer owns alone,
-// every message up to that position is acknowledged. On a segment that it shares with other
-// consumers, where redelivered messages arrive out of order, the messages that it received up to
-// the message with id and has not acknowledged are acknowledged, whatever their positions; a
-// message received more than once counts from its latest delivery. The id may also come from
-// another client, such as Java's, through Bytes and ParseMessageID. An id that holds no positions
-// acknowledges up to its own message, and the zero id and the sentinels acknowledge nothing.
+// segment of the consumer. The id holds a position for each segment: of the highest message
+// received from the segment up to the message with id on a segment that the consumer owns alone,
+// and of the latest one on a segment that it shares. On a segment that the consumer owns alone,
+// every message up to that position is acknowledged, also when the broker replayed the segment.
+// On a segment that it shares with other consumers, where redelivered messages arrive out of
+// order, the messages that it received up to the message with id and has not acknowledged are
+// acknowledged, whatever their positions; a message received more than once counts from its
+// latest delivery. The id may also come from another client, such as Java's, through Bytes and
+// ParseMessageID. An id that holds no positions acknowledges up to its own message, and the zero
+// id and the sentinels acknowledge nothing.
 //
 // A position is acknowledged only on the consumer of the segment that delivered it, while that
 // consumer is attached or draining. A segment that is no longer attached is skipped, and so are

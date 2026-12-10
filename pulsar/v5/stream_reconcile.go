@@ -362,7 +362,7 @@ func (s *StreamConsumer[T]) awaitDrained(sc *streamSegment, began time.Time, war
 			if sc.seg.shared() {
 				fields["unacknowledged"] = len(sc.unacked)
 			} else {
-				fields["delivered"], fields["acknowledged"] = sc.delivered, sc.acked
+				fields["highest"], fields["acknowledged"] = sc.highest, sc.acked
 			}
 			s.mu.Unlock()
 			s.log.WithFields(fields).
@@ -383,8 +383,8 @@ func (s *StreamConsumer[T]) checkDrainedLocked(sc *streamSegment) {
 
 // ackedAll reports whether every message put into the queue from sc has been acknowledged: none
 // was put, or none is left unacknowledged on a shared segment, or the last position acknowledged
-// on a segment owned alone is at or past the latest message delivered. The caller holds the
-// StreamConsumer's mu.
+// on a segment owned alone is at or past the highest message put into the queue, which after a
+// replay can be above the latest one. The caller holds the StreamConsumer's mu.
 func (sc *streamSegment) ackedAll() bool {
 	switch {
 	case sc.delivered == nil:
@@ -392,7 +392,7 @@ func (sc *streamSegment) ackedAll() bool {
 	case sc.seg.shared():
 		return len(sc.unacked) == 0
 	default:
-		return compareV4(sc.acked, sc.delivered) >= 0
+		return compareV4(sc.acked, sc.highest) >= 0
 	}
 }
 
