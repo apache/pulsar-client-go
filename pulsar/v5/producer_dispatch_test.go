@@ -609,6 +609,48 @@ func TestDispatcherReclaimsSendsADroppedSenderNeverAnswers(t *testing.T) {
 	assert.Zero(t, rec.lim.CurrentUsage(), "every send released its memory")
 }
 
+// TestDispatcherMergeRestoresCallOrder covers a merge of two segments whose producers had sends in
+// flight and drop them when closed, as v4 drops the messages still batched: the dispatcher reclaims
+// the sends of both retired segments, in no particular order, and hands them to the merged segment
+// back in call order, so that each key keeps its order.
+func TestDispatcherMergeRestoresCallOrder(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) {
+		if f.seg.id != 3 {
+			f.hold, f.dropHeld = true, true
+		}
+	}
+	l1 := dispatchLayout(1, dispatchSegment(1, 0, 0x7fff), dispatchSegment(2, 0x8000, 0xffff))
+	l2 := dispatchLayout(2, dispatchSegment(3, 0, 0xffff))
+	d := newTestDispatcher(t, fs, testDispatcherConfig(), l1)
+	rec := newRecorder(t)
+
+	const n = 60
+	keys := splitKeys(t)
+	for i := range n {
+		key := keys[i%len(keys)]
+		d.submit(context.Background(), rec.send(key, fmt.Sprintf("%s-%d", key, i)))
+	}
+	require.Eventually(t, func() bool {
+		return fs.get(1) != nil && fs.get(2) != nil && fs.get(1).heldCount()+fs.get(2).heldCount() == n
+	}, 5*time.Second, time.Millisecond, "the sends are in flight on both parents")
+	require.Positive(t, fs.get(1).heldCount(), "segment 1 has sends in flight")
+	require.Positive(t, fs.get(2).heldCount(), "segment 2 has sends in flight")
+
+	d.applyLayout(l2)
+	completed := make([]string, 0, n)
+	for _, res := range rec.wait(n) {
+		require.NoError(t, res.err, res.payload)
+		assert.Equal(t, int64(3), res.segment, res.payload)
+		completed = append(completed, res.payload)
+	}
+	assertPerKeyOrder(t, completed, "completion")
+	assertPerKeyOrder(t, fs.get(3).sentPayloads(), "merged segment handoffs")
+	assert.Len(t, fs.get(3).sentPayloads(), n, "each send was handed to the merged segment once")
+	assert.True(t, fs.get(1).isClosed() && fs.get(2).isClosed(), "the producers of the parents are closed")
+	assert.Zero(t, rec.lim.CurrentUsage(), "every send released its memory")
+}
+
 func TestDispatcherHoldsNewSendsForRetiringKey(t *testing.T) {
 	gate := make(chan struct{})
 	fs := newFakeSenders()

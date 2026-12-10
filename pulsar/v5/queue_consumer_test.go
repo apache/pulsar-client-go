@@ -297,6 +297,46 @@ func TestQueueConsumerReconcilesLayouts(t *testing.T) {
 	assert.Equal(t, queueTestTopic, m.Topic())
 }
 
+// TestQueueConsumerClosesLateSubscribes covers a subscribe that is in flight when its segment stops
+// being wanted: the consumer it returns once it completes is closed, so that no segment consumer
+// stays attached to the segment topic.
+func TestQueueConsumerClosesLateSubscribes(t *testing.T) {
+	for name, unwant := range map[string]func(q *QueueConsumer[string]){
+		"the consumer closes": func(q *QueueConsumer[string]) { require.NoError(t, q.Close()) },
+		"a layout detaches the segment": func(q *QueueConsumer[string]) {
+			q.onLayout(queueLayout(3, []int64{1}, nil))
+			require.Eventually(t, func() bool {
+				q.mu.RLock()
+				defer q.mu.RUnlock()
+				return q.segs[2] == nil
+			}, queueTestWait, time.Millisecond)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeReceivers()
+			q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+			waiting, release := fr.hold(2)
+			defer release()
+
+			// A split adds segment 2, whose subscribe is in flight when the segment stops being
+			// wanted.
+			q.onLayout(queueLayout(2, []int64{1, 2}, nil))
+			select {
+			case <-waiting:
+			case <-time.After(queueTestWait):
+				require.FailNow(t, "segment 2 was not subscribed")
+			}
+			unwant(q)
+
+			release()
+			require.Eventually(t, func() bool { return fr.receiver(2) != nil }, queueTestWait, time.Millisecond)
+			assert.Eventually(t, func() bool { return fr.receiver(2).isClosed() }, queueTestWait, time.Millisecond,
+				"the consumer of the late subscribe is closed")
+			assert.NotContains(t, attachedSegments(q), int64(2))
+		})
+	}
+}
+
 func TestQueueConsumerRetriesFailedSubscribes(t *testing.T) {
 	fr := newFakeReceivers()
 	down := newError(CategoryNotConnected, "broker down", nil)
@@ -549,6 +589,8 @@ type fakeReceivers struct {
 	bySeg    map[int64][]*fakeReceiver // the receivers created for each segment, in order
 	tries    map[int64]int             // the subscribes of each segment
 	failNext map[int64][]error         // the outcomes of the next subscribes of a segment
+	held     map[int64]chan struct{}   // the segments whose subscribes wait until released
+	waiting  map[int64]chan struct{}   // closed once a subscribe of a held segment waits
 }
 
 func newFakeReceivers() *fakeReceivers {
@@ -556,7 +598,20 @@ func newFakeReceivers() *fakeReceivers {
 		bySeg:    make(map[int64][]*fakeReceiver),
 		tries:    make(map[int64]int),
 		failNext: make(map[int64][]error),
+		held:     make(map[int64]chan struct{}),
+		waiting:  make(map[int64]chan struct{}),
 	}
+}
+
+// hold makes the subscribes of segment id wait, as a subscribe in flight, until release is called.
+// waiting is closed once a subscribe of the segment waits.
+func (fr *fakeReceivers) hold(id int64) (waiting <-chan struct{}, release func()) {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	held, w := make(chan struct{}), make(chan struct{})
+	fr.held[id], fr.waiting[id] = held, w
+	var once sync.Once
+	return w, func() { once.Do(func() { close(held) }) }
 }
 
 // fail makes the next subscribes of segment id fail with errs, in order.
@@ -568,6 +623,15 @@ func (fr *fakeReceivers) fail(id int64, errs ...error) {
 
 func (fr *fakeReceivers) subscribe(seg segment) (segmentReceiver, error) {
 	fr.mu.Lock()
+	if held, ok := fr.held[seg.id]; ok {
+		w := fr.waiting[seg.id]
+		delete(fr.held, seg.id)
+		delete(fr.waiting, seg.id)
+		fr.mu.Unlock()
+		close(w)
+		<-held
+		fr.mu.Lock()
+	}
 	defer fr.mu.Unlock()
 	fr.tries[seg.id]++
 	if errs := fr.failNext[seg.id]; len(errs) > 0 {
