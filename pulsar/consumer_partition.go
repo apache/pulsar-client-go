@@ -2077,6 +2077,7 @@ func (pc *partitionConsumer) dispatcher() {
 
 		select {
 		case <-pc.closeCh:
+			pc.releaseMessages(messages)
 			return
 
 		case _, ok := <-pc.connectedCh:
@@ -2272,6 +2273,7 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	if req.unsubscribed {
 		pc.closeCompressionProviders()
 		close(pc.closeCh)
+		pc.releaseBufferedMessages()
 		return
 	}
 
@@ -2316,6 +2318,43 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 		pc.nackTracker.Close()
 	}
 	close(pc.closeCh)
+	pc.releaseBufferedMessages()
+}
+
+// releaseBufferedMessages releases the memory reserved for the messages that are still in queueCh
+// when the consumer closes. They are never handed to the application, so the dispatcher never releases them.
+func (pc *partitionConsumer) releaseBufferedMessages() {
+	if !pc.options.autoReceiverQueueSize {
+		return
+	}
+	sawClearQueueMarker := false
+	for {
+		select {
+		case msgs := <-pc.queueCh:
+			if msgs == nil {
+				// the marker of an in-progress clearQueueCh drain: put it back below so that drain can finish
+				sawClearQueueMarker = true
+				continue
+			}
+			pc.releaseMessages(msgs)
+		default:
+			if sawClearQueueMarker {
+				pc.queueCh <- nil
+			}
+			return
+		}
+	}
+}
+
+// releaseMessages releases the memory reserved for messages that were dropped without being dispatched.
+func (pc *partitionConsumer) releaseMessages(messages []*message) {
+	if !pc.options.autoReceiverQueueSize {
+		return
+	}
+	pc.incomingMessages.Sub(int32(len(messages)))
+	for _, m := range messages {
+		pc.client.memLimit.ReleaseMemory(int64(m.size()))
+	}
 }
 
 func (pc *partitionConsumer) closeCompressionProviders() {
