@@ -76,6 +76,16 @@ type ConnectionListener interface {
 	SetRedirectedClusterURI(redirectedClusterURI string)
 }
 
+// SendErrorRecoverer is implemented by a ConnectionListener that may recover on its own from a send
+// error that the connection does not otherwise handle, such as the PersistenceError of a write to a
+// topic that is being sealed. When RecoversFromSendError reports true, the connection only makes that
+// producer reconnect, as the Java client does since apache/pulsar#23038, instead of closing: closing
+// would reconnect every producer and consumer on the connection, and lose the receipts of the
+// messages that the others have in flight, which they would then send again.
+type SendErrorRecoverer interface {
+	RecoversFromSendError() bool
+}
+
 // Connection is a interface of client cnx.
 type Connection interface {
 	// SendRequest reports the outcome through callback. It does not apply a
@@ -100,6 +110,16 @@ type Connection interface {
 	Close()
 	WaitForClose() <-chan struct{}
 	IsProxied() bool
+
+	// SupportsScalableTopics reports whether the broker advertised scalable-topic support.
+	SupportsScalableTopics() bool
+	// SupportsTCMetadataDiscovery reports whether the broker advertised TC metadata discovery.
+	SupportsTCMetadataDiscovery() bool
+	// RegisterScalableSession registers a handler for scalable-topic session commands.
+	// It fails if the connection is closed or the (kind, id) is already registered.
+	RegisterScalableSession(kind ScalableSessionKind, id uint64, h ScalableSessionHandler) error
+	// UnregisterScalableSession removes a previously registered session handler.
+	UnregisterScalableSession(kind ScalableSessionKind, id uint64)
 }
 
 type ConsumerHandler interface {
@@ -161,6 +181,15 @@ type connection struct {
 	cnx              net.Conn
 	listeners        map[uint64]ConnectionListener
 	consumerHandlers map[uint64]ConsumerHandler
+	scalableSessions map[scalableKey]ScalableSessionHandler
+
+	// recovering holds the producers that recover from send errors on their own (see
+	// SendErrorRecoverer) and that the connection unregistered because the broker closed them or one
+	// of their sends failed, until they register again or close: they are reconnecting, and a send
+	// error for one of them is dropped, rather than close the connection.
+	recovering map[uint64]struct{}
+
+	brokerFeatureFlags atomic.Pointer[pb.FeatureFlags]
 
 	logicalAddr  *url.URL
 	physicalAddr *url.URL
@@ -235,7 +264,9 @@ func newConnection(opts connectionOptions) *connection {
 		// to a single connection.
 		writeRequestsCh:  make(chan *dataRequest, 256),
 		listeners:        make(map[uint64]ConnectionListener),
+		recovering:       make(map[uint64]struct{}),
 		consumerHandlers: make(map[uint64]ConsumerHandler),
+		scalableSessions: make(map[scalableKey]ScalableSessionHandler),
 		metrics:          opts.metrics,
 		description:      opts.description,
 	}
@@ -365,6 +396,7 @@ func (c *connection) doHandshake() bool {
 			cmd.Error.GetMessage())
 		return false
 	}
+	c.setBrokerFeatureFlags(cmd.Connected.GetFeatureFlags())
 	if cmd.Connected.MaxMessageSize != nil && *cmd.Connected.MaxMessageSize > 0 {
 		c.log.Debug("Got MaxMessageSize from handshake response:", *cmd.Connected.MaxMessageSize)
 		c.maxMessageSize = *cmd.Connected.MaxMessageSize
@@ -667,9 +699,10 @@ func (c *connection) receivedCommand(cmd *pb.BaseCommand, headersAndPayload Buff
 		c.handleResponse(cmd.EndTxnResponse.GetRequestId(), cmd)
 	case pb.BaseCommand_ACTIVE_CONSUMER_CHANGE:
 		c.handleActiveConsumerChange(cmd.GetActiveConsumerChange())
-
 	case pb.BaseCommand_REACHED_END_OF_TOPIC:
 		c.handleReachedEndOfTopic(cmd.GetReachedEndOfTopic())
+	case pb.BaseCommand_SCALABLE_TOPIC_UPDATE:
+		c.handleScalableTopicUpdate(cmd)
 
 	default:
 		c.log.Errorf("Received invalid command type: %s", cmd.Type)
@@ -1001,10 +1034,42 @@ func (c *connection) handleSendError(sendError *pb.CommandSendError) {
 		}
 		c.log.Warnf("server error: %s: %s", sendError.GetError(), sendError.GetMessage())
 	default:
+		if c.reconnectProducerOnSendError(producerID) {
+			return
+		}
 		// By default, for transient error, let the reconnection logic
 		// to take place and re-establish the produce again
 		c.Close()
 	}
+}
+
+// reconnectProducerOnSendError handles a send error that the connection does not otherwise handle
+// for the producer producerID, without closing the connection, if that producer recovers from such
+// errors on its own (see SendErrorRecoverer). If it is registered, the connection unregisters it and
+// tells it to reconnect, as for a CLOSE_PRODUCER; if it is reconnecting already, the error is
+// dropped. It reports whether it handled the error.
+func (c *connection) reconnectProducerOnSendError(producerID uint64) bool {
+	c.mu.Lock()
+	if _, ok := c.recovering[producerID]; ok {
+		c.mu.Unlock()
+		c.log.WithField("producerID", producerID).Info("Dropped a send error for a producer that is reconnecting")
+		return true
+	}
+	listener, ok := c.listeners[producerID]
+	if !ok || !recoversFromSendError(listener) {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.listeners, producerID)
+	c.recovering[producerID] = struct{}{}
+	c.mu.Unlock()
+	listener.ConnectionClosed(c, nil)
+	return true
+}
+
+func recoversFromSendError(listener ConnectionListener) bool {
+	r, ok := listener.(SendErrorRecoverer)
+	return ok && r.RecoversFromSendError()
 }
 
 func (c *connection) deletePendingProducers(producerID uint64) (ConnectionListener, bool) {
@@ -1014,6 +1079,9 @@ func (c *connection) deletePendingProducers(producerID uint64) (ConnectionListen
 	producer, ok := c.listeners[producerID]
 	if ok {
 		delete(c.listeners, producerID)
+		if recoversFromSendError(producer) {
+			c.recovering[producerID] = struct{}{}
+		}
 	}
 
 	return producer, ok
@@ -1120,6 +1188,7 @@ func (c *connection) RegisterListener(id uint64, listener ConnectionListener) er
 	}
 
 	c.listeners[id] = listener
+	delete(c.recovering, id)
 	return nil
 }
 
@@ -1128,6 +1197,7 @@ func (c *connection) UnregisterListener(id uint64) {
 	defer c.mu.Unlock()
 
 	delete(c.listeners, id)
+	delete(c.recovering, id)
 }
 
 func (c *connection) ResetLastActive() {
@@ -1139,6 +1209,7 @@ func (c *connection) ResetLastActive() {
 
 func (c *connection) isIdle() bool {
 	return len(c.listeners) == 0 &&
+		len(c.scalableSessions) == 0 &&
 		len(c.consumerHandlers) == 0 &&
 		len(c.incomingRequestsCh) == 0 &&
 		len(c.writeRequestsCh) == 0
@@ -1168,7 +1239,7 @@ func (c *connection) WaitForClose() <-chan struct{} {
 // This also triggers callbacks to the ConnectionClosed listeners.
 func (c *connection) Close() {
 	c.closeOnce.Do(func() {
-		listeners, consumerHandlers, cnx := c.closeAndEmptyObservers()
+		listeners, consumerHandlers, scalableSessions, cnx := c.closeAndEmptyObservers()
 
 		if cnx != nil {
 			_ = cnx.Close()
@@ -1186,11 +1257,18 @@ func (c *connection) Close() {
 			handler.ConnectionClosed(c, nil)
 		}
 
+		// notify scalable-topic sessions connection closed
+		for _, h := range scalableSessions {
+			h.ScalableSessionClosed()
+		}
+
 		c.metrics.ConnectionsClosed.Inc()
 	})
 }
 
-func (c *connection) closeAndEmptyObservers() ([]ConnectionListener, []ConsumerHandler, net.Conn) {
+func (c *connection) closeAndEmptyObservers() (
+	[]ConnectionListener, []ConsumerHandler, []ScalableSessionHandler, net.Conn,
+) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -1206,7 +1284,13 @@ func (c *connection) closeAndEmptyObservers() ([]ConnectionListener, []ConsumerH
 		handlers = append(handlers, handler)
 	}
 
-	return listeners, handlers, c.cnx
+	sessions := make([]ScalableSessionHandler, 0, len(c.scalableSessions))
+	for _, h := range c.scalableSessions {
+		sessions = append(sessions, h)
+	}
+	c.scalableSessions = make(map[scalableKey]ScalableSessionHandler)
+
+	return listeners, handlers, sessions, c.cnx
 }
 
 func (c *connection) getState() connectionState {

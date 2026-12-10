@@ -45,6 +45,7 @@ import (
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 
 	log "github.com/sirupsen/logrus"
 
@@ -2418,6 +2419,7 @@ func TestCanRecoverFromFenced(t *testing.T) {
 	tests := []struct {
 		name       string
 		accessMode ProducerAccessMode
+		segment    *v5bridge.SegmentProducerOptions // the options of a V5 segment producer
 		topicEpoch *uint64
 		errMsg     string
 		expected   bool
@@ -2450,12 +2452,37 @@ func TestCanRecoverFromFenced(t *testing.T) {
 			errMsg:     "server error: ProducerFenced: Fenced out",
 			expected:   false,
 		},
+		{
+			// The V5 client leaves ProducerAccessMode at Shared and sets the segment's access mode.
+			name:       "wait for exclusive segment producer with stale topic epoch",
+			accessMode: ProducerAccessModeShared,
+			segment:    &v5bridge.SegmentProducerOptions{AccessMode: pb.ProducerAccessMode_WaitForExclusive},
+			topicEpoch: proto.Uint64(85),
+			errMsg:     fencedWithEpochMoved,
+			expected:   true,
+		},
+		{
+			name:       "exclusive segment producer is not recoverable",
+			accessMode: ProducerAccessModeShared,
+			segment:    &v5bridge.SegmentProducerOptions{AccessMode: pb.ProducerAccessMode_Exclusive},
+			topicEpoch: proto.Uint64(85),
+			errMsg:     fencedWithEpochMoved,
+			expected:   false,
+		},
+		{
+			name:       "the segment's access mode overrides ProducerAccessMode",
+			accessMode: ProducerAccessModeWaitForExclusive,
+			segment:    &v5bridge.SegmentProducerOptions{AccessMode: pb.ProducerAccessMode_Shared},
+			topicEpoch: proto.Uint64(85),
+			errMsg:     fencedWithEpochMoved,
+			expected:   false,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := &partitionProducer{
-				options:    &ProducerOptions{ProducerAccessMode: tt.accessMode},
+				options:    &ProducerOptions{ProducerAccessMode: tt.accessMode, segment: tt.segment},
 				topicEpoch: tt.topicEpoch,
 			}
 			assert.Equal(t, tt.expected, p.canRecoverFromFenced(tt.errMsg))

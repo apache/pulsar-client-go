@@ -17,7 +17,11 @@
 
 package internal
 
-import "github.com/spaolacci/murmur3"
+import (
+	"sort"
+
+	"github.com/spaolacci/murmur3"
+)
 
 // JavaStringHash and Java String.hashCode() equivalent
 func JavaStringHash(s string) uint32 {
@@ -38,4 +42,28 @@ func Murmur3_32Hash(s string) uint32 {
 	}
 	// Maintain compatibility with values used in Java client
 	return h.Sum32() & 0x7fffffff
+}
+
+// Murmur3_32Raw returns the unmasked 32-bit murmur3 hash (seed 0) of s.
+func Murmur3_32Raw(s string) uint32 {
+	h := murmur3.New32()
+	_, err := h.Write([]byte(s))
+	if err != nil {
+		return 0
+	}
+	return h.Sum32()
+}
+
+// ScalableKeyHashes splits the raw murmur3 hash of key into the segment hash
+// (high 16 bits) and the bucket hash (low 16 bits). It must match the Java
+// ScalableTopicHashing implementation.
+func ScalableKeyHashes(key string) (segmentHash, bucketHash uint16) {
+	h := Murmur3_32Raw(key)
+	return uint16(h >> 16), uint16(h)
+}
+
+// BucketOf returns the bucket index of bucketHash, i.e. the number of splits
+// that are less than or equal to it. splits must be sorted ascending.
+func BucketOf(splits []uint32, bucketHash uint16) int {
+	return sort.Search(len(splits), func(i int) bool { return splits[i] > uint32(bucketHash) })
 }
