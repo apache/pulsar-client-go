@@ -215,8 +215,7 @@ func (c *Client) Close() error {
 		children = append(children, ch)
 	}
 	c.children = nil
-	txn := c.txn
-	c.txn = nil
+	txn := c.txn // kept: coordinator() refuses once closed is set
 	c.mu.Unlock()
 
 	// Each close can take up to two operation timeouts (see Producer.Close).
@@ -255,46 +254,32 @@ func (c *Client) removeChild(ch child) {
 // coordinator returns the transaction coordinator, made on first use. A coordinator whose watch
 // has failed for good is closed and replaced. It fails with ErrAlreadyClosed once the client is
 // closed.
+//
+// The coordinator is made under mu, so that Close either finds it or refuses the request:
+// newTxnCoordinator only allocates and starts goroutines, and calls neither the pool nor the RPC
+// client synchronously. The failed one is closed outside mu, as it waits for its goroutines.
 func (c *Client) coordinator() (*txnCoordinator, error) {
-	for {
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
-		}
-		old := c.txn
-		if old != nil && old.failure() == nil {
-			c.mu.Unlock()
-			return old, nil
-		}
+	c.mu.Lock()
+	if c.closed {
 		c.mu.Unlock()
-
-		// The coordinator calls into the pool, so it is made and closed outside mu.
-		if old != nil {
-			old.close()
-		}
-		var deps txnDeps
-		if c.txnDepsFn != nil {
-			deps = c.txnDepsFn()
-		} else {
-			deps = txnDepsFrom(c)
-		}
-		fresh := newTxnCoordinator(deps)
-
-		c.mu.Lock()
-		switch {
-		case c.closed:
-			c.mu.Unlock()
-			fresh.close()
-			return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
-		case c.txn != old:
-			// Another goroutine replaced it first.
-			c.mu.Unlock()
-			fresh.close()
-		default:
-			c.txn = fresh
-			c.mu.Unlock()
-			return fresh, nil
-		}
+		return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
 	}
+	old := c.txn
+	if old != nil && old.failure() == nil {
+		c.mu.Unlock()
+		return old, nil
+	}
+	var deps txnDeps
+	if c.txnDepsFn != nil {
+		deps = c.txnDepsFn()
+	} else {
+		deps = txnDepsFrom(c)
+	}
+	c.txn = newTxnCoordinator(deps)
+	fresh := c.txn
+	c.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	return fresh, nil
 }

@@ -20,6 +20,7 @@ package pulsarv5
 import (
 	"context"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 )
 
@@ -133,4 +135,54 @@ func TestNewTransactionRetriesAfterTerminalFailure(t *testing.T) {
 	assert.NotSame(t, first, c.txn)
 	c.mu.Unlock()
 	assert.True(t, isClosed(first.watch.done))
+}
+
+// guardPool fails the test's check when a connection is taken after the client has closed.
+type guardPool struct {
+	*fakePool
+	closed atomic.Bool
+	late   atomic.Int32
+}
+
+func (p *guardPool) GetConnection(logical, physical *url.URL, n int32) (internal.Connection, error) {
+	if p.closed.Load() {
+		p.late.Add(1)
+	}
+	return p.fakePool.GetConnection(logical, physical, n)
+}
+
+func TestNewTransactionRacingCloseLeavesNothingRunning(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		f := newTCFakes(nil)
+		pool := &guardPool{fakePool: f.pool}
+		c, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650"})
+		require.NoError(t, err)
+		c.txnDepsFn = func() txnDeps {
+			d := f.deps()
+			d.pool = pool
+			return d
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.NewTransaction(ctx, time.Minute)
+		}()
+		require.NoError(t, c.Close())
+		pool.closed.Store(true)
+		wg.Wait()
+		cancel()
+
+		c.mu.Lock()
+		tc := c.txn
+		c.mu.Unlock()
+		if tc != nil {
+			assert.True(t, isClosed(tc.watch.done), "the watch outlived Close")
+			for _, h := range tc.handlers {
+				assert.True(t, isClosed(h.done), "a handler outlived Close")
+			}
+		}
+		assert.Zero(t, pool.late.Load(), "a connection was taken after Close returned")
+	}
 }
