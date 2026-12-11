@@ -118,15 +118,27 @@ type QueueConsumerOptions struct {
 	DeadLetter *DeadLetterPolicy
 }
 
-// segmentReceiver is the consumer of one segment. pulsar.Consumer implements it.
+// segmentReceiver is the consumer of one segment. v4SegmentConsumer implements it.
 type segmentReceiver interface {
 	Receive(ctx context.Context) (pulsar.Message, error)
 	AckID(pulsar.MessageID) error
+	// AckIDWithTxn acknowledges the message in txn, and waits for the broker's answer.
+	AckIDWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error
 	NackID(pulsar.MessageID)
 	Close()
 }
 
-var _ segmentReceiver = pulsar.Consumer(nil)
+// v4SegmentConsumer is the v4 consumer of a segment, made by v5bridge.SubscribeSegment, with the
+// operations that only the bridge gives.
+type v4SegmentConsumer struct{ pulsar.Consumer }
+
+var _ segmentReceiver = v4SegmentConsumer{}
+
+// AckIDWithTxn acknowledges id, a message of the segment, in txn. It returns once the broker has
+// answered, and registers the subscription with the transaction.
+func (c v4SegmentConsumer) AckIDWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
+	return v5bridge.AckIDWithTxn(c.Consumer, id, txn, false)
+}
 
 // QueueConsumer receives the messages of a scalable topic, which it shares with the other
 // consumers of its subscription, with no ordering guarantee and no key affinity. Each message is
@@ -575,7 +587,7 @@ func (q *QueueConsumer[T]) subscribeSegment(seg segment) (segmentReceiver, error
 	if !ok {
 		return nil, newError(CategoryUnknown, fmt.Sprintf("unexpected segment consumer type %T", v), nil)
 	}
-	return consumer, nil
+	return v4SegmentConsumer{consumer}, nil
 }
 
 // segmentConsumerOptions returns the v4 options of the consumer of seg, derived from the user's
@@ -659,6 +671,35 @@ func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 		return err
 	}
 	if err := recv.AckID(batchIndexAckID(segmentAckID(id.v4ID()))); err != nil {
+		if again, _ := q.receiverOf(id); again != recv {
+			// The segment was detached meanwhile.
+			return nil
+		}
+		return fromV4Error(err)
+	}
+	return nil
+}
+
+// AckWithTxn acknowledges the message with id in txn, as Ack does, but waits for the broker to
+// record the acknowledgment as part of the transaction, and has it take effect when txn commits.
+// If txn aborts, the message is not acknowledged and the broker redelivers it, as with a message
+// that is negatively acknowledged. The acknowledgment is not grouped: it fails with the broker's
+// error, such as ErrTransactionConflict for a transaction that has ended. A nil txn fails with
+// ErrInvalidConfiguration, an ended ctx with ctx's error, and a closed consumer with
+// ErrAlreadyClosed. The id of a message whose segment is no longer attached is dropped without an
+// error, as Ack does.
+func (q *QueueConsumer[T]) AckWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
+	if txn == nil || txn.v4 == nil {
+		return newError(CategoryInvalidConfiguration, "the transaction must not be nil", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	recv, err := q.receiverOf(id)
+	if recv == nil {
+		return err
+	}
+	if err := recv.AckIDWithTxn(batchIndexAckID(segmentAckID(id.v4ID())), txn.v4); err != nil {
 		if again, _ := q.receiverOf(id); again != recv {
 			// The segment was detached meanwhile.
 			return nil

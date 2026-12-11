@@ -104,6 +104,39 @@ func TestQueueAckRoutesBySegment(t *testing.T) {
 	assert.Len(t, fr.receiver(2).acked(), 1, "an Ack whose ctx has ended is not sent")
 }
 
+func TestQueueAckWithTxnRoutesToSegment(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1, 2}, nil))
+	ctx := context.Background()
+	v4txn := &fakeV4Transaction{}
+	txn := &Transaction{v4: v4txn}
+	// A Java-style id, with partition index -1, is acknowledged as Ack does, with index 0.
+	onSeg2 := pulsar.NewMessageID(22, 2, -1, 0)
+
+	require.NoError(t, q.AckWithTxn(ctx, newMessageID(2, onSeg2), txn))
+	got := fr.receiver(2).txnAcked()
+	require.Len(t, got, 1)
+	assert.Equal(t, batchIndexAckID(segmentAckID(onSeg2)), got[0].id)
+	assert.Same(t, v4txn, got[0].txn)
+	assert.Empty(t, fr.receiver(2).acked(), "the plain ack is not used")
+	assert.Empty(t, fr.receiver(1).txnAcked())
+
+	// The id of a segment that is not attached is dropped, as Ack does.
+	assert.NoError(t, q.AckWithTxn(ctx, newMessageID(9, onSeg2), txn))
+	assert.NoError(t, q.AckWithTxn(ctx, MessageID{}, txn))
+	assert.Len(t, fr.receiver(2).txnAcked(), 1)
+
+	assert.ErrorIs(t, q.AckWithTxn(ctx, newMessageID(2, onSeg2), nil), ErrInvalidConfiguration)
+	assert.ErrorIs(t, q.AckWithTxn(ctx, newMessageID(2, onSeg2), &Transaction{}), ErrInvalidConfiguration)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, q.AckWithTxn(cancelled, newMessageID(2, onSeg2), txn), context.Canceled)
+	assert.Len(t, fr.receiver(2).txnAcked(), 1)
+
+	require.NoError(t, q.Close())
+	assert.ErrorIs(t, q.AckWithTxn(ctx, newMessageID(2, onSeg2), txn), ErrAlreadyClosed)
+}
+
 func TestSegmentConsumerOptions(t *testing.T) {
 	schema := StringSchema().v4Schema()
 	policy := constantNackBackoff(3 * time.Second)
@@ -720,6 +753,7 @@ type fakeReceiver struct {
 	mu         sync.Mutex
 	acks       []pulsar.MessageID
 	cumulative []pulsar.MessageID
+	txnAcks    []txnAck
 	nacks      []pulsar.MessageID
 	ackHook    func() error // see setAckHook
 	closes     int
@@ -770,6 +804,33 @@ func (f *fakeReceiver) AckID(id pulsar.MessageID) error {
 	defer f.mu.Unlock()
 	f.acks = append(f.acks, id)
 	return nil
+}
+
+// txnAck is an acknowledgment in a transaction that a fakeReceiver recorded.
+type txnAck struct {
+	id  pulsar.MessageID
+	txn pulsar.Transaction
+}
+
+// AckIDWithTxn records the ack of id in txn. It fails for an id whose partition index is not 0, as
+// AckID does.
+func (f *fakeReceiver) AckIDWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
+	if p := id.PartitionIdx(); p != 0 {
+		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
+	}
+	if err := f.runAckHook(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.txnAcks = append(f.txnAcks, txnAck{id: id, txn: txn})
+	return nil
+}
+
+func (f *fakeReceiver) txnAcked() []txnAck {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.txnAcks)
 }
 
 // AckIDCumulative records the cumulative ack of id. It fails for an id whose partition index is

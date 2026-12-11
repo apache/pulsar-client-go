@@ -187,3 +187,78 @@ func TestTransactionalSendKeepsBatchesApart(t *testing.T) {
 	sort.Strings(plain)
 	assert.Equal(t, plain, got, "exactly the plain messages are delivered")
 }
+
+// queueTxnFixture is a pinned 2-segment topic with 5 messages published and a queue consumer at
+// Earliest that has received them.
+type queueTxnFixture struct {
+	c     *Client
+	topic string
+	sub   string
+	q     *QueueConsumer[string]
+	got   map[string]*Message[string]
+}
+
+func newQueueTxnFixture(t *testing.T, name string) *queueTxnFixture {
+	t.Helper()
+	c := newTestClient(t)
+	topic := newTopicName(t, name)
+	createScalableTopic(t, topic, 2)
+	pinSegments(t, c, topic)
+	ctx := testContext(t)
+	f := &queueTxnFixture{c: c, topic: topic, sub: "sub"}
+	f.q = subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+		Topic: topic, Subscription: f.sub, InitialPosition: SubscriptionPositionEarliest,
+	})
+	sendValues(ctx, t, newStringProducer(ctx, t, c, topic), false, values("txn-ack", 5)...)
+	f.got = receiveValues(ctx, t, f.q, 5)
+	return f
+}
+
+// ackAllWithTxn acknowledges every received message in txn.
+func (f *queueTxnFixture) ackAllWithTxn(t *testing.T, txn *Transaction) {
+	t.Helper()
+	ctx := testContext(t)
+	for _, m := range f.got {
+		require.NoError(t, f.q.AckWithTxn(ctx, m.ID(), txn))
+	}
+}
+
+func (f *queueTxnFixture) begin(t *testing.T) *Transaction {
+	t.Helper()
+	txn, err := f.c.NewTransaction(testContext(t), time.Minute)
+	require.NoError(t, err)
+	return txn
+}
+
+func TestQueueAckWithTxnAbortRedelivers(t *testing.T) {
+	f := newQueueTxnFixture(t, "txn-ack-abort")
+	txn := f.begin(t)
+	f.ackAllWithTxn(t, txn)
+	require.NoError(t, txn.Abort(testContext(t)))
+
+	// Decision 7: the messages acknowledged in an aborted transaction are redelivered.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	again := receiveValues(ctx, t, f.q, 5)
+	for v := range f.got {
+		assert.Contains(t, again, v)
+	}
+}
+
+func TestQueueAckWithTxnCommit(t *testing.T) {
+	f := newQueueTxnFixture(t, "txn-ack-commit")
+	txn := f.begin(t)
+	f.ackAllWithTxn(t, txn)
+	require.NoError(t, txn.Commit(testContext(t)))
+	require.NoError(t, f.q.Close())
+
+	require.Eventually(t, func() bool { return subscriptionBacklog(t, f.topic, f.sub) == 0 },
+		10*time.Second, 200*time.Millisecond, "the committed acknowledgments clear the backlog")
+
+	ctx := testContext(t)
+	q := subscribeStringQueue(ctx, t, f.c, QueueConsumerOptions{Topic: f.topic, Subscription: f.sub})
+	recvCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	m, err := q.Receive(recvCtx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded, "nothing is redelivered, got %v", m)
+}
