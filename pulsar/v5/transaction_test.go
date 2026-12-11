@@ -46,6 +46,20 @@ func TestTransactionStateString(t *testing.T) {
 	}
 }
 
+// TestTransactionNotMadeByClient uses a Transaction that Client.NewTransaction did not make: Commit
+// and Abort fail with ErrInvalidConfiguration, and State reports TransactionStateError, without
+// panicking.
+func TestTransactionNotMadeByClient(t *testing.T) {
+	for name, txn := range map[string]*Transaction{"zero value": new(Transaction), "nil": nil} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			assert.ErrorIs(t, txn.Commit(ctx), ErrInvalidConfiguration)
+			assert.ErrorIs(t, txn.Abort(ctx), ErrInvalidConfiguration)
+			assert.Equal(t, TransactionStateError, txn.State())
+		})
+	}
+}
+
 // newTxnTestClient is a client whose coordinator runs on the fakes of f. It never connects.
 func newTxnTestClient(t *testing.T, f *tcFakes) *Client {
 	t.Helper()

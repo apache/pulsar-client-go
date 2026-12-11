@@ -689,28 +689,52 @@ func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 // AckWithTxn acknowledges the message with id in txn, as Ack does, but waits for the broker to
 // record the acknowledgment as part of the transaction, and has it take effect when txn commits.
 // If txn aborts, the message is not acknowledged and the broker redelivers it, as with a message
-// that is negatively acknowledged. The acknowledgment is not grouped: it fails with the broker's
-// error, such as ErrTransactionConflict for a transaction that has ended. A nil txn fails with
-// ErrInvalidConfiguration, an ended ctx with ctx's error, and a closed consumer with
-// ErrAlreadyClosed. The id of a message whose segment is no longer attached is dropped without an
-// error, as Ack does.
+// that is negatively acknowledged. The acknowledgment is not grouped.
+//
+// AckWithTxn returns nil once the broker has recorded the acknowledgment in txn. It also returns
+// nil, without acknowledging, when the segment of the message has left the layout of the topic,
+// before or during the call, as do a sentinel and the id of a segment that the topic does not
+// have: the controller removes a segment only once every subscription has acknowledged all its
+// messages, so the message cannot be redelivered. Otherwise the message can be redelivered, and
+// AckWithTxn fails, so that the application aborts txn: with ErrNotConnected while the segment has
+// no working consumer, as while its consumer, lost, is subscribed again, or when that consumer is
+// lost during the call, and otherwise with the broker's error, such as ErrTransactionConflict.
+// Unlike Ack, it does not drop the id of a message whose segment is still in the layout.
+//
+// The arguments are checked first: a nil txn, a Transaction that Client.NewTransaction did not
+// make, or the zero id fails with ErrInvalidConfiguration. Then an ended ctx fails with ctx's
+// error, a txn that is not open with ErrTransactionConflict, and a closed consumer with
+// ErrAlreadyClosed.
 func (q *QueueConsumer[T]) AckWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
-	if txn == nil || txn.v4 == nil {
-		return newError(CategoryInvalidConfiguration, "the transaction must not be nil", nil)
+	if err := checkTransaction(txn); err != nil {
+		return err
+	}
+	if id.v4ID() == nil {
+		return newError(CategoryInvalidConfiguration, "the message id must not be the zero MessageID", nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	recv, err := q.receiverOf(id)
+	if err := txn.checkOpen(); err != nil {
+		return err
+	}
+	recv, err := q.txnReceiverOf(id)
 	if recv == nil {
 		return err
 	}
 	if err := recv.AckIDWithTxn(batchIndexAckID(segmentAckID(id.v4ID())), txn.v4); err != nil {
-		if again, _ := q.receiverOf(id); again != recv {
-			// The segment was detached meanwhile.
-			return nil
+		again, againErr := q.txnReceiverOf(id)
+		switch {
+		case again == recv:
+			return fromV4Error(err)
+		case errors.Is(againErr, ErrAlreadyClosed):
+			return newError(CategoryAlreadyClosed, "the consumer closed during the acknowledgment", err)
+		case again == nil && againErr == nil:
+			return nil // the segment left the layout meanwhile
+		default:
+			return newError(CategoryNotConnected,
+				fmt.Sprintf("the consumer of segment %d was lost during the acknowledgment", id.segment()), err)
 		}
-		return fromV4Error(err)
 	}
 	return nil
 }
@@ -778,6 +802,33 @@ func (q *QueueConsumer[T]) receiverOf(id MessageID) (segmentReceiver, error) {
 		return sc.recv, nil
 	}
 	return nil, nil
+}
+
+// txnReceiverOf returns the consumer of the segment of id, a message id that is not zero, for an
+// acknowledgment in a transaction, which must not drop the id of a message that can be
+// redelivered. It returns nil and no error only if the segment is not in the layout: the
+// controller prunes a sealed segment from the layout once its retention has passed and every
+// subscription has acknowledged all its messages, and then deletes its topic, so none of them can
+// be redelivered. It fails with ErrNotConnected while the segment, in the layout, has no working
+// consumer: the subscribe of the segment is in flight, or its consumer was lost and waits to be
+// subscribed again, or the newest layout has added it and reconcile has not subscribed it yet. It
+// fails with ErrAlreadyClosed once the QueueConsumer is closed.
+func (q *QueueConsumer[T]) txnReceiverOf(id MessageID) (segmentReceiver, error) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.closed {
+		return nil, errQueueConsumerClosed
+	}
+	seg := id.segment()
+	sc := q.segs[seg]
+	switch l := q.latest.Load(); {
+	case sc != nil && sc.recv != nil && !sc.failed:
+		return sc.recv, nil
+	case sc != nil || l != nil && l.contains(seg):
+		return nil, newError(CategoryNotConnected, fmt.Sprintf("segment %d has no working consumer", seg), nil)
+	default:
+		return nil, nil
+	}
 }
 
 func (q *QueueConsumer[T]) isClosed() bool {

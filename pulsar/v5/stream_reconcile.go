@@ -378,6 +378,10 @@ func (s *StreamConsumer[T]) awaitDrained(sc *streamSegment, began time.Time, war
 // AckCumulativeWithTxn call issued for sc have returned.
 func (s *StreamConsumer[T]) checkDrainedLocked(sc *streamSegment) {
 	if sc.draining && sc.inflightAcks == 0 && sc.ackedAll() && !isDone(sc.drained) {
+		if sc.delivered != nil {
+			// Only an incarnation that put messages into the queue has positions in their ids.
+			s.released[sc.incarnation] = struct{}{}
+		}
 		close(sc.drained)
 	}
 }

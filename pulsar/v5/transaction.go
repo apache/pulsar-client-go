@@ -19,6 +19,7 @@ package pulsarv5
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
@@ -70,9 +71,31 @@ func (s TransactionState) String() string {
 }
 
 // Transaction groups sends and acknowledgements that are committed or aborted together. It is
-// made by Client.NewTransaction and is safe for concurrent use.
+// made by Client.NewTransaction and is safe for concurrent use. A Transaction that NewTransaction
+// did not make, such as new(Transaction), cannot be used: Commit, Abort, and the sends and
+// acknowledgments in it fail with ErrInvalidConfiguration, and State returns TransactionStateError.
 type Transaction struct {
 	v4 pulsar.Transaction
+}
+
+// checkTransaction fails with ErrInvalidConfiguration unless txn was made by Client.NewTransaction.
+func checkTransaction(txn *Transaction) error {
+	switch {
+	case txn == nil:
+		return newError(CategoryInvalidConfiguration, "the transaction must not be nil", nil)
+	case txn.v4 == nil:
+		return newError(CategoryInvalidConfiguration, "the transaction was not made by Client.NewTransaction", nil)
+	default:
+		return nil
+	}
+}
+
+// checkOpen fails with ErrTransactionConflict unless t, which NewTransaction made, is open.
+func (t *Transaction) checkOpen() error {
+	if t.v4.GetState() != pulsar.TxnOpen {
+		return newError(CategoryTransactionConflict, fmt.Sprintf("the transaction is %s, not Open", t.State()), nil)
+	}
+	return nil
 }
 
 // NewTransaction begins a transaction that is aborted by the broker once timeout has passed. The
@@ -108,6 +131,9 @@ func (c *Client) NewTransaction(ctx context.Context, timeout time.Duration) (*Tr
 // it, also while Commit waits for it: the transaction is then in TransactionStateError, and the
 // application aborts it and retries the work in a new transaction.
 func (t *Transaction) Commit(ctx context.Context) error {
+	if err := checkTransaction(t); err != nil {
+		return err
+	}
 	return fromV4Error(t.v4.Commit(ctx))
 }
 
@@ -117,11 +143,18 @@ func (t *Transaction) Commit(ctx context.Context) error {
 // committed, aborted or timed out, or when the coordinator refused to commit or abort it, or that is
 // committing or aborting, fails with ErrTransactionConflict.
 func (t *Transaction) Abort(ctx context.Context) error {
+	if err := checkTransaction(t); err != nil {
+		return err
+	}
 	return fromV4Error(t.v4.Abort(ctx))
 }
 
-// State returns the state of the transaction.
+// State returns the state of the transaction, which is TransactionStateError for a Transaction that
+// Client.NewTransaction did not make.
 func (t *Transaction) State() TransactionState {
+	if checkTransaction(t) != nil {
+		return TransactionStateError
+	}
 	switch t.v4.GetState() {
 	case pulsar.TxnCommitting:
 		return TransactionStateCommitting

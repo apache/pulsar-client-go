@@ -543,6 +543,23 @@ func TestProducerPassesTransaction(t *testing.T) {
 	f.completeHeld()
 }
 
+// TestProducerRejectsTransactionNotMadeByClient sends a message whose Transaction Client.NewTransaction
+// did not make: the send fails with ErrInvalidConfiguration instead of going out as a plain message.
+func TestProducerRejectsTransactionNotMadeByClient(t *testing.T) {
+	_, err := toV4Message(StringSchema(), &ProducerMessage[string]{Value: "v", Transaction: new(Transaction)})
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+
+	fs := newFakeSenders()
+	p := newFakeProducer(t, fs, time.Second)
+	_, err = p.Send(testContext(t), &ProducerMessage[string]{Value: "v", Transaction: new(Transaction)})
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+	if f := fs.get(1); f != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		assert.Empty(t, f.sent, "nothing reached the segment producer")
+	}
+}
+
 // fakeV4Transaction stands in for a v4 transaction: the producer and the consumers only pass it
 // on, except that the stream consumer asks for its state, which is TxnOpen until setState changes
 // it.
