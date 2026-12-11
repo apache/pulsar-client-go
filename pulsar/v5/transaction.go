@@ -1,0 +1,131 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"context"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
+)
+
+// TransactionState is the state of a Transaction.
+type TransactionState int
+
+// The states of a Transaction.
+const (
+	// TransactionStateOpen means that the transaction can be used to send and acknowledge messages.
+	TransactionStateOpen TransactionState = iota
+	// TransactionStateCommitting means that Commit has been called and has not finished.
+	TransactionStateCommitting
+	// TransactionStateAborting means that Abort has been called and has not finished.
+	TransactionStateAborting
+	// TransactionStateCommitted means that the transaction has been committed.
+	TransactionStateCommitted
+	// TransactionStateAborted means that the transaction has been aborted.
+	TransactionStateAborted
+	// TransactionStateError means that an operation of the transaction failed for good.
+	TransactionStateError
+	// TransactionStateTimedOut means that the timeout of the transaction has passed.
+	TransactionStateTimedOut
+)
+
+// String returns the name of the state.
+func (s TransactionState) String() string {
+	switch s {
+	case TransactionStateOpen:
+		return "Open"
+	case TransactionStateCommitting:
+		return "Committing"
+	case TransactionStateAborting:
+		return "Aborting"
+	case TransactionStateCommitted:
+		return "Committed"
+	case TransactionStateAborted:
+		return "Aborted"
+	case TransactionStateError:
+		return "Error"
+	case TransactionStateTimedOut:
+		return "TimedOut"
+	default:
+		return "Unknown"
+	}
+}
+
+// Transaction groups sends and acknowledgements that are committed or aborted together. It is
+// made by Client.NewTransaction and is safe for concurrent use.
+type Transaction struct {
+	v4 pulsar.Transaction
+}
+
+// NewTransaction begins a transaction that is aborted by the broker once timeout has passed. The
+// timeout must be at least 1 ms. It waits for a transaction coordinator until ctx ends.
+func (c *Client) NewTransaction(ctx context.Context, timeout time.Duration) (*Transaction, error) {
+	if timeout < time.Millisecond {
+		return nil, newError(CategoryInvalidConfiguration, "the transaction timeout must be at least 1 ms", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tc, err := c.coordinator()
+	if err != nil {
+		return nil, fromV4Error(err)
+	}
+	most, least, err := tc.newTxn(ctx, timeout)
+	if err != nil {
+		return nil, fromV4Error(err)
+	}
+	v4, err := v5bridge.NewTransaction(c.v4, tc, most, least, timeout)
+	if err != nil {
+		return nil, fromV4Error(err)
+	}
+	return &Transaction{v4: v4.(pulsar.Transaction)}, nil
+}
+
+// Commit commits the transaction. It waits for the coordinator until ctx ends. Committing or
+// aborting a transaction that is not open fails with ErrTransactionConflict.
+func (t *Transaction) Commit(ctx context.Context) error {
+	return fromV4Error(t.v4.Commit(ctx))
+}
+
+// Abort aborts the transaction. It waits for the coordinator until ctx ends. Committing or
+// aborting a transaction that is not open fails with ErrTransactionConflict.
+func (t *Transaction) Abort(ctx context.Context) error {
+	return fromV4Error(t.v4.Abort(ctx))
+}
+
+// State returns the state of the transaction.
+func (t *Transaction) State() TransactionState {
+	switch t.v4.GetState() {
+	case pulsar.TxnCommitting:
+		return TransactionStateCommitting
+	case pulsar.TxnAborting:
+		return TransactionStateAborting
+	case pulsar.TxnCommitted:
+		return TransactionStateCommitted
+	case pulsar.TxnAborted:
+		return TransactionStateAborted
+	case pulsar.TxnError:
+		return TransactionStateError
+	case pulsar.TxnTimeout:
+		return TransactionStateTimedOut
+	default:
+		return TransactionStateOpen
+	}
+}

@@ -25,6 +25,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 // ErrorCategory classifies a pulsarv5 error. Match it with errors.Is against
@@ -152,11 +153,17 @@ func fromV4Error(err error) error {
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	var txnErr *v5bridge.TxnServerError
+	if errors.As(err, &txnErr) {
+		return newError(categoryFromServerError(txnErr.Code), txnErr.Message, err)
+	}
 	var v4err *pulsar.Error
 	if errors.As(err, &v4err) {
 		return newError(categoryFromV4Result(v4err.Result()), "", err)
 	}
 	switch {
+	case errors.Is(err, pulsar.ErrTransaction):
+		return newError(CategoryTransactionConflict, "", err)
 	case errors.Is(err, internal.ErrRequestTimeOut):
 		return newError(CategoryTimeout, "", err)
 	case isConnectionClosed(err):

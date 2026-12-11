@@ -129,10 +129,15 @@ type Client struct {
 	internals *v5bridge.ClientInternals
 	// listenerName is ClientOptions.ListenerName.
 	listenerName string
+	// txnDepsFn builds the dependencies of the transaction coordinator; nil means txnDepsFrom. It
+	// is a seam for the tests.
+	txnDepsFn func() txnDeps
 
 	mu       sync.Mutex
 	closed   bool
 	children map[child]struct{}
+	// txn is the transaction coordinator, made by the first NewTransaction.
+	txn *txnCoordinator
 }
 
 // NewClient creates a client. It does not connect eagerly.
@@ -210,6 +215,8 @@ func (c *Client) Close() error {
 		children = append(children, ch)
 	}
 	c.children = nil
+	txn := c.txn
+	c.txn = nil
 	c.mu.Unlock()
 
 	// Each close can take up to two operation timeouts (see Producer.Close).
@@ -222,6 +229,9 @@ func (c *Client) Close() error {
 		}()
 	}
 	wg.Wait()
+	if txn != nil {
+		txn.close()
+	}
 	c.v4.Close()
 	return nil
 }
@@ -240,4 +250,51 @@ func (c *Client) removeChild(ch child) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.children, ch)
+}
+
+// coordinator returns the transaction coordinator, made on first use. A coordinator whose watch
+// has failed for good is closed and replaced. It fails with ErrAlreadyClosed once the client is
+// closed.
+func (c *Client) coordinator() (*txnCoordinator, error) {
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
+		}
+		old := c.txn
+		if old != nil && old.failure() == nil {
+			c.mu.Unlock()
+			return old, nil
+		}
+		c.mu.Unlock()
+
+		// The coordinator calls into the pool, so it is made and closed outside mu.
+		if old != nil {
+			old.close()
+		}
+		var deps txnDeps
+		if c.txnDepsFn != nil {
+			deps = c.txnDepsFn()
+		} else {
+			deps = txnDepsFrom(c)
+		}
+		fresh := newTxnCoordinator(deps)
+
+		c.mu.Lock()
+		switch {
+		case c.closed:
+			c.mu.Unlock()
+			fresh.close()
+			return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
+		case c.txn != old:
+			// Another goroutine replaced it first.
+			c.mu.Unlock()
+			fresh.close()
+		default:
+			c.txn = fresh
+			c.mu.Unlock()
+			return fresh, nil
+		}
+	}
 }
