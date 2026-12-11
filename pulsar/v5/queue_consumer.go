@@ -128,8 +128,8 @@ type segmentReceiver interface {
 	Close()
 }
 
-// v4SegmentConsumer is the v4 consumer of a segment, made by v5bridge.SubscribeSegment, with the
-// operations that only the bridge gives.
+// v4SegmentConsumer is the v4 consumer of a segment of a queue or stream consumer, made by
+// v5bridge.SubscribeSegment, with the operations that only the bridge gives.
 type v4SegmentConsumer struct{ pulsar.Consumer }
 
 var _ segmentReceiver = v4SegmentConsumer{}
@@ -138,6 +138,12 @@ var _ segmentReceiver = v4SegmentConsumer{}
 // answered, and registers the subscription with the transaction.
 func (c v4SegmentConsumer) AckIDWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
 	return v5bridge.AckIDWithTxn(c.Consumer, id, txn, false)
+}
+
+// AckIDCumulativeWithTxn acknowledges every message of the segment up to id in txn, as
+// AckIDWithTxn does. It fails, wrapping pulsar.ErrInvalidAck, on a Shared or Key_Shared consumer.
+func (c v4SegmentConsumer) AckIDCumulativeWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
+	return v5bridge.AckIDWithTxn(c.Consumer, id, txn, true)
 }
 
 // QueueConsumer receives the messages of a scalable topic, which it shares with the other

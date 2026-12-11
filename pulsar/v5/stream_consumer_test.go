@@ -683,6 +683,161 @@ func TestStreamAckCumulativeConcurrentShared(t *testing.T) {
 	assert.ElementsMatch(t, delivered, acked)
 }
 
+func TestStreamAckCumulativeWithTxnOwnedSegments(t *testing.T) {
+	fr := newFakeReceivers()
+	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+	ctx := testContext(t)
+	v4txn := &fakeV4Transaction{}
+	txn := &Transaction{v4: v4txn}
+	a := pulsar.NewMessageID(11, 1, -1, 0)
+	b := pulsar.NewMessageID(22, 1, -1, 0)
+	streamDeliver(t, s, fr.receiver(1), a)
+	last := streamDeliver(t, s, fr.receiver(2), b).ID()
+	want := map[int64]pulsar.MessageID{1: a, 2: b}
+	require.Equal(t, want, last.positions)
+
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, last, txn))
+	for seg, pos := range want {
+		r := fr.receiver(seg)
+		got := r.cumulativeTxnAcked()
+		require.Len(t, got, 1, "segment %d is acknowledged cumulatively in the transaction", seg)
+		assert.Equal(t, pos, got[0].id, "segment %d is acknowledged up to its position in the vector", seg)
+		assert.Same(t, v4txn, got[0].txn)
+		assert.Empty(t, r.cumulativeAcked(), "no plain ack is sent")
+		assert.Empty(t, r.acked())
+		assert.Empty(t, r.txnAcked(), "a segment owned alone is acknowledged cumulatively")
+	}
+
+	require.NoError(t, s.AckCumulative(ctx, last))
+	for seg, pos := range want {
+		assert.Equal(t, []pulsar.MessageID{pos}, fr.receiver(seg).cumulativeAcked(),
+			"the transactional ack leaves the mark of the plain acks alone, so the plain ack is still sent")
+	}
+
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, last, txn))
+	for seg := range want {
+		assert.Len(t, fr.receiver(seg).cumulativeTxnAcked(), 1,
+			"a position already acknowledged in a transaction is skipped")
+	}
+}
+
+// TestStreamAckCumulativeWithTxnSharedSegment acknowledges in a transaction, on a shared segment,
+// the messages received up to the third one. They were delivered out of position order, as
+// redeliveries are, so the third one has a lower position than the second.
+func TestStreamAckCumulativeWithTxnSharedSegment(t *testing.T) {
+	fr := newFakeReceivers()
+	s := startFakeStreamConsumer(t, fr, newStreamAssignment(1, sharedSegment(1)), StreamConsumerOptions{})
+	ctx := testContext(t)
+	r := fr.receiver(1)
+	v4txn := &fakeV4Transaction{}
+	d1 := pulsar.NewMessageID(11, 1, -1, 0)
+	d2 := pulsar.NewMessageID(11, 3, -1, 0)
+	d3 := pulsar.NewMessageID(11, 2, -1, 0)
+	d4 := pulsar.NewMessageID(11, 4, -1, 0)
+	streamDeliver(t, s, r, d1)
+	streamDeliver(t, s, r, d2)
+	m3 := streamDeliver(t, s, r, d3)
+	m4 := streamDeliver(t, s, r, d4)
+
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, m3.ID(), &Transaction{v4: v4txn}))
+	got := r.txnAcked()
+	ids := make([]pulsar.MessageID, len(got))
+	for i, a := range got {
+		ids[i] = a.id
+		assert.Same(t, v4txn, a.txn)
+	}
+	assert.Equal(t, []pulsar.MessageID{d1, d2, d3}, ids,
+		"the messages received up to the acknowledged one are acknowledged in the transaction, in the order received")
+	assert.Empty(t, r.acked(), "no plain ack is sent")
+	assert.Empty(t, r.cumulativeAcked())
+	assert.Empty(t, r.cumulativeTxnAcked(), "a shared segment is acknowledged message by message")
+	assert.Equal(t, 1, unackedCount(s, streamSegmentOf(s, 1)), "the fourth message stays unacknowledged")
+
+	require.NoError(t, s.AckCumulative(ctx, m4.ID()))
+	assert.Equal(t, []pulsar.MessageID{d4}, r.acked(), "only the fourth message was left to acknowledge")
+}
+
+func TestStreamAckCumulativeWithTxnResetsAfterRedelivery(t *testing.T) {
+	fr := newFakeReceivers()
+	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1), StreamConsumerOptions{})
+	ctx := testContext(t)
+	r := fr.receiver(1)
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+	id5 := pulsar.NewMessageID(11, 5, -1, 0)
+	m5 := streamDeliver(t, s, r, id5)
+
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, m5.ID(), txn))
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, m5.ID(), txn))
+	require.Len(t, r.cumulativeTxnAcked(), 1, "a position already acknowledged is skipped")
+
+	// Delivery goes backwards, as after the segment's messages are redelivered.
+	streamDeliver(t, s, r, pulsar.NewMessageID(11, 3, -1, 0))
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, m5.ID(), txn))
+	assert.Len(t, r.cumulativeTxnAcked(), 2, "a redelivery resets the last position acknowledged in a transaction")
+}
+
+func TestStreamAckCumulativeWithTxnErrors(t *testing.T) {
+	a := pulsar.NewMessageID(11, 1, -1, 0)
+	b := pulsar.NewMessageID(22, 1, -1, 0)
+	id := newStreamMessageID(1, a, map[int64]pulsar.MessageID{1: a, 2: b})
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	assertNothingSent := func(t *testing.T, fr *fakeReceivers) {
+		t.Helper()
+		for _, r := range fr.all() {
+			assert.Empty(t, r.cumulativeTxnAcked())
+			assert.Empty(t, r.txnAcked())
+			assert.Empty(t, r.cumulativeAcked())
+			assert.Empty(t, r.acked())
+		}
+	}
+
+	t.Run("invalid arguments", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+		ctx := testContext(t)
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(ctx, id, nil), ErrInvalidConfiguration)
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(ctx, id, &Transaction{}), ErrInvalidConfiguration)
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(ctx, MessageID{}, txn), ErrInvalidConfiguration)
+		assertNothingSent(t, fr)
+	})
+	t.Run("ctx ended", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(cancelled, id, txn), context.Canceled)
+		assertNothingSent(t, fr)
+	})
+	t.Run("closed", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+		require.NoError(t, s.Close())
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(testContext(t), id, txn), ErrAlreadyClosed)
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(cancelled, id, txn), context.Canceled, "ctx is checked first")
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(testContext(t), id, nil), ErrInvalidConfiguration,
+			"the arguments are checked first")
+		assertNothingSent(t, fr)
+	})
+	t.Run("v4 error", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, newStreamAssignment(1, exclusiveSegment(1), sharedSegment(2)),
+			StreamConsumerOptions{})
+		streamDeliver(t, s, fr.receiver(1), a)
+		last := streamDeliver(t, s, fr.receiver(2), b).ID()
+		v4err := errors.New("consumer state is closed")
+		fr.receiver(2).setAckHook(func() error { return v4err })
+
+		err := s.AckCumulativeWithTxn(testContext(t), last, txn)
+		var v5err *Error
+		require.ErrorAs(t, err, &v5err)
+		assert.ErrorIs(t, err, v4err)
+		got := fr.receiver(1).cumulativeTxnAcked()
+		require.Len(t, got, 1, "the other segments are still acknowledged")
+		assert.Equal(t, a, got[0].id)
+		assert.Zero(t, inflightAcksOf(s, streamSegmentOf(s, 2)), "a failed acknowledgment is no longer in flight")
+	})
+}
+
 // streamDeliver delivers a message with id from r, the consumer of a segment of s, and returns it
 // as s receives it.
 func streamDeliver(t *testing.T, s *StreamConsumer[string], r *fakeReceiver, id pulsar.MessageID) *Message[string] {

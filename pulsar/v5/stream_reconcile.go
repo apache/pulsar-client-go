@@ -363,6 +363,7 @@ func (s *StreamConsumer[T]) awaitDrained(sc *streamSegment, began time.Time, war
 				fields["unacknowledged"] = len(sc.unacked)
 			} else {
 				fields["highest"], fields["acknowledged"] = sc.highest, sc.acked
+				fields["acknowledgedInTxn"] = sc.txnAcked
 			}
 			s.mu.Unlock()
 			s.log.WithFields(fields).
@@ -373,8 +374,8 @@ func (s *StreamConsumer[T]) awaitDrained(sc *streamSegment, began time.Time, war
 
 // checkDrainedLocked completes the drain of sc, if sc drains, once the application has
 // acknowledged every message put into the queue from sc and every acknowledgment issued for sc has
-// returned. It runs as the drain starts, and after the acknowledgments that an AckCumulative call
-// issued for sc have returned.
+// returned. It runs as the drain starts, and after the acknowledgments that an AckCumulative or
+// AckCumulativeWithTxn call issued for sc have returned.
 func (s *StreamConsumer[T]) checkDrainedLocked(sc *streamSegment) {
 	if sc.draining && sc.inflightAcks == 0 && sc.ackedAll() && !isDone(sc.drained) {
 		close(sc.drained)
@@ -383,8 +384,9 @@ func (s *StreamConsumer[T]) checkDrainedLocked(sc *streamSegment) {
 
 // ackedAll reports whether every message put into the queue from sc has been acknowledged: none
 // was put, or none is left unacknowledged on a shared segment, or the last position acknowledged
-// on a segment owned alone is at or past the highest message put into the queue, which after a
-// replay can be above the latest one. The caller holds the StreamConsumer's mu.
+// on a segment owned alone, plainly or in a transaction, is at or past the highest message put
+// into the queue, which after a replay can be above the latest one. The caller holds the
+// StreamConsumer's mu.
 func (sc *streamSegment) ackedAll() bool {
 	switch {
 	case sc.delivered == nil:
@@ -392,7 +394,7 @@ func (sc *streamSegment) ackedAll() bool {
 	case sc.seg.shared():
 		return len(sc.unacked) == 0
 	default:
-		return compareV4(sc.acked, sc.highest) >= 0
+		return compareV4(sc.acked, sc.highest) >= 0 || compareV4(sc.txnAcked, sc.highest) >= 0
 	}
 }
 

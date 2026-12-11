@@ -750,15 +750,16 @@ func (fr *fakeReceivers) attempts(id int64) int {
 type fakeReceiver struct {
 	msgs chan pulsar.Message
 
-	mu         sync.Mutex
-	acks       []pulsar.MessageID
-	cumulative []pulsar.MessageID
-	txnAcks    []txnAck
-	nacks      []pulsar.MessageID
-	ackHook    func() error // see setAckHook
-	closes     int
-	closeOnce  sync.Once
-	closed     chan struct{}
+	mu                sync.Mutex
+	acks              []pulsar.MessageID
+	cumulative        []pulsar.MessageID
+	txnAcks           []txnAck
+	cumulativeTxnAcks []txnAck
+	nacks             []pulsar.MessageID
+	ackHook           func() error // see setAckHook
+	closes            int
+	closeOnce         sync.Once
+	closed            chan struct{}
 }
 
 var (
@@ -833,6 +834,27 @@ func (f *fakeReceiver) txnAcked() []txnAck {
 	return slices.Clone(f.txnAcks)
 }
 
+// AckIDCumulativeWithTxn records the cumulative ack of id in txn. It fails for an id whose
+// partition index is not 0, as AckID does.
+func (f *fakeReceiver) AckIDCumulativeWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
+	if p := id.PartitionIdx(); p != 0 {
+		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
+	}
+	if err := f.runAckHook(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cumulativeTxnAcks = append(f.cumulativeTxnAcks, txnAck{id: id, txn: txn})
+	return nil
+}
+
+func (f *fakeReceiver) cumulativeTxnAcked() []txnAck {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cumulativeTxnAcks)
+}
+
 // AckIDCumulative records the cumulative ack of id. It fails for an id whose partition index is
 // not 0, as AckID does.
 func (f *fakeReceiver) AckIDCumulative(id pulsar.MessageID) error {
@@ -848,8 +870,8 @@ func (f *fakeReceiver) AckIDCumulative(id pulsar.MessageID) error {
 	return nil
 }
 
-// setAckHook makes every later AckID and AckIDCumulative call hook first, outside the receiver's
-// lock, and fail with the error hook returns, if any, without recording the ack.
+// setAckHook makes every later ack call, transactional or not, call hook first, outside the
+// receiver's lock, and fail with the error hook returns, if any, without recording the ack.
 func (f *fakeReceiver) setAckHook(hook func() error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
