@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -185,7 +186,27 @@ func TestTransactionalSendAbort(t *testing.T) {
 	assert.Equal(t, []string{"plain"}, receiveFor(t, f.consumer, 5*time.Second), "only the plain message is delivered")
 }
 
+// skipBrokerBefore skips t against a broker older than major.minor, for the reason why.
+func skipBrokerBefore(t *testing.T, major, minor int, why string) {
+	t.Helper()
+	data := adminDo(t, http.MethodGet, "/admin/v2/brokers/version", nil, http.StatusOK)
+	v := strings.Trim(strings.TrimSpace(string(data)), `"`)
+	var gotMajor, gotMinor int
+	_, err := fmt.Sscanf(v, "%d.%d", &gotMajor, &gotMinor)
+	require.NoError(t, err, "broker version %q", v)
+	if gotMajor < major || gotMajor == major && gotMinor < minor {
+		t.Skipf("broker %s is older than %d.%d: %s", v, major, minor, why)
+	}
+}
+
+// TestTransactionalSendKeepsBatchesApart interleaves plain and transactional batches on each segment.
+// A broker without apache/pulsar#27082 (fixed in 5.1.0) can hold back a transactional send on a
+// segment and let the plain sends behind it overtake it. The producer then gets the receipts out of
+// order, closes the connection and sends both again, and this repeats on every reconnection, so Flush
+// never completes. Warming the segments up with a committed transaction, as the v4 tests do, is not
+// enough: on 5.0.1 the sends of the next transaction are held back again.
 func TestTransactionalSendKeepsBatchesApart(t *testing.T) {
+	skipBrokerBefore(t, 5, 1, "plain sends overtake held-back transactional ones (apache/pulsar#27082)")
 	f := newTxnSendFixture(t, 2, ProducerOptions{BatchingMaxPublishDelay: 100 * time.Millisecond})
 	txn := f.begin(t)
 
