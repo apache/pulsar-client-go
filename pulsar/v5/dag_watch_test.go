@@ -100,6 +100,8 @@ type fakePool struct {
 	// features, when set, overrides scalable for each GetConnection call, and says whether the
 	// new connection supports TC metadata discovery.
 	features func(logical, physical *url.URL) (scalable, tcDiscovery bool)
+	// dialErr, when set, fails every GetConnection call.
+	dialErr error
 
 	mu    sync.Mutex
 	conns []*fakeConn
@@ -107,6 +109,9 @@ type fakePool struct {
 }
 
 func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.Connection, error) {
+	if p.dialErr != nil {
+		return nil, p.dialErr
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := &fakeConn{
@@ -162,6 +167,7 @@ type fakeConn struct {
 
 	mu           sync.Mutex
 	closed       bool
+	closeCh      chan struct{}                              // closed by Close, made by WaitForClose
 	sessions     map[uint64]internal.ScalableSessionHandler // registered now
 	handlers     map[uint64]internal.ScalableSessionHandler // ever registered
 	unregistered []uint64
@@ -196,9 +202,13 @@ func (c *fakeConn) UnregisterScalableSession(_ internal.ScalableSessionKind, id 
 	c.unregistered = append(c.unregistered, id)
 }
 
-// Close drops the registered sessions and notifies them, as internal.connection does.
+// Close drops the registered sessions and notifies them, and ends WaitForClose, as
+// internal.connection does.
 func (c *fakeConn) Close() {
 	c.mu.Lock()
+	if !c.closed && c.closeCh != nil {
+		close(c.closeCh)
+	}
 	c.closed = true
 	sessions := c.sessions
 	c.sessions = make(map[uint64]internal.ScalableSessionHandler)
@@ -285,9 +295,21 @@ func (c *fakeConn) AddConsumeHandler(uint64, internal.ConsumerHandler) error   {
 func (c *fakeConn) DeleteConsumeHandler(uint64)                                {}
 func (c *fakeConn) ID() string                                                 { return "fake" }
 func (c *fakeConn) GetMaxMessageSize() int32                                   { return 0 }
-func (c *fakeConn) WaitForClose() <-chan struct{}                              { return nil }
 func (c *fakeConn) IsProxied() bool                                            { return c.proxied }
 func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return c.tcDiscovery }
+
+// WaitForClose returns a channel that Close closes.
+func (c *fakeConn) WaitForClose() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closeCh == nil {
+		c.closeCh = make(chan struct{})
+		if c.closed {
+			close(c.closeCh)
+		}
+	}
+	return c.closeCh
+}
 
 // fakeRPC records the commands sent with RequestOnCnxNoWait on the fakeConn they target, and
 // hands out consumer and request ids from counters, starting at 1.
