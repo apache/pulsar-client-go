@@ -7304,6 +7304,28 @@ func TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh(t *testing.T) {
 		"Seek was blocked in the drain loop in %d of %d iterations", blocked, iterations)
 }
 
+// TestDrainMessageChClosedChannel verifies that drainMessageCh returns on a closed channel
+// instead of spinning on its always-ready receive.
+func TestDrainMessageChClosedChannel(t *testing.T) {
+	ch := make(chan ConsumerMessage, 10)
+	for i := 0; i < 5; i++ {
+		ch <- ConsumerMessage{}
+	}
+	close(ch)
+
+	done := make(chan struct{})
+	go func() {
+		drainMessageCh(ch)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drainMessageCh did not return on a closed channel")
+	}
+	assert.Equal(t, 0, len(ch))
+}
+
 func TestConsumerNonPersistentTopicReceiveAfterAck(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,
