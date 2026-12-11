@@ -230,6 +230,23 @@ type partitionConsumer struct {
 
 	// the number of message slots available
 	availablePermits *availablePermits
+	// permitMu serializes receiver queue resizes, permit accounting, and the
+	// fresh permit window granted on (re)connect. permitsInitialized is guarded
+	// by permitMu. connectGen is only written under permitMu, but the flow
+	// sender reads it atomically to drop grants of a superseded window.
+	permitMu           sync.Mutex
+	permitsInitialized bool
+	connectGen         uAtomic.Uint64
+
+	// flowQueueMu guards flowQueue. Grants are queued under permitMu and drained
+	// by flowSender, so permit accounting never waits for a FLOW enqueue.
+	flowQueueMu sync.Mutex
+	flowQueue   []permitGrant
+	flowWakeCh  chan struct{}
+	// flowSendMu orders FLOW enqueues with connection replacement. A blocked
+	// enqueue holds it for its duration, so the connection reader must never
+	// take it.
+	flowSendMu sync.Mutex
 
 	// the size of the queue channel for buffering messages
 	maxQueueSize    int32
@@ -246,8 +263,11 @@ type partitionConsumer struct {
 	incomingMessages       uAtomic.Int32
 	reconnectCount         uAtomic.Int32
 
-	eventsCh        chan interface{}
-	connectedCh     chan struct{}
+	eventsCh chan interface{}
+	// connectedCh carries the generation of the subscribe attempt that
+	// succeeded, so a delayed notification cannot initialize the permit window
+	// of a newer subscription.
+	connectedCh     chan uint64
 	connectClosedCh chan *connectionClosed
 	closeCh         chan struct{}
 	clearQueueCh    chan func(id *trackingMessageID)
@@ -317,14 +337,35 @@ type availablePermits struct {
 	pc      *partitionConsumer
 }
 
+// permitGrant is a FLOW command captured under permitMu. The generation and
+// connection identify the permit window it belongs to, so a grant superseded
+// by a reconnect is never sent on the connection of the new subscription.
+type permitGrant struct {
+	permits uint32
+	gen     uint64
+	conn    internal.Connection
+}
+
 func (p *availablePermits) inc() {
-	// atomic add availablePermits
-	p.add(1)
+	p.pc.permitMu.Lock()
+	defer p.pc.permitMu.Unlock()
+	p.addLocked(1)
 }
 
 func (p *availablePermits) add(delta int32) {
+	p.pc.permitMu.Lock()
+	defer p.pc.permitMu.Unlock()
+	p.addLocked(delta)
+}
+
+// addLocked records consumed slots and queues a FLOW grant if the balance
+// crossed the threshold. Callers must hold permitMu.
+func (p *availablePermits) addLocked(delta int32) {
+	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+		return
+	}
 	p.permits.Add(delta)
-	p.flowIfNeed()
+	p.flowIfNeedLocked()
 }
 
 func (p *availablePermits) reset() {
@@ -335,8 +376,13 @@ func (p *availablePermits) get() int32 {
 	return p.permits.Load()
 }
 
-func (p *availablePermits) flowIfNeed() {
+// flowIfNeedLocked moves the balance into a queued grant when it reached the
+// threshold. Callers must hold permitMu.
+func (p *availablePermits) flowIfNeedLocked() {
 	if p.pc.paused.Load() {
+		return
+	}
+	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
 		return
 	}
 
@@ -359,14 +405,23 @@ func (p *availablePermits) flowIfNeed() {
 		}
 
 		p.pc.log.Debugf("requesting more permits=%d available=%d", requestedPermits, availablePermits)
-		if err := p.pc.internalFlow(uint32(requestedPermits)); err != nil {
-			p.pc.log.WithError(err).Error("unable to send permits")
-		}
+		p.pc.enqueueFlowLocked(uint32(requestedPermits))
 	}
 }
 
 func (p *availablePermits) flush() {
+	p.pc.permitMu.Lock()
+	defer p.pc.permitMu.Unlock()
+	p.flushLocked()
+}
+
+// flushLocked moves every withheld permit into a queued grant. Callers must
+// hold permitMu.
+func (p *availablePermits) flushLocked() {
 	if p.pc.paused.Load() {
+		return
+	}
+	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
 		return
 	}
 
@@ -378,9 +433,7 @@ func (p *availablePermits) flush() {
 
 		if p.permits.CompareAndSwap(current, 0) {
 			p.pc.log.Debugf("flushing withheld permits=%d", current)
-			if err := p.pc.internalFlow(uint32(current)); err != nil {
-				p.pc.log.WithError(err).Error("unable to send permits")
-			}
+			p.pc.enqueueFlowLocked(uint32(current))
 			return
 		}
 	}
@@ -486,7 +539,8 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		queueCh:                    make(chan []*message, options.receiverQueueSize),
 		startMessageID:             atomicMessageID{msgID: options.startMessageID},
 		seekMessageID:              atomicMessageID{msgID: nil},
-		connectedCh:                make(chan struct{}, 1),
+		connectedCh:                make(chan uint64, 1),
+		flowWakeCh:                 make(chan struct{}, 1),
 		messageCh:                  messageCh,
 		connectClosedCh:            make(chan *connectionClosed, 1),
 		closeCh:                    make(chan struct{}),
@@ -581,6 +635,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	}
 
 	go pc.runEventsLoop()
+	go pc.flowSender()
 	if startDispatcher {
 		pc.startDispatcher()
 	}
@@ -1990,6 +2045,11 @@ func (pc *partitionConsumer) restoreClosedAckConns(conns []internal.Connection) 
 }
 
 func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeConsumer *pb.CommandCloseConsumer) {
+	// The broker permit window belongs to the connection that is going away.
+	// Suppress permit additions and FLOW until the next connection grants a
+	// fresh window (see initializeAvailablePermits).
+	pc.invalidateAvailablePermits()
+
 	// Trigger reconnection in the consumer goroutine
 	pc.log.Debug("connection closed and send to connectClosedCh")
 	pc.reconnectCount.Inc()
@@ -2032,30 +2092,111 @@ func (pc *partitionConsumer) resume() {
 	}
 }
 
-// Flow command gives additional permits to send messages to the consumer.
-// A typical consumer implementation will use a queue to accumulate these messages
-// before the application is ready to consume them. After the consumer is ready,
-// the client needs to give permission to the broker to push messages.
-func (pc *partitionConsumer) internalFlow(permits uint32) error {
-	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
-		pc.log.WithField("state", state).Error("Failed to redeliver closing or closed consumer")
-		return errors.New("consumer closing or closed")
-	}
+// enqueueFlowLocked queues a FLOW grant for the current permit window. The
+// grant is sent by flowSender outside permitMu, so a stalled connection enqueue
+// can never block permit accounting or the shared connection reader.
+// Callers must hold permitMu.
+func (pc *partitionConsumer) enqueueFlowLocked(permits uint32) {
 	if permits == 0 {
-		return fmt.Errorf("invalid number of permits requested: %d", permits)
+		return
+	}
+
+	var conn internal.Connection
+	if c := pc.conn.Load(); c != nil {
+		conn = *c
+	}
+	grant := permitGrant{permits: permits, gen: pc.connectGen.Load(), conn: conn}
+
+	pc.flowQueueMu.Lock()
+	pc.flowQueue = append(pc.flowQueue, grant)
+	pc.flowQueueMu.Unlock()
+
+	// Non-blocking: a wake signal that is already pending will drain the queue.
+	select {
+	case pc.flowWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// flowSender drains queued FLOW grants outside permitMu, in FIFO order.
+func (pc *partitionConsumer) flowSender() {
+	for {
+		select {
+		case <-pc.closeCh:
+			return
+		case <-pc.flowWakeCh:
+		}
+		pc.drainFlowQueue()
+	}
+}
+
+// drainFlowQueue sends every queued grant. It is called by flowSender and
+// directly by tests that do not run the sender goroutine.
+func (pc *partitionConsumer) drainFlowQueue() {
+	for {
+		grant, ok := pc.dequeueFlow()
+		if !ok {
+			return
+		}
+
+		pc.flowSendMu.Lock()
+		// grabConn invalidates the permit window under flowSendMu before it
+		// replaces the connection. A grant that is current here therefore
+		// cannot follow the new SUBSCRIBE on a reused pooled connection, and a
+		// superseded grant is dropped.
+		if grant.gen == pc.connectGen.Load() {
+			pc.sendFlow(grant)
+		}
+		pc.flowSendMu.Unlock()
+	}
+}
+
+func (pc *partitionConsumer) dequeueFlow() (permitGrant, bool) {
+	pc.flowQueueMu.Lock()
+	defer pc.flowQueueMu.Unlock()
+	if len(pc.flowQueue) == 0 {
+		return permitGrant{}, false
+	}
+	grant := pc.flowQueue[0]
+	pc.flowQueue[0] = permitGrant{}
+	pc.flowQueue = pc.flowQueue[1:]
+	return grant, true
+}
+
+// sendFlow enqueues a FLOW command for the permit window captured in the grant.
+// It must be called with flowSendMu held; the caller owns the blocking enqueue,
+// never the connection reader.
+func (pc *partitionConsumer) sendFlow(grant permitGrant) {
+	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
+		// Queued grants routinely drain while Close() is in progress; the
+		// broker no longer needs them.
+		pc.log.WithField("state", state).Debug("Dropping permits for closing or closed consumer")
+		return
+	}
+	if grant.permits == 0 || grant.conn == nil {
+		return
 	}
 
 	cmdFlow := &pb.CommandFlow{
 		ConsumerId:     proto.Uint64(pc.consumerID),
-		MessagePermits: proto.Uint32(permits),
+		MessagePermits: proto.Uint32(grant.permits),
 	}
-	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(), pb.BaseCommand_FLOW, cmdFlow)
-	if err != nil {
-		pc.log.Error("Connection was closed when request flow cmd")
-		return err
+	// Use the consumer context so a FLOW enqueue stuck behind a full outgoing
+	// queue is released when the consumer closes instead of pinning the flow
+	// sender (and, through flowSendMu, the reconnect waiting on it).
+	if err := pc.client.rpcClient.RequestOnCnxNoWait(pc.flowContext(), grant.conn,
+		pb.BaseCommand_FLOW, cmdFlow); err != nil {
+		pc.log.WithError(err).Error("unable to send permits")
 	}
+}
 
-	return nil
+// flowContext returns the context FLOW sends are issued under. Tests build
+// consumers without one.
+func (pc *partitionConsumer) flowContext() context.Context {
+	if pc.ctx != nil {
+		return pc.ctx
+	}
+	return context.Background()
 }
 
 // dispatcher manages the internal message queue channel
@@ -2122,30 +2263,14 @@ func (pc *partitionConsumer) dispatcher() {
 		case <-pc.closeCh:
 			return
 
-		case _, ok := <-pc.connectedCh:
+		case gen, ok := <-pc.connectedCh:
 			if !ok {
 				return
 			}
 			pc.log.Debug("dispatcher received connection event")
 
 			messages = nil
-
-			// reset available permits
-			pc.availablePermits.reset()
-
-			var initialPermits uint32
-			if pc.options.autoReceiverQueueSize {
-				initialPermits = uint32(pc.currentQueueSize.Load())
-			} else {
-				initialPermits = uint32(pc.maxQueueSize)
-			}
-
-			pc.log.Debugf("dispatcher requesting initial permits=%d", initialPermits)
-			if pc.paused.Load() {
-				pc.availablePermits.add(int32(initialPermits))
-			} else if err := pc.internalFlow(initialPermits); err != nil && !pc.options.enableZeroQueueConsumer {
-				pc.log.WithError(err).Error("unable to send initial permits to broker")
-			}
+			pc.initializeAvailablePermits(gen)
 
 		case _, ok := <-pc.dispatcherSeekingControlCh:
 			if !ok {
@@ -2575,17 +2700,34 @@ func (pc *partitionConsumer) grabConnWithContext(ctx context.Context, assignedBr
 	if v := pc.conn.Load(); v != nil {
 		prevConn = *v
 	}
+	// Wait for any FLOW enqueue in flight on the previous window, then close it
+	// and swap the connection as one step: a queued grant can neither start
+	// after the swap nor be captured against the new connection by a resize.
+	// This waits on the flow sender, never on the connection reader. The wait
+	// is bounded by one outgoing-queue slot: the SUBSCRIBE below is enqueued on
+	// the same connection queue, so the reconnect cannot fall further behind
+	// than the backpressure it would face anyway, and a dead connection aborts
+	// the blocked enqueue through its close channel.
+	pc.flowSendMu.Lock()
+	pc.permitMu.Lock()
+	gen := pc.invalidateAvailablePermitsLocked()
 	pc._setConn(cnx)
+	pc.permitMu.Unlock()
+	pc.flowSendMu.Unlock()
 
 	// restoreConn rolls back pc.conn to the previous connection (or nil on
 	// the very first call) so a failed subscribe attempt doesn't leave
 	// pc.conn pointing at a stale connection.
 	restoreConn := func() {
+		pc.flowSendMu.Lock()
+		pc.permitMu.Lock()
 		if prevConn != nil {
 			pc._setConn(prevConn)
 		} else {
 			pc.conn.Store(nil)
 		}
+		pc.permitMu.Unlock()
+		pc.flowSendMu.Unlock()
 	}
 
 	// Register handler BEFORE the subscribe RPC so no frames are missed.
@@ -2638,9 +2780,14 @@ func (pc *partitionConsumer) grabConnWithContext(ctx context.Context, assignedBr
 
 	switch msgType {
 	case pb.BaseCommand_SUCCESS:
-		// notify the dispatcher we have connection
+		// notify the dispatcher we have connection, tagged with the generation
+		// of this subscribe attempt. The close case keeps the send from leaking
+		// when the dispatcher has already exited.
 		go func() {
-			pc.connectedCh <- struct{}{}
+			select {
+			case pc.connectedCh <- gen:
+			case <-pc.closeCh:
+			}
 		}()
 		return nil
 	case pb.BaseCommand_ERROR:
@@ -2721,6 +2868,92 @@ func getPreviousMessage(mid *trackingMessageID) *trackingMessageID {
 	}
 }
 
+// initializeAvailablePermits starts a fresh broker permit window for the
+// subscribe attempt identified by gen. The receiver queue size is sampled and
+// the initial grant is queued under permitMu, so a concurrent resize is either
+// folded into the sample or applied to the window after it is granted; it can
+// never book debt against the previous window. This mirrors the Java client's
+// initializeReceiverQueuePermits. A notification from a superseded attempt, or
+// a second notification for the same attempt, is ignored.
+func (pc *partitionConsumer) initializeAvailablePermits(gen uint64) {
+	pc.permitMu.Lock()
+	defer pc.permitMu.Unlock()
+
+	if gen != pc.connectGen.Load() || pc.permitsInitialized {
+		pc.log.Debugf("ignoring superseded connection event gen=%d current=%d",
+			gen, pc.connectGen.Load())
+		return
+	}
+
+	pc.availablePermits.reset()
+
+	var initialPermits uint32
+	if pc.options.autoReceiverQueueSize {
+		initialPermits = uint32(pc.currentQueueSize.Load())
+	} else {
+		initialPermits = uint32(pc.maxQueueSize)
+	}
+
+	pc.log.Debugf("dispatcher requesting initial permits=%d", initialPermits)
+	pc.permitsInitialized = true
+	if pc.paused.Load() {
+		pc.availablePermits.addLocked(int32(initialPermits))
+	} else {
+		pc.enqueueFlowLocked(initialPermits)
+	}
+}
+
+// resizeCurrentQueueSize applies a resize and its permit delta under permitMu.
+// It returns false when another resize already changed the queue size.
+func (pc *partitionConsumer) resizeCurrentQueueSize(oldSize, newSize int32) bool {
+	pc.permitMu.Lock()
+	defer pc.permitMu.Unlock()
+
+	if !pc.currentQueueSize.CompareAndSwap(oldSize, newSize) {
+		return false
+	}
+	if pc.permitsInitialized {
+		// A negative balance is intentional debt that consumption repays, as in
+		// the Java client. Resizes before the initial grant are folded into it.
+		pc.availablePermits.addLocked(newSize - oldSize)
+	}
+	return true
+}
+
+// invalidateAvailablePermits closes the current broker permit window before the
+// connection is replaced or lost. Until initializeAvailablePermits grants the
+// new window, permit additions and FLOW commands are suppressed, so messages
+// consumed from the previous window cannot over-grant permits on the new
+// connection. The incrementing generation also supersedes pending connected
+// notifications from the attempt that is going away.
+func (pc *partitionConsumer) invalidateAvailablePermits() {
+	pc.permitMu.Lock()
+	defer pc.permitMu.Unlock()
+	pc.invalidateAvailablePermitsLocked()
+}
+
+// invalidateAvailablePermitsLocked is invalidateAvailablePermits for callers
+// that already hold permitMu. It returns the new generation.
+func (pc *partitionConsumer) invalidateAvailablePermitsLocked() uint64 {
+	gen := pc.connectGen.Inc()
+	pc.permitsInitialized = false
+	if pc.availablePermits != nil {
+		pc.availablePermits.reset()
+	}
+
+	// Grants of the closed window must not be sent on the connection that
+	// replaces it. The sender re-checks the generation before sending, so a
+	// grant it already dequeued is dropped as well.
+	pc.flowQueueMu.Lock()
+	pc.flowQueue = nil
+	pc.flowQueueMu.Unlock()
+	return gen
+}
+
+func (pc *partitionConsumer) isZeroQueueConsumer() bool {
+	return pc.options != nil && pc.options.enableZeroQueueConsumer
+}
+
 func (pc *partitionConsumer) expectMoreIncomingMessages() {
 	if !pc.options.autoReceiverQueueSize {
 		return
@@ -2730,9 +2963,8 @@ func (pc *partitionConsumer) expectMoreIncomingMessages() {
 		maxSize := int32(pc.options.receiverQueueSize)
 		newSize := int32(math.Min(float64(maxSize), float64(oldSize*2)))
 		usagePercent := pc.client.memLimit.CurrentUsagePercent()
-		if usagePercent < receiverQueueExpansionMemThreshold && newSize > oldSize {
-			pc.currentQueueSize.CompareAndSwap(oldSize, newSize)
-			pc.availablePermits.add(newSize - oldSize)
+		if usagePercent < receiverQueueExpansionMemThreshold && newSize > oldSize &&
+			pc.resizeCurrentQueueSize(oldSize, newSize) {
 			pc.log.Debugf("update currentQueueSize from %d -> %d", oldSize, newSize)
 		}
 	}
@@ -2756,9 +2988,7 @@ func (pc *partitionConsumer) shrinkReceiverQueueSize() {
 	oldSize := pc.currentQueueSize.Load()
 	minSize := int32(math.Min(float64(initialReceiverQueueSize), float64(pc.options.receiverQueueSize)))
 	newSize := int32(math.Max(float64(minSize), float64(oldSize/2)))
-	if newSize < oldSize {
-		pc.currentQueueSize.CompareAndSwap(oldSize, newSize)
-		pc.availablePermits.add(newSize - oldSize)
+	if newSize < oldSize && pc.resizeCurrentQueueSize(oldSize, newSize) {
 		pc.log.Debugf("update currentQueueSize from %d -> %d", oldSize, newSize)
 	}
 }
