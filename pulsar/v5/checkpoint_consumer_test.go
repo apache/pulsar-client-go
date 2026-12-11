@@ -799,10 +799,53 @@ func TestCheckpointAwaitReadyPrefersReadyOverDeadline(t *testing.T) {
 	sc := &checkpointSegment{seg: readerSegment{id: 1}, ctx: testContext(t), ready: make(chan struct{})}
 	sc.lastErr = errors.New("a failure that the segment has recovered from since")
 	close(sc.ready)
-	fired := make(chan time.Time)
+	fired := make(chan struct{})
 	close(fired)
 	for range 100 {
 		require.NoError(t, cc.awaitReady(testContext(t), sc, fired), "a segment that is ready does not fail")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	removed := &checkpointSegment{seg: readerSegment{id: 2}, ctx: ctx, ready: make(chan struct{})}
+	removed.lastErr = errors.New("a failure of a segment that has left the target")
+	for range 100 {
+		require.NoError(t, cc.awaitReady(testContext(t), removed, fired),
+			"a segment that has left the target does not fail")
+	}
+}
+
+func TestCheckpointStartFailsAtDeadlineAfterReadySegment(t *testing.T) {
+	// Segment 1 opens, segment 2 never does, and the operation timeout has elapsed when start waits:
+	// start waits for segment 1, which is ready, then fails at the deadline on segment 2. select
+	// picks at random between a ready segment and a deadline that has fired, so this runs a number
+	// of times.
+	busy := newError(CategoryConsumerBusy, "busy", nil)
+	for i := range 50 {
+		fr := newFakeSegmentReaders()
+		fr.fail(2, slices.Repeat([]error{busy}, 1000)...)
+		c := newFakeQueueClient()
+		cc := newTestCheckpointConsumer(c, fr, CheckpointConsumerOptions{StartPosition: EarliestCheckpoint()})
+		cc.created = time.Now().Add(-2 * c.internals.OperationTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+
+		// addChild waits for the client's lock, so that start waits only once segment 1 is ready.
+		c.mu.Lock()
+		failed := make(chan error, 1)
+		go func() { failed <- cc.start(ctx, checkpointTestTopic, ckptTarget(1, 1, 2)) }()
+		require.Eventually(t, func() bool {
+			cc.mu.Lock()
+			defer cc.mu.Unlock()
+			sc := cc.segs[1]
+			return sc != nil && isDone(sc.ready)
+		}, queueTestWait, time.Millisecond)
+		c.mu.Unlock()
+
+		err := <-failed
+		assert.Error(t, err, "attempt %d", i)
+		assert.NoError(t, ctx.Err(), "attempt %d: start fails at the deadline, not when ctx ends", i)
+		cancel()
+		_ = cc.Close()
 	}
 }
 

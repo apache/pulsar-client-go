@@ -399,11 +399,12 @@ func (c *CheckpointConsumer[T]) start(ctx context.Context, topic string, initial
 		_ = c.Close()
 		return err
 	}
-	var deadline <-chan time.Time
+	var deadline <-chan struct{} // nil, which never fires, without an operation timeout
 	if timeout := c.client.internals.OperationTimeout; timeout > 0 {
-		timer := time.NewTimer(time.Until(c.created.Add(timeout)))
-		defer timer.Stop()
-		deadline = timer.C
+		// Closed, not sent on, once the timeout elapses, so that every awaitReady below sees it.
+		dctx, cancel := context.WithDeadline(context.Background(), c.created.Add(timeout))
+		defer cancel()
+		deadline = dctx.Done()
 	}
 	for _, sc := range segs {
 		if err := c.awaitReady(ctx, sc, deadline); err != nil {
@@ -423,10 +424,10 @@ func (c *CheckpointConsumer[T]) start(ctx context.Context, topic string, initial
 // awaitReady waits until sc is ready, and returns the failure that made it ready, if any, or until
 // sc leaves the target, as a newer target may remove it before its reader ever opens: its goroutine
 // then stops without making it ready, and start no longer waits for it. It fails with ctx's error
-// once ctx ends, with the last failure of sc once deadline fires, and with ErrAlreadyClosed once
-// the consumer closes.
+// once ctx ends, with the last failure of sc once deadline is closed, unless sc is ready or has
+// left the target by then, and with ErrAlreadyClosed once the consumer closes.
 func (c *CheckpointConsumer[T]) awaitReady(ctx context.Context, sc *checkpointSegment,
-	deadline <-chan time.Time) error {
+	deadline <-chan struct{}) error {
 	select {
 	case <-sc.ready:
 		return sc.err
@@ -438,8 +439,13 @@ func (c *CheckpointConsumer[T]) awaitReady(ctx context.Context, sc *checkpointSe
 	case <-c.closing:
 		return errCheckpointConsumerClosed
 	case <-deadline:
-		if isDone(sc.ready) {
-			return sc.err // select picks at random among the cases that are ready
+		// select picks at random among the cases that are ready: a segment that is ready, or that
+		// has left the target, wins over the deadline, which stays closed for the later segments.
+		switch {
+		case isDone(sc.ready):
+			return sc.err
+		case sc.ctx.Err() != nil:
+			return nil
 		}
 		c.mu.Lock()
 		err := sc.lastErr

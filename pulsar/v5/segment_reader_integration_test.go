@@ -59,7 +59,8 @@ func nextString(t *testing.T, r segmentReader) pulsar.Message {
 	return m
 }
 
-// hasNext returns what the probe of r reports, and fails the test if the probe fails.
+// hasNext returns what the probe of r reports, and fails the test if the probe fails. Call it on
+// the test's goroutine, not in a condition of require.Eventually.
 func hasNext(t *testing.T, r segmentReader) bool {
 	t.Helper()
 	has, err := r.HasNextOrErr()
@@ -78,8 +79,14 @@ func TestSegmentReaderReachesEndOfSealedSegment(t *testing.T) {
 	for _, want := range values {
 		assert.Equal(t, want, string(nextString(t, r).Payload()))
 	}
-	require.Eventually(t, func() bool { return r.ReachedEndOfTopic() && !hasNext(t, r) },
-		10*time.Second, 100*time.Millisecond)
+	// The end first, then a probe that succeeds and reports no message left, as the consumer drains.
+	require.Eventually(t, func() bool {
+		if !r.ReachedEndOfTopic() {
+			return false
+		}
+		has, err := r.HasNextOrErr()
+		return err == nil && !has
+	}, 10*time.Second, 100*time.Millisecond)
 
 	children := scalableMetadata(t, topic).active()
 	require.Len(t, children, 2)

@@ -153,7 +153,11 @@
 //		if err != nil {
 //			return err
 //		}
-//		process(m.Value())
+//		v, err := m.Value()
+//		if err != nil {
+//			return err
+//		}
+//		process(v)
 //		// Store the position, here after every message, to resume after it later:
 //		cp := c.Checkpoint()
 //		if err := store(cp.Bytes()); err != nil {
