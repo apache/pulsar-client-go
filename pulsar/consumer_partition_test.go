@@ -1741,3 +1741,53 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
 }
+
+// Issue 1657: Close() must return even when the consumer's event queue is full.
+// When eventsCh is full, the nack tracker goroutine blocks in Redeliver sending
+// its redeliveryRequest, and negativeAcksTracker.Close() waits for that goroutine
+// to receive on the unbuffered doneCh, while closeCh is only closed after
+// nackTracker.Close() returns. The two waits form a cycle and internalClose never
+// returns, so the close request never completes.
+func TestInternalCloseDoesNotBlockWhenEventQueueIsFullAndNackTrackerBlocked(t *testing.T) {
+	// Fill the event queue so every send to it blocks. Nothing consumes the queue:
+	// the events loop is replaced by the direct internalClose call below, which is
+	// what runEventsLoop does with the dequeued closeRequest.
+	eventsCh := make(chan interface{}, 10)
+	for i := 0; i < cap(eventsCh); i++ {
+		eventsCh <- &ackRequest{}
+	}
+
+	pc := &partitionConsumer{
+		eventsCh: eventsCh,
+		closeCh:  make(chan struct{}),
+		log:      log.DefaultNopLogger(),
+		options:  &partitionConsumerOpts{},
+	}
+	// The consumer stays in the init state: Redeliver only rejects closing or
+	// closed consumers, so the redelivery attempt proceeds and blocks on the full
+	// queue, and internalClose closes the nack tracker on every path.
+	pc.nackTracker = newNegativeAcksTracker(pc, time.Millisecond, nil, pc.log, ptr(defaultNackPrecisionBit))
+	pc.nackTracker.Add(&messageID{ledgerID: 1, entryID: 1})
+
+	// Wait until the tracker goroutine drains the expired entry. It then calls
+	// Redeliver, whose send to the full eventsCh blocks forever: there is no
+	// receiver and closeCh is not closed.
+	require.Eventually(t, func() bool {
+		pc.nackTracker.Lock()
+		defer pc.nackTracker.Unlock()
+		return pc.nackTracker.negativeAcks.Size() == 0
+	}, 5*time.Second, time.Millisecond, "the expired nack entry was not drained")
+
+	// internalClose is what runEventsLoop runs for the dequeued closeRequest. It
+	// must complete even while the tracker goroutine is stuck in Redeliver.
+	req := &closeRequest{doneCh: make(chan struct{})}
+	go pc.internalClose(req)
+
+	select {
+	case <-req.doneCh:
+		// The close request completed, as it must.
+	case <-time.After(5 * time.Second):
+		t.Fatal("internalClose did not complete: negativeAcksTracker.Close() waits for the " +
+			"tracker goroutine, which is blocked sending a redelivery request to the full event queue")
+	}
+}

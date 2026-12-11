@@ -211,7 +211,10 @@ func (t *negativeAcksTracker) Close() {
 	// allow Close() to be invoked multiple times by consumer_partition to avoid panic
 	t.doneOnce.Do(func() {
 		t.tick.Stop()
-		t.doneCh <- nil
+		// Close instead of send: the tracker goroutine may be blocked in Redeliver and
+		// not receiving, and the consumer's closeCh that would release it is only
+		// closed after this returns.
+		close(t.doneCh)
 	})
 }
 
