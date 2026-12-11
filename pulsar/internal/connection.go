@@ -69,8 +69,8 @@ type ConnectionListener interface {
 	// ReceivedSendReceipt receive and process the return value of the send command.
 	ReceivedSendReceipt(response *pb.CommandSendReceipt)
 
-	// ConnectionClosed close the TCP connection.
-	ConnectionClosed(closeProducer *pb.CommandCloseProducer)
+	// ConnectionClosed is invoked when the broker closes the producer or connection.
+	ConnectionClosed(cnx Connection, closeProducer *pb.CommandCloseProducer)
 
 	// SetRedirectedClusterURI set the redirected cluster URI for lookups
 	SetRedirectedClusterURI(redirectedClusterURI string)
@@ -1069,7 +1069,7 @@ func (c *connection) handleCloseProducer(closeProducer *pb.CommandCloseProducer)
 	producer, ok := c.deletePendingProducers(producerID)
 	// did we find a producer?
 	if ok {
-		producer.ConnectionClosed(closeProducer)
+		producer.ConnectionClosed(c, closeProducer)
 	} else {
 		c.log.WithField("producerID", producerID).Warn("Producer with ID not found while closing producer")
 	}
@@ -1188,7 +1188,7 @@ func (c *connection) Close() {
 
 		// notify producers connection closed
 		for _, listener := range listeners {
-			listener.ConnectionClosed(nil)
+			listener.ConnectionClosed(c, nil)
 		}
 
 		// notify consumers connection closed

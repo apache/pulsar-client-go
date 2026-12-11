@@ -2393,9 +2393,9 @@ func TestWithoutDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, msg)
 	assert.Equal(t, msg.ProducerName(), RLQProducerName)
-	consumer.Nack(msg)
 
-	// Create DLQ consumer
+	// Create the DLQ consumer before the nack, so that its subscription exists
+	// when the message is routed to the DLQ.
 	dlqConsumer, err := client.Subscribe(ConsumerOptions{
 		Topic:            dlqTopic,
 		SubscriptionName: subscriptionName,
@@ -2403,13 +2403,14 @@ func TestWithoutDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	defer dlqConsumer.Close()
 
+	consumer.Nack(msg)
+
 	// Validate the name of the DLQ producer
 	msg, err = dlqConsumer.Receive(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, msg)
 	defer dlqConsumer.Nack(msg)
 
-	assert.Nil(t, err)
-	assert.NotNil(t, msg)
-	assert.Nil(t, err)
 	assert.Equal(t, msg.ProducerName(), DLQProducerName)
 }
 
@@ -2480,9 +2481,9 @@ func TestWithDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, msg)
 	assert.Equal(t, msg.ProducerName(), RLQProducerName)
-	consumer.Nack(msg)
 
-	// Create DLQ consumer
+	// Create the DLQ consumer before the nack, so that its subscription exists
+	// when the message is routed to the DLQ.
 	dlqConsumer, err := client.Subscribe(ConsumerOptions{
 		Topic:            dlqTopic,
 		SubscriptionName: subscriptionName,
@@ -2490,12 +2491,14 @@ func TestWithDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	defer dlqConsumer.Close()
 
+	consumer.Nack(msg)
+
 	// Validate the name of the DLQ producer
 	msg, err = dlqConsumer.Receive(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, msg)
 	defer dlqConsumer.Nack(msg)
 
-	assert.Nil(t, err)
-	assert.NotNil(t, msg)
 	regex := regexp.MustCompile(fmt.Sprintf("%s-%s-%s-[a-z]{5}-DLQ", topic, subscriptionName, consumerName))
 	assert.True(t, regex.MatchString(msg.ProducerName()))
 }
@@ -6366,7 +6369,7 @@ func grabConnRetryingServiceNotReady(t *testing.T, pc *partitionConsumer) {
 	t.Helper()
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		err = pc.grabConn("")
+		err = pc.grabConn(assignedBrokerTarget{})
 		if err == nil || !strings.Contains(err.Error(), "ServiceNotReady") {
 			break
 		}
