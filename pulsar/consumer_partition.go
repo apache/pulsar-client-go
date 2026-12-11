@@ -1097,7 +1097,7 @@ func (pc *partitionConsumer) AckIDCumulative(msgID MessageID) error {
 		pc.log.Errorf("invalid message id type %T", msgID)
 		return fmt.Errorf("invalid message id type %T", msgID)
 	}
-	return pc.internalAckIDCumulative(msgID, false)
+	return pc.internalAckIDCumulative(msgID, false, nil)
 }
 
 func (pc *partitionConsumer) AckIDWithResponseCumulative(msgID MessageID) error {
@@ -1105,7 +1105,7 @@ func (pc *partitionConsumer) AckIDWithResponseCumulative(msgID MessageID) error 
 		pc.log.Errorf("invalid message id type %T", msgID)
 		return fmt.Errorf("invalid message id type %T", msgID)
 	}
-	return pc.internalAckIDCumulative(msgID, true)
+	return pc.internalAckIDCumulative(msgID, true, nil)
 }
 
 func (pc *partitionConsumer) isAllowAckCumulative() bool {
@@ -1129,45 +1129,10 @@ func (pc *partitionConsumer) cumulativeAckTarget(id *trackingMessageID) (*tracki
 
 // ackIDCumulativeWithTxn acknowledges every message up to msgID in txn and waits for the broker.
 func (pc *partitionConsumer) ackIDCumulativeWithTxn(msgID MessageID, txn *transaction) error {
-	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
-		pc.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
-		return errors.New("consumer state is closed")
-	}
-	if !pc.isAllowAckCumulative() {
-		return errors.Wrap(ErrInvalidAck, "cumulative ack is not allowed for the Shared/KeyShared subscription type")
-	}
-	// chunk message id will be converted to tracking message id
-	trackingID := toTrackingMessageID(msgID)
-	if trackingID == nil {
-		return errors.New("failed to convert trackingMessageID")
-	}
-	msgIDToAck, ok := pc.cumulativeAckTarget(trackingID)
-	if !ok {
-		// waiting for all the msgs are acked in this batch
-		return nil
-	}
-
-	pc.metrics.AcksCounter.Inc()
-	pc.observeProcessingTime(msgID)
-
-	ackReq := &ackWithTxnRequest{
-		Transaction: txn,
-		doneCh:      make(chan struct{}),
-		ackType:     cumulativeAck,
-		msgID:       *msgIDToAck,
-	}
-	pc.eventsCh <- ackReq
-	<-ackReq.doneCh
-
-	pc.options.interceptors.OnAcknowledge(pc.parentConsumer, msgID)
-
-	if cmid, ok := msgID.(*chunkMessageID); ok {
-		pc.unAckChunksTracker.remove(cmid)
-	}
-	return ackReq.err
+	return pc.internalAckIDCumulative(msgID, true, txn)
 }
 
-func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withResponse bool) error {
+func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withResponse bool, txn *transaction) error {
 	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
 		pc.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
 		return errors.New("consumer state is closed")
@@ -1192,10 +1157,15 @@ func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withRespon
 	pc.metrics.AcksCounter.Inc()
 	pc.observeProcessingTime(msgID)
 
-	var ackReq *ackRequest
-	if withResponse {
-		ackReq = pc.sendCumulativeAck(msgIDToAck)
+	var ackErr error
+	if txn != nil {
+		ackReq := pc.sendCumulativeAckWithTxn(msgIDToAck, txn)
 		<-ackReq.doneCh
+		ackErr = ackReq.err
+	} else if withResponse {
+		ackReq := pc.sendCumulativeAck(msgIDToAck)
+		<-ackReq.doneCh
+		ackErr = ackReq.err
 	} else {
 		pc.ackGroupingTracker.addCumulative(msgIDToAck)
 	}
@@ -1206,10 +1176,18 @@ func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withRespon
 		pc.unAckChunksTracker.remove(cmid)
 	}
 
-	if ackReq == nil {
-		return nil
+	return ackErr
+}
+
+func (pc *partitionConsumer) sendCumulativeAckWithTxn(msgID *trackingMessageID, txn *transaction) *ackWithTxnRequest {
+	ackReq := &ackWithTxnRequest{
+		Transaction: txn,
+		doneCh:      make(chan struct{}),
+		ackType:     cumulativeAck,
+		msgID:       *msgID,
 	}
-	return ackReq.err
+	pc.eventsCh <- ackReq
+	return ackReq
 }
 
 func (pc *partitionConsumer) sendCumulativeAck(msgID MessageID) *ackRequest {
