@@ -260,6 +260,106 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 	}
 }
 
+// TestSeekAfterConsumerClosedReturnsError verifies that the parent consumer's
+// Seek and SeekByTime return an error once the consumer has closed, instead of
+// blocking forever: the dispatcher goroutine has exited, so nobody receives
+// from dispatcherSeekingControlCh any more, and pauseDispatchMessage must not
+// wait for it. The partition consumer itself already rejects the seek with
+// "failed to seek by closing or closed consumer"; the parent consumer must
+// reach that check instead of hanging before it.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1662
+func TestSeekAfterConsumerClosedReturnsError(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	pool := &grabConnMockPool{cnx: cnx}
+
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	c := &client{
+		cnxPool:   pool,
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+		memLimit:  memLimit,
+	}
+
+	opts := &partitionConsumerOpts{
+		topic:                 "persistent://public/default/test",
+		subscription:          "sub",
+		autoReceiverQueueSize: true,
+		receiverQueueSize:     1000,
+	}
+	pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+		newTestMetrics(), true)
+	require.NoError(t, err)
+
+	// Wrap the partition consumer in a parent consumer, the way newInternalConsumer does.
+	parent := &consumer{messageCh: make(chan ConsumerMessage, 10)}
+	parent.consumers.Store([]*partitionConsumer{pc})
+
+	pc.Close()
+	<-pc.closeCh
+
+	// The dispatcher goroutine returns once it observes the closed closeCh. Wait
+	// until it provably no longer receives on dispatcherSeekingControlCh: the
+	// non-blocking send below only succeeds while the dispatcher is parked on the
+	// channel in its select, and once closeCh is closed the dispatcher can no
+	// longer park, so consecutive misses mean it has exited.
+	deadline := time.Now().Add(10 * time.Second)
+	misses := 0
+	for misses < 3 {
+		select {
+		case pc.dispatcherSeekingControlCh <- struct{}{}:
+			// The dispatcher was still parked; it returns via the closed closeCh
+			// at its next select evaluation. Keep waiting for it to exit.
+			misses = 0
+		default:
+			misses++
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the dispatcher did not exit within 10s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Control: the partition consumer itself rejects a seek on a closed consumer
+	// immediately. The parent consumer must not block before reaching that check.
+	pcSeekDone := make(chan error, 1)
+	go func() { pcSeekDone <- pc.Seek(EarliestMessageID()) }()
+	select {
+	case err := <-pcSeekDone:
+		assert.Error(t, err, "pc.Seek on a closed consumer should return an error")
+	case <-time.After(5 * time.Second):
+		t.Fatal("pc.Seek blocked on a closed consumer")
+	}
+
+	for _, tc := range []struct {
+		name string
+		seek func() error
+	}{
+		{"Seek", func() error { return parent.Seek(EarliestMessageID()) }},
+		{"SeekByTime", func() error { return parent.SeekByTime(time.Now()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seekDone := make(chan error, 1)
+			go func() { seekDone <- tc.seek() }()
+			select {
+			case err := <-seekDone:
+				// The expected behaviour: report the closed consumer instead of
+				// waiting for a dispatcher that has exited.
+				assert.Error(t, err, "parent consumer seek on a closed consumer should return an error")
+			case <-time.After(5 * time.Second):
+				t.Fatalf("consumer.%s blocked forever after the consumer closed", tc.name)
+			}
+		})
+	}
+}
+
 // blockingInterceptor blocks BeforeConsume until release is closed.
 type blockingInterceptor struct {
 	entered chan struct{}
