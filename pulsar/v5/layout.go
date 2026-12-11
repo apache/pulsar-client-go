@@ -39,6 +39,7 @@ type segment struct {
 	attachTopic  string
 	legacy       bool
 	bucketSplits []uint32
+	parents      []int64 // the segments that this one was split or merged from, as the DAG gives them
 }
 
 // segmentLayout is an immutable snapshot of a scalable topic's DAG.
@@ -80,6 +81,9 @@ func newSegmentLayout(topic string, dag *pb.ScalableTopicDAG) (*segmentLayout, e
 			hashStart:    uint16(p.GetHashStart()),
 			hashEnd:      uint16(p.GetHashEnd()),
 			bucketSplits: p.GetEntryBucketSplits(),
+		}
+		for _, parent := range p.GetParentIds() {
+			s.parents = append(s.parents, int64(parent))
 		}
 		if p.LegacyTopicName != nil {
 			s.legacy = true
