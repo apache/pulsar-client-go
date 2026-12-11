@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -438,7 +439,7 @@ func TestTxn_TransactionAbort(t *testing.T) {
 	}
 
 	// Abort the transaction.
-	_ = txn.Abort(context.Background())
+	require.NoError(t, txn.Abort(context.Background()))
 
 	consumerShouldNotReceiveMessage(t, consumer)
 
@@ -447,22 +448,15 @@ func TestTxn_TransactionAbort(t *testing.T) {
 	producer.Close()
 }
 
+// consumerShouldNotReceiveMessage requires that Receive finds no message within a second: it must
+// fail with the deadline error. A message, or any other error, fails the test.
 func consumerShouldNotReceiveMessage(t *testing.T, consumer Consumer) {
-	// Expectation: The consumer should not receive any messages.
-	done := make(chan struct{})
-	go func() {
-		_, err := consumer.Receive(context.Background())
-		if err != nil {
-			close(done)
-		}
-	}()
-
-	select {
-	case <-done:
-		// The consumer should not receive any messages.
-		require.Fail(t, "The consumer should not receive any messages")
-	case <-time.After(time.Second):
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	msg, err := consumer.Receive(ctx)
+	require.Nil(t, msg, "The consumer should not receive any messages")
+	require.Error(t, err)
+	require.True(t, errors.Is(err, context.DeadlineExceeded), "unexpected error: %v", err)
 }
 
 func TestTxn_AckChunkMessage(t *testing.T) {
@@ -613,4 +607,170 @@ func TestTxn_ConnReconnect(t *testing.T) {
 func TestTxn_txnStateErrorMessage(t *testing.T) {
 	expected := "Expected transaction state: TxnOpen, actual: TxnTimeout"
 	assert.Equal(t, expected, txnStateErrorMessage(TxnOpen, TxnTimeout))
+}
+
+// warmUpTransactionBuffer commits one transactional message on the topic and receives it. On the first
+// transaction of a topic, brokers without apache/pulsar#27082 (marked for 5.0.2) hold back the
+// transactional send while the transaction buffer takes its first snapshot. The send receipts then
+// arrive out of order, the client reconnects, and both batches are written twice. Warming the topic up
+// keeps the batched tests below on the path they test.
+func warmUpTransactionBuffer(t *testing.T, client *client, producer Producer, consumer Consumer) {
+	txn, err := client.NewTransaction(txnTimeout)
+	require.NoError(t, err)
+	_, err = producer.Send(context.Background(), &ProducerMessage{Transaction: txn, Payload: []byte("warm-up")})
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	msg, err := consumer.Receive(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "warm-up", string(msg.Payload()))
+	require.NoError(t, consumer.Ack(msg))
+}
+
+// newBatchedTxnTestClients creates a warmed-up batching producer and a consumer on a new topic.
+func newBatchedTxnTestClients(t *testing.T, client *client) (Producer, Consumer) {
+	topic := newTopicName()
+	consumer, err := client.Subscribe(ConsumerOptions{Topic: topic, SubscriptionName: "my-sub"})
+	require.NoError(t, err)
+	t.Cleanup(consumer.Close)
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic:                   topic,
+		DisableBatching:         false,
+		BatchingMaxPublishDelay: 10 * time.Second,
+		BatchingMaxMessages:     1000,
+	})
+	require.NoError(t, err)
+	t.Cleanup(producer.Close)
+
+	warmUpTransactionBuffer(t, client, producer, consumer)
+	return producer, consumer
+}
+
+// sendAsyncResults collects the results of SendAsync calls.
+type sendAsyncResults struct {
+	wg   sync.WaitGroup
+	mu   sync.Mutex
+	errs []error
+}
+
+func (r *sendAsyncResults) send(producer Producer, msg *ProducerMessage) {
+	r.wg.Add(1)
+	producer.SendAsync(context.Background(), msg, func(_ MessageID, _ *ProducerMessage, err error) {
+		r.mu.Lock()
+		r.errs = append(r.errs, err)
+		r.mu.Unlock()
+		r.wg.Done()
+	})
+}
+
+func (r *sendAsyncResults) requireAllSucceeded(t *testing.T) {
+	r.wg.Wait()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, err := range r.errs {
+		require.NoError(t, err)
+	}
+}
+
+// Messages of a transaction and plain messages buffered together must not share a batch: the plain
+// ones stay visible when the transaction aborts.
+func TestTxn_BatchedAbortKeepsPlainMessages(t *testing.T) {
+	// The client is not closed, like the other tests here: closing it races with the creation of the next
+	// client on http.DefaultTransport, which getDefaultTransport modifies.
+	_, client := createClientWithTC(t)
+	for _, tc := range []struct {
+		name     string
+		txnFirst bool
+	}{
+		{"txn first", true},
+		{"plain first", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer, consumer := newBatchedTxnTestClients(t, client)
+
+			txn, err := client.NewTransaction(txnTimeout)
+			require.NoError(t, err)
+
+			results := &sendAsyncResults{}
+			sendTxn := func() {
+				for i := 0; i < 5; i++ {
+					results.send(producer, &ProducerMessage{Transaction: txn, Payload: []byte(fmt.Sprintf("txn-%d", i))})
+				}
+			}
+			sendPlain := func(prefix string) {
+				for i := 0; i < 5; i++ {
+					results.send(producer, &ProducerMessage{Payload: []byte(fmt.Sprintf("%s-%d", prefix, i))})
+				}
+			}
+			if tc.txnFirst {
+				sendTxn()
+				sendPlain("plain")
+			} else {
+				sendPlain("plain")
+				sendTxn()
+			}
+			require.NoError(t, producer.Flush())
+			results.requireAllSucceeded(t)
+
+			require.NoError(t, txn.Abort(context.Background()))
+			for i := 0; i < 5; i++ {
+				_, err := producer.Send(context.Background(),
+					&ProducerMessage{Payload: []byte(fmt.Sprintf("after-%d", i))})
+				require.NoError(t, err)
+			}
+
+			expected := map[string]bool{}
+			for i := 0; i < 5; i++ {
+				expected[fmt.Sprintf("plain-%d", i)] = true
+				expected[fmt.Sprintf("after-%d", i)] = true
+			}
+			for i := 0; i < 10; i++ {
+				msg, err := consumer.Receive(context.Background())
+				require.NoError(t, err)
+				require.True(t, expected[string(msg.Payload())], "unexpected message %q", msg.Payload())
+				delete(expected, string(msg.Payload()))
+				require.NoError(t, consumer.Ack(msg))
+			}
+			require.Empty(t, expected)
+			consumerShouldNotReceiveMessage(t, consumer)
+		})
+	}
+}
+
+// A plain batch sent after a commit is not in the committed transaction, so it must be visible.
+func TestTxn_BatchedCommitKeepsLaterBatchVisible(t *testing.T) {
+	// The client is not closed, like the other tests here: closing it races with the creation of the next
+	// client on http.DefaultTransport, which getDefaultTransport modifies.
+	_, client := createClientWithTC(t)
+	producer, consumer := newBatchedTxnTestClients(t, client)
+
+	txn, err := client.NewTransaction(txnTimeout)
+	require.NoError(t, err)
+	results := &sendAsyncResults{}
+	for i := 0; i < 5; i++ {
+		results.send(producer, &ProducerMessage{Transaction: txn, Payload: []byte(fmt.Sprintf("txn-%d", i))})
+	}
+	require.NoError(t, producer.Flush())
+	results.requireAllSucceeded(t)
+	require.NoError(t, txn.Commit(context.Background()))
+
+	for i := 0; i < 5; i++ {
+		results.send(producer, &ProducerMessage{Payload: []byte(fmt.Sprintf("plain-%d", i))})
+	}
+	require.NoError(t, producer.Flush())
+	results.requireAllSucceeded(t)
+
+	expected := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		expected[fmt.Sprintf("txn-%d", i)] = true
+		expected[fmt.Sprintf("plain-%d", i)] = true
+	}
+	for i := 0; i < 10; i++ {
+		msg, err := consumer.Receive(context.Background())
+		require.NoError(t, err)
+		require.True(t, expected[string(msg.Payload())], "unexpected or duplicate message %q", msg.Payload())
+		delete(expected, string(msg.Payload()))
+		require.NoError(t, consumer.Ack(msg))
+	}
+	require.Empty(t, expected)
+	consumerShouldNotReceiveMessage(t, consumer)
 }

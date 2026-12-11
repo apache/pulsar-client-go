@@ -198,6 +198,19 @@ func (bc *batchContainer) hasSameSchema(schemaVersion []byte) bool {
 	return bytes.Equal(bc.msgMetadata.SchemaVersion, schemaVersion)
 }
 
+// hasSameTxn reports whether a message of the given transaction, or of none when useTxn is false,
+// can join the batch. A batch carries one transaction id, or none, for all its messages.
+func (bc *batchContainer) hasSameTxn(useTxn bool, mostSigBits, leastSigBits uint64) bool {
+	if bc.numMessages == 0 {
+		return true
+	}
+	if !useTxn {
+		return bc.msgMetadata.TxnidMostBits == nil && bc.msgMetadata.TxnidLeastBits == nil
+	}
+	return bc.msgMetadata.TxnidMostBits != nil && bc.msgMetadata.TxnidLeastBits != nil &&
+		bc.msgMetadata.GetTxnidMostBits() == mostSigBits && bc.msgMetadata.GetTxnidLeastBits() == leastSigBits
+}
+
 // Add will add single message to batch.
 func (bc *batchContainer) Add(
 	metadata *pb.SingleMessageMetadata, sequenceIDGenerator *uint64,
@@ -224,6 +237,10 @@ func (bc *batchContainer) Add(
 		// multi-schema is disabled: a producer without a schema can still send per-message schemas,
 		// e.g. BYTES (no schema version) and INT32 (with a schema version).
 		return false
+	} else if !bc.hasSameTxn(useTxn, mostSigBits, leastSigBits) {
+		// The current batch belongs to another transaction, or to none. A batch is written in one
+		// transaction, so the producer has to call Flush() first.
+		return false
 	}
 
 	if bc.numMessages == 0 {
@@ -247,6 +264,8 @@ func (bc *batchContainer) Add(
 
 		bc.cmdSend.Send.SequenceId = proto.Uint64(sequenceID)
 		if useTxn {
+			bc.msgMetadata.TxnidMostBits = proto.Uint64(mostSigBits)
+			bc.msgMetadata.TxnidLeastBits = proto.Uint64(leastSigBits)
 			bc.cmdSend.Send.TxnidMostBits = proto.Uint64(mostSigBits)
 			bc.cmdSend.Send.TxnidLeastBits = proto.Uint64(leastSigBits)
 		}
@@ -270,6 +289,10 @@ func (bc *batchContainer) reset() {
 	bc.msgMetadata.DeliverAtTime = nil
 	bc.msgMetadata.SchemaVersion = nil
 	bc.msgMetadata.Properties = nil
+	bc.msgMetadata.TxnidMostBits = nil
+	bc.msgMetadata.TxnidLeastBits = nil
+	bc.cmdSend.Send.TxnidMostBits = nil
+	bc.cmdSend.Send.TxnidLeastBits = nil
 }
 
 // Flush all the messages buffered in the client and wait until all messages have been successfully persisted.

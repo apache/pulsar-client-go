@@ -121,3 +121,97 @@ func TestKeyBasedBatchFlushDoesNotSetHighestSequenceID(t *testing.T) {
 		require.Nil(t, meta.HighestSequenceId)
 	}
 }
+
+type txnTestID struct {
+	use         bool
+	most, least uint64
+}
+
+var (
+	txnPlain = txnTestID{}
+	txnA     = txnTestID{use: true, most: 7, least: 1 << 40}
+	txnB     = txnTestID{use: true, most: 7, least: 1<<40 + 1}
+)
+
+// forEachTxnTestBuilder runs fn over the default, key-based and single-bucket entry-bucket builders.
+func forEachTxnTestBuilder(t *testing.T, fn func(t *testing.T, b BatchBuilder)) {
+	builders := map[string]func(t *testing.T) BatchBuilder{
+		"default":      func(t *testing.T) BatchBuilder { return newTestBatchBuilder(t, false) },
+		"key-based":    func(t *testing.T) BatchBuilder { return newTestBatchBuilder(t, true) },
+		"entry-bucket": func(t *testing.T) BatchBuilder { return newTestEntryBucketBatcher(t, nil) },
+	}
+	for name, newBuilder := range builders {
+		t.Run(name, func(t *testing.T) {
+			b := newBuilder(t)
+			defer b.Close()
+			fn(t, b)
+		})
+	}
+}
+
+func addTxnMessage(b BatchBuilder, seq *uint64, txn txnTestID) bool {
+	smm := &pb.SingleMessageMetadata{PartitionKey: proto.String("key"), PayloadSize: proto.Int32(4)}
+	return b.Add(smm, seq, []byte("test"), nil, nil, time.Now(), nil, false, txn.use, txn.most, txn.least)
+}
+
+// flushTxnTestBatches flushes b, whichever kind of builder it is.
+func flushTxnTestBatches(b BatchBuilder) []*FlushBatch {
+	if b.IsMultiBatches() {
+		return b.FlushBatches()
+	}
+	if fb := b.Flush(); fb != nil {
+		return []*FlushBatch{fb}
+	}
+	return nil
+}
+
+// A batch carries the id of its transaction on the SEND command and in the message metadata, and
+// a batch that follows it without a transaction carries none.
+func TestBatchBuildersStampTransactionID(t *testing.T) {
+	forEachTxnTestBuilder(t, func(t *testing.T, b BatchBuilder) {
+		seq := uint64(0)
+		require.True(t, addTxnMessage(b, &seq, txnA))
+		require.True(t, addTxnMessage(b, &seq, txnA))
+		batches := flushTxnTestBatches(b)
+		require.Len(t, batches, 1)
+		require.NoError(t, batches[0].Error)
+		send, meta := parseSendFrame(t, batches[0].BatchData.ReadableSlice())
+		require.Equal(t, int32(2), send.GetNumMessages())
+		require.Equal(t, txnA.most, send.GetTxnidMostBits())
+		require.Equal(t, txnA.least, send.GetTxnidLeastBits())
+		require.Equal(t, txnA.most, meta.GetTxnidMostBits())
+		require.Equal(t, txnA.least, meta.GetTxnidLeastBits())
+
+		require.True(t, addTxnMessage(b, &seq, txnPlain))
+		batches = flushTxnTestBatches(b)
+		require.Len(t, batches, 1)
+		send, meta = parseSendFrame(t, batches[0].BatchData.ReadableSlice())
+		require.Nil(t, send.TxnidMostBits)
+		require.Nil(t, send.TxnidLeastBits)
+		require.Nil(t, meta.TxnidMostBits)
+		require.Nil(t, meta.TxnidLeastBits)
+	})
+}
+
+// A batch holds the messages of one transaction, or none.
+func TestBatchBuildersRefuseAnotherTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second txnTestID
+		accepted      bool
+	}{
+		{"A then B", txnA, txnB, false},
+		{"A then plain", txnA, txnPlain, false},
+		{"plain then A", txnPlain, txnA, false},
+		{"A then A", txnA, txnA, true},
+		{"plain then plain", txnPlain, txnPlain, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forEachTxnTestBuilder(t, func(t *testing.T, b BatchBuilder) {
+				seq := uint64(0)
+				require.True(t, addTxnMessage(b, &seq, tc.first))
+				require.Equal(t, tc.accepted, addTxnMessage(b, &seq, tc.second))
+			})
+		})
+	}
+}
