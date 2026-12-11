@@ -187,6 +187,8 @@ type streamSegment struct {
 	// kept apart from acked, so that a plain acknowledgment of the position is still sent, which
 	// takes effect if the transaction aborts.
 	txnAcked pulsar.MessageID
+	// txnAckedBy is the transaction of the acknowledgment that set txnAcked, nil when txnAcked is.
+	txnAckedBy pulsar.Transaction
 	// inflightAcks is the number of AckCumulative and AckCumulativeWithTxn calls whose v4
 	// acknowledgments for the segment have not returned yet.
 	inflightAcks int
@@ -402,7 +404,7 @@ func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[
 	if sc.delivered != nil && compareV4(id, sc.delivered) <= 0 {
 		// Delivery went backwards, as when the broker redelivers the messages of the segment: an
 		// acknowledgment issued before may not have taken effect, so none is skipped any more.
-		sc.acked, sc.txnAcked = nil, nil
+		sc.acked, sc.txnAcked, sc.txnAckedBy = nil, nil, nil
 	}
 	sc.delivered = id
 	s.enqueued++
@@ -582,11 +584,14 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 //
 // An acknowledgment in a transaction is recorded apart from the plain ones: a later AckCumulative
 // of the same position on a segment owned alone is still sent, and acknowledges the messages if
-// txn aborts. A position of a segment owned alone that AckCumulativeWithTxn has already
-// acknowledged, in txn or in another transaction, is skipped, until the broker redelivers the
-// segment's messages. The acknowledgments in a transaction count as plain ones for the release of
-// a segment that the controller moves to other consumers (see StreamConsumer), whether txn commits
-// or not.
+// txn aborts. On a segment owned alone, AckCumulativeWithTxn skips a position at or below the last
+// one that it acknowledged, if it did so in txn, or in a transaction that has committed since, as
+// the broker has the position already. After that transaction ended without committing, as when it
+// aborted or timed out, the position is acknowledged again in txn, also below the last one. While
+// that transaction is still open or committing, the acknowledgment in txn is sent too, and fails
+// with the broker's answer, such as ErrTransactionConflict. The acknowledgments in a transaction
+// count as plain ones for the release of a segment that the controller moves to other consumers
+// (see StreamConsumer), whether txn commits or not.
 //
 // If txn aborts, the broker redelivers the messages acknowledged in txn on a shared segment. On a
 // segment owned alone, the messages acknowledged cumulatively in txn are not redelivered until the
@@ -658,9 +663,10 @@ func (s *StreamConsumer[T]) ackCumulative(ctx context.Context, id MessageID, txn
 // is nil, and records them as acknowledged and the acknowledgment as in flight. On a shared segment,
 // sequence, if not 0, is the sequence of the acknowledged message, and the messages acknowledged
 // are those put into the queue up to it; otherwise they are those at or below pos. On a segment
-// owned alone, the position is recorded in sc.txnAcked for an acknowledgment in a transaction, and
-// in sc.acked otherwise. It reports false if there is nothing to send: sc is nil, or everything up
-// to pos is already acknowledged.
+// owned alone, the position is recorded in sc.acked for a plain acknowledgment, and in sc.txnAcked
+// for one in a transaction, which skips the positions at or below sc.txnAcked only if txn, or a
+// transaction that has committed, acknowledged them. It reports false if there is nothing to send:
+// sc is nil, or everything up to pos is already acknowledged.
 func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, sequence uint64,
 	txn pulsar.Transaction) (streamAck, bool) {
 	if sc == nil || pos == nil {
@@ -685,15 +691,22 @@ func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, s
 		for i, m := range acked {
 			a.ids[i] = m.id
 		}
-	} else {
-		mark := &sc.acked
-		if txn != nil {
-			mark = &sc.txnAcked
-		}
-		if compareV4(pos, *mark) <= 0 { // a nil mark sorts before every position
+	} else if txn != nil {
+		// A position at or below the mark is skipped only if the transaction that set the mark is txn,
+		// or has committed: the broker has the position. After one that ended without committing, the
+		// acknowledgment is sent again; in one still in progress, the broker answers it. A nil
+		// txnAcked sorts before every position, so txnAckedBy is set where it is read. GetState only
+		// loads the state of the v4 transaction.
+		if compareV4(pos, sc.txnAcked) <= 0 &&
+			(sc.txnAckedBy == txn || sc.txnAckedBy.GetState() == pulsar.TxnCommitted) {
 			return streamAck{}, false
 		}
-		*mark, a.upTo = pos, pos
+		sc.txnAcked, sc.txnAckedBy, a.upTo = pos, txn, pos
+	} else {
+		if compareV4(pos, sc.acked) <= 0 { // a nil acked sorts before every position
+			return streamAck{}, false
+		}
+		sc.acked, a.upTo = pos, pos
 	}
 	sc.inflightAcks++
 	return a, true

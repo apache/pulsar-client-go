@@ -721,6 +721,106 @@ func TestStreamAckCumulativeWithTxnOwnedSegments(t *testing.T) {
 	}
 }
 
+// TestStreamAckCumulativeWithTxnRetriesAfterAbort acknowledges again, in another transaction, the
+// positions of segments owned alone that a transaction acknowledged cumulatively and did not commit:
+// it aborted, timed out or failed, or it is still committing or open, in which case the broker
+// answers the acknowledgment in the other transaction.
+func TestStreamAckCumulativeWithTxnRetriesAfterAbort(t *testing.T) {
+	a1 := pulsar.NewMessageID(11, 1, -1, 0)
+	a2 := pulsar.NewMessageID(11, 2, -1, 0)
+	b := pulsar.NewMessageID(22, 1, -1, 0)
+	// lastAcks returns the last cumulative ack in a transaction of each receiver of fr, by segment.
+	lastAcks := func(t *testing.T, fr *fakeReceivers, n int) map[int64]txnAck {
+		t.Helper()
+		last := make(map[int64]txnAck)
+		for _, seg := range []int64{1, 2} {
+			got := fr.receiver(seg).cumulativeTxnAcked()
+			require.Len(t, got, n, "segment %d", seg)
+			last[seg] = got[n-1]
+		}
+		return last
+	}
+	for _, tt := range []struct {
+		name  string
+		state pulsar.TxnState
+	}{
+		{name: "aborted", state: pulsar.TxnAborted},
+		{name: "timed out", state: pulsar.TxnTimeout},
+		{name: "failed", state: pulsar.TxnError},
+		{name: "committing", state: pulsar.TxnCommitting},
+		{name: "open", state: pulsar.TxnOpen},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fr := newFakeReceivers()
+			s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+			ctx := testContext(t)
+			streamDeliver(t, s, fr.receiver(1), a1)
+			before := streamDeliver(t, s, fr.receiver(2), b).ID()
+			last := streamDeliver(t, s, fr.receiver(1), a2).ID()
+			require.Equal(t, map[int64]pulsar.MessageID{1: a2, 2: b}, last.positions)
+			txn1, txn2, txn3 := &fakeV4Transaction{}, &fakeV4Transaction{}, &fakeV4Transaction{}
+
+			require.NoError(t, s.AckCumulativeWithTxn(ctx, last, &Transaction{v4: txn1}))
+			lastAcks(t, fr, 1)
+			txn1.setState(tt.state)
+
+			require.NoError(t, s.AckCumulativeWithTxn(ctx, last, &Transaction{v4: txn2}))
+			for seg, ack := range lastAcks(t, fr, 2) {
+				assert.Equal(t, last.positions[seg], ack.id, "segment %d is acknowledged again", seg)
+				assert.Same(t, txn2, ack.txn, "segment %d is acknowledged again in the other transaction", seg)
+			}
+			require.NoError(t, s.AckCumulativeWithTxn(ctx, last, &Transaction{v4: txn2}))
+			lastAcks(t, fr, 2) // a position already acknowledged in the same transaction is skipped
+
+			// A transaction that did not commit takes the mark down to a lower position.
+			txn2.setState(tt.state)
+			require.NoError(t, s.AckCumulativeWithTxn(ctx, before, &Transaction{v4: txn3}))
+			acks := lastAcks(t, fr, 3)
+			assert.Equal(t, a1, acks[1].id,
+				"segment 1 is acknowledged below the position of the transaction that did not commit")
+			assert.Equal(t, b, acks[2].id)
+			require.NoError(t, s.AckCumulativeWithTxn(ctx, last, &Transaction{v4: txn3}))
+			assert.Len(t, fr.receiver(2).cumulativeTxnAcked(), 3, "segment 2 is at its position in the same transaction")
+			got := fr.receiver(1).cumulativeTxnAcked()
+			require.Len(t, got, 4, "segment 1 is above the lower position")
+			assert.Equal(t, a2, got[3].id)
+			assert.Same(t, txn3, got[3].txn)
+		})
+	}
+}
+
+// TestStreamAckCumulativeWithTxnSkipsAfterCommit skips, in another transaction, the positions of
+// segments owned alone that a committed transaction acknowledged cumulatively: the broker has
+// recorded them.
+func TestStreamAckCumulativeWithTxnSkipsAfterCommit(t *testing.T) {
+	fr := newFakeReceivers()
+	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+	ctx := testContext(t)
+	a := pulsar.NewMessageID(11, 1, -1, 0)
+	b := pulsar.NewMessageID(22, 1, -1, 0)
+	streamDeliver(t, s, fr.receiver(1), a)
+	last := streamDeliver(t, s, fr.receiver(2), b).ID()
+	txn1, txn2 := &fakeV4Transaction{}, &fakeV4Transaction{}
+
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, last, &Transaction{v4: txn1}))
+	txn1.setState(pulsar.TxnCommitted)
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, last, &Transaction{v4: txn2}))
+	for _, seg := range []int64{1, 2} {
+		got := fr.receiver(seg).cumulativeTxnAcked()
+		require.Len(t, got, 1, "segment %d: a position that a committed transaction acknowledged is skipped", seg)
+		assert.Same(t, txn1, got[0].txn)
+	}
+
+	a2 := pulsar.NewMessageID(11, 2, -1, 0)
+	next := streamDeliver(t, s, fr.receiver(1), a2).ID()
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, next, &Transaction{v4: txn2}))
+	got := fr.receiver(1).cumulativeTxnAcked()
+	require.Len(t, got, 2, "a higher position is acknowledged in the other transaction")
+	assert.Equal(t, a2, got[1].id)
+	assert.Same(t, txn2, got[1].txn)
+	assert.Len(t, fr.receiver(2).cumulativeTxnAcked(), 1)
+}
+
 // TestStreamAckCumulativeWithTxnSharedSegment acknowledges in a transaction, on a shared segment,
 // the messages received up to the third one. They were delivered out of position order, as
 // redeliveries are, so the third one has a lower position than the second.

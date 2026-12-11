@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -542,5 +543,19 @@ func TestProducerPassesTransaction(t *testing.T) {
 	f.completeHeld()
 }
 
-// fakeV4Transaction stands in for a v4 transaction: the producer only passes it on.
-type fakeV4Transaction struct{ pulsar.Transaction }
+// fakeV4Transaction stands in for a v4 transaction: the producer and the consumers only pass it
+// on, except that the stream consumer asks for its state, which is TxnOpen until setState changes
+// it.
+type fakeV4Transaction struct {
+	pulsar.Transaction
+	state atomic.Int32 // a pulsar.TxnState, 0 standing for TxnOpen
+}
+
+func (f *fakeV4Transaction) GetState() pulsar.TxnState {
+	if s := pulsar.TxnState(f.state.Load()); s != 0 {
+		return s
+	}
+	return pulsar.TxnOpen
+}
+
+func (f *fakeV4Transaction) setState(s pulsar.TxnState) { f.state.Store(int32(s)) }
