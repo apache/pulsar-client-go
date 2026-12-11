@@ -622,6 +622,131 @@ func TestMessageReceivedAllMessagesDiscarded(t *testing.T) {
 	}
 }
 
+// TestDiscardedBatchDoesNotDriftPrefetchGauges verifies that messages filtered
+// out by MessageReceived are not counted by the pre-fetch gauges: with
+// startMessageID past the whole batch, all 10 messages of rawBatchMessage10
+// are discarded and nothing reaches queueCh, so both
+// pulsar_client_consumer_prefetched_messages and
+// pulsar_client_consumer_prefetched_bytes must stay at zero. Regression test
+// for https://github.com/apache/pulsar-client-go/issues/1664
+func TestDiscardedBatchDoesNotDriftPrefetchGauges(t *testing.T) {
+	// A dedicated registry keeps the gauges isolated from the shared
+	// DefaultRegisterer used by newTestMetrics, so they start at zero.
+	registry := prometheus.NewRegistry()
+	pc := partitionConsumer{
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 1),
+		compressionProviders: sync.Map{},
+		maxQueueSize:         1000,
+		options:              &partitionConsumerOpts{},
+		metrics:              internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("topic"),
+		decryptor:            crypto.NewNoopDecryptor(),
+		log:                  log.DefaultNopLogger(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: &pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	// Same setup as TestMessageReceivedAllMessagesDiscarded: startMessageID is
+	// past the message IDs in the batch, so every message is discarded.
+	pc.startMessageID.set(newTrackingMessageID(100, 0, 0, 0, 0, nil))
+
+	err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10))
+	assert.Nil(t, err)
+
+	// Nothing was queued for the dispatcher.
+	select {
+	case msgs := <-pc.queueCh:
+		t.Fatalf("expected no messages on queueCh, but got %d", len(msgs))
+	default:
+	}
+
+	// Nothing sits in the pre-fetch queue, so both gauges must still read zero.
+	// MessageReceived adds to them before filtering and only the dispatcher
+	// subtracts, so the discarded messages stay counted otherwise.
+	prefetchedMessages := gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages")
+	prefetchedBytes := gaugeValue(t, registry, "pulsar_client_consumer_prefetched_bytes")
+	assert.Equal(t, float64(0), prefetchedMessages,
+		"PrefetchedMessages must not count the 10 discarded messages")
+	assert.Equal(t, float64(0), prefetchedBytes,
+		"PrefetchedBytes must not count the payload of the 10 discarded messages")
+}
+
+// TestPrefetchGaugesBalancedAfterDispatchOrClose verifies that messages queued for the dispatcher
+// are subtracted from the pre-fetch gauges exactly once, whether they are handed to the application
+// or dropped because the consumer closes.
+// Regression test for https://github.com/apache/pulsar-client-go/issues/1664
+func TestPrefetchGaugesBalancedAfterDispatchOrClose(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		startDispatcher bool
+		consume         bool
+	}{
+		{"closeWithBatchInQueue", false, false},
+		{"closeWithBatchInDispatcher", true, false},
+		{"dispatchedToApplication", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brokerURL, _ := url.Parse("pulsar://localhost:6650")
+			cnx := newSpyConnection()
+			c := &client{
+				cnxPool: &grabConnMockPool{cnx: cnx},
+				rpcClient: &grabConnSpyRPCClient{cnx: cnx, lookupResult: &internal.LookupResult{
+					LogicalAddr:  brokerURL,
+					PhysicalAddr: brokerURL,
+				}},
+				log:      log.DefaultNopLogger(),
+				memLimit: internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+			}
+			registry := prometheus.NewRegistry()
+			metrics := internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("topic")
+			messageCh := make(chan ConsumerMessage)
+			opts := &partitionConsumerOpts{
+				topic:             "persistent://public/default/test",
+				subscription:      "sub",
+				receiverQueueSize: 1000,
+			}
+			pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, metrics, tc.startDispatcher)
+			require.NoError(t, err)
+
+			require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+			if !tc.consume {
+				// Whatever the dispatcher has not delivered yet is counted while it waits.
+				assert.Eventually(t, func() bool {
+					return gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages") == 10
+				}, 5*time.Second, 10*time.Millisecond)
+				assert.Equal(t, float64(50), gaugeValue(t, registry, "pulsar_client_consumer_prefetched_bytes"))
+				pc.Close()
+			} else {
+				for i := 0; i < 10; i++ {
+					<-messageCh
+				}
+			}
+
+			assert.Eventually(t, func() bool {
+				return gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages") == 0 &&
+					gaugeValue(t, registry, "pulsar_client_consumer_prefetched_bytes") == 0
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+// gaugeValue returns the value of the named gauge family in the registry.
+func gaugeValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	assert.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() == name {
+			require.Len(t, mf.GetMetric(), 1)
+			return mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf("metric %s not found in registry", name)
+	return 0
+}
+
 // TestMessageReceivedSingleMessageDiscarded verifies the same behavior for a
 // single (non-batch) message that gets discarded.
 func TestMessageReceivedSingleMessageDiscarded(t *testing.T) {

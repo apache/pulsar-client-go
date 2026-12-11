@@ -1574,7 +1574,6 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	}
 
 	pc.metrics.MessagesReceived.Add(float64(numMsgs))
-	pc.metrics.PrefetchedMessages.Add(float64(numMsgs))
 
 	var skippedMessages int32
 	for i := 0; i < numMsgs; i++ {
@@ -1608,7 +1607,6 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 		}
 
 		pc.metrics.BytesReceived.Add(float64(len(payload)))
-		pc.metrics.PrefetchedBytes.Add(float64(len(payload)))
 
 		trackingMsgID := newTrackingMessageID(
 			int64(pbMsgID.GetLedgerId()),
@@ -1740,6 +1738,12 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 // enqueueMessages hands the messages to the dispatcher. When the consumer has closed, nothing will
 // ever consume them, so their reserved memory is released here instead.
 func (pc *partitionConsumer) enqueueMessages(messages []*message) {
+	// Count the messages as pre-fetched only now that they are queued. Every path that drops them
+	// without dispatching goes through releaseMessages or releasePrefetched, which subtract them.
+	for _, m := range messages {
+		pc.metrics.PrefetchedMessages.Inc()
+		pc.metrics.PrefetchedBytes.Add(float64(len(m.payLoad)))
+	}
 	pc.queueMu.RLock()
 	defer pc.queueMu.RUnlock()
 	if pc.queueClosed {
@@ -2258,8 +2262,6 @@ func (pc *partitionConsumer) dispatcher() {
 					// pass the message to application channel
 					messageCh = pc.messageCh
 				}
-				pc.metrics.PrefetchedMessages.Dec()
-				pc.metrics.PrefetchedBytes.Sub(float64(len(messages[0].payLoad)))
 			} else {
 				pc.log.Debug("skip dispatching messages when seeking")
 			}
@@ -2278,6 +2280,7 @@ func (pc *partitionConsumer) dispatcher() {
 			}
 			pc.log.Debug("dispatcher received connection event")
 
+			pc.releasePrefetched(messages)
 			messages = nil
 			pc.initializeAvailablePermits(gen)
 
@@ -2297,6 +2300,7 @@ func (pc *partitionConsumer) dispatcher() {
 
 		// if the messageCh is nil or the messageCh is full this will not be selected
 		case messageCh <- nextMessage:
+			pc.releasePrefetched(messages[:1])
 			// allow this message to be garbage collected
 			messages[0] = nil
 			messages = messages[1:]
@@ -2327,11 +2331,13 @@ func (pc *partitionConsumer) dispatcher() {
 				} else if nextMessageInQueue == nil {
 					nextMessageInQueue = toTrackingMessageID(m[0].msgID)
 				}
+				pc.releasePrefetched(m)
 				if pc.options.autoReceiverQueueSize {
 					pc.incomingMessages.Sub(int32(len(m)))
 				}
 			}
 
+			pc.releasePrefetched(messages)
 			messages = nil
 
 			clearQueueCb(nextMessageInQueue)
@@ -2504,9 +2510,6 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 	pc.queueMu.Lock()
 	defer pc.queueMu.Unlock()
 	pc.queueClosed = true
-	if !pc.options.autoReceiverQueueSize {
-		return
-	}
 	sawClearQueueMarker := false
 	for {
 		select {
@@ -2526,8 +2529,17 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 	}
 }
 
+// releasePrefetched removes messages that left the pre-fetch queue from the pre-fetch gauges.
+func (pc *partitionConsumer) releasePrefetched(messages []*message) {
+	for _, m := range messages {
+		pc.metrics.PrefetchedMessages.Dec()
+		pc.metrics.PrefetchedBytes.Sub(float64(len(m.payLoad)))
+	}
+}
+
 // releaseMessages releases the memory reserved for messages that were dropped without being dispatched.
 func (pc *partitionConsumer) releaseMessages(messages []*message) {
+	pc.releasePrefetched(messages)
 	if !pc.options.autoReceiverQueueSize {
 		return
 	}
