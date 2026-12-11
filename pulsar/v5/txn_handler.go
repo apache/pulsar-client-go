@@ -39,6 +39,11 @@ var errTxnCoordinatorClosed = newError(CategoryAlreadyClosed, "the transaction c
 // starts over after the backoff when the connection closes or a request finds it unusable, and
 // at once when the target moves. Requests run on their callers' goroutines, on the published
 // connection.
+//
+// Unpublishing a connection does not end the requests in flight on it: the pool hands out the
+// same connection again for the same target, so a request that the coordinator may still answer
+// keeps its answer. The handler aborts them only when the coordinator moves, the connection
+// closes, or the handler closes.
 type tcHandler struct {
 	deps      txnDeps
 	tcID      uint64
@@ -59,13 +64,14 @@ type tcHandler struct {
 	// Owned by the goroutine.
 	backoff *backoff
 	using   *internal.LookupResult // the target of active, attempt or retry
-	active  *tcPublication         // the goroutine's publication, which a request may have dropped
+	active  *tcPublication         // the goroutine's publication, which a request may have unpublished
 	attempt *tcAttempt             // the connect in flight, if any
 	retry   *time.Timer            // the pending reconnect, if any
 }
 
-// tcPublication is a published connection. Its ctx ends when the handler unpublishes it, which
-// ends the requests in flight on it.
+// tcPublication is a publication of a connection. Its ctx ends when the handler aborts the
+// requests in flight on it. It is not derived from the handler's ctx, so a publication that is
+// unpublished but never aborted holds no resources.
 type tcPublication struct {
 	cnx    internal.Connection
 	lost   <-chan struct{} // cnx.WaitForClose()
@@ -101,8 +107,9 @@ func newTCHandler(d txnDeps, tcID uint64, target *internal.LookupResult) *tcHand
 	return h
 }
 
-// retarget moves the handler to target: it unpublishes the connection and reconnects to target.
-// It is a no-op when the logical and physical addresses are unchanged.
+// retarget moves the handler to target: it unpublishes the connection, aborts the requests in
+// flight on it, which retry at target, and reconnects to target. It is a no-op when the logical
+// and physical addresses are unchanged.
 func (h *tcHandler) retarget(target *internal.LookupResult) {
 	h.mu.Lock()
 	if sameAddrs(h.target, target) {
@@ -110,19 +117,23 @@ func (h *tcHandler) retarget(target *internal.LookupResult) {
 		return
 	}
 	h.target = target
-	h.unpublishLocked()
+	pub := h.pub
+	h.unpublishLocked(pub)
 	h.mu.Unlock()
+	if pub != nil {
+		pub.cancel()
+	}
 	h.signal()
 }
 
 // request sends the command built for a fresh request id on the handler's connection, waiting
 // for one while the handler connects, and returns the response. answer extracts the
 // coordinator's error from the response. The request is retried on the handler's next connection
-// when the connection closes while it is in flight, when the handler leaves the connection, as
-// when the coordinator moves, and when the coordinator answers TransactionCoordinatorNotFound,
-// which makes the handler reconnect. Any other coordinator error is a *v5bridge.TxnServerError,
-// and any other failure is returned as is. It waits until ctx ends, and fails with
-// ErrAlreadyClosed once the handler is closed.
+// when the connection closes while it is in flight, when the handler aborts it because the
+// coordinator moved, and when the coordinator answers TransactionCoordinatorNotFound, which makes
+// the handler reconnect. Any other coordinator error is a *v5bridge.TxnServerError, and any
+// other failure is returned as is. It waits until ctx ends, and fails with ErrAlreadyClosed once
+// the handler is closed.
 func (h *tcHandler) request(ctx context.Context, cmdType pb.BaseCommand_Type,
 	build func(requestID uint64) proto.Message,
 	answer func(*pb.BaseCommand) (*pb.ServerError, string)) (*pb.BaseCommand, error) {
@@ -140,7 +151,7 @@ func (h *tcHandler) request(ctx context.Context, cmdType pb.BaseCommand_Type,
 				return nil, ctx.Err()
 			case h.ctx.Err() != nil:
 				return nil, errTxnCoordinatorClosed
-			case pub.ctx.Err() != nil: // the handler left the connection
+			case pub.ctx.Err() != nil: // the handler aborted it
 				continue
 			case isConnectionClosed(err):
 				h.drop(pub, err)
@@ -189,19 +200,25 @@ func (h *tcHandler) connection(ctx context.Context, after uint64) (*tcPublicatio
 }
 
 // send sends the command built for a fresh request id on pub's connection and waits for the
-// answer, until ctx ends or the handler unpublishes the connection.
+// answer, until ctx ends, the handler aborts the requests on pub, or the handler closes.
 func (h *tcHandler) send(ctx context.Context, pub *tcPublication, cmdType pb.BaseCommand_Type,
 	build func(requestID uint64) proto.Message) (*internal.RPCResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(pub.ctx, cancel)()
+	defer context.AfterFunc(h.ctx, cancel)()
+	// AfterFunc cancels asynchronously: do not send on a publication that is already aborted.
+	if pub.ctx.Err() != nil || h.ctx.Err() != nil {
+		return nil, context.Canceled
+	}
 	requestID := h.deps.rpc.NewRequestID()
 	return h.deps.rpc.RequestOnCnx(ctx, pub.cnx, requestID, cmdType, build(requestID))
 }
 
-// drop unpublishes pub, if it is still published, and has the goroutine reconnect.
+// drop unpublishes pub, if it is still published, and has the goroutine reconnect. The other
+// requests in flight on pub keep waiting for their answers.
 func (h *tcHandler) drop(pub *tcPublication, err error) {
-	if h.unpublish(pub) {
+	if h.unpublish(pub, false) {
 		h.log.WithError(err).Warn("Dropping the transaction coordinator connection")
 		h.signal()
 	}
@@ -216,7 +233,7 @@ func (h *tcHandler) signal() {
 
 func (h *tcHandler) run() {
 	defer close(h.done)
-	defer h.leave()
+	defer h.leave(true)
 	h.connect()
 	for h.ctx.Err() == nil {
 		var dialed <-chan tcDialResult
@@ -236,6 +253,7 @@ func (h *tcHandler) run() {
 		case r := <-dialed:
 			h.connected(r)
 		case <-lost:
+			h.leave(true)
 			h.reconnectLater(newError(CategoryNotConnected, "the connection closed", nil))
 		case <-retry:
 			h.retry = nil
@@ -314,30 +332,33 @@ func (h *tcHandler) publish(cnx internal.Connection, target *internal.LookupResu
 	if h.ctx.Err() != nil || !sameAddrs(h.target, target) {
 		return nil
 	}
-	ctx, cancel := context.WithCancel(h.ctx)
+	ctx, cancel := context.WithCancel(context.Background())
 	h.gen++
 	h.pub = &tcPublication{cnx: cnx, lost: lost, gen: h.gen, ctx: ctx, cancel: cancel}
 	h.broadcastLocked()
 	return h.pub
 }
 
-// unpublish unpublishes pub, if it is still published, and reports whether it was.
-func (h *tcHandler) unpublish(pub *tcPublication) bool {
+// unpublish unpublishes pub, if it is still published, and reports whether it was. With abort,
+// it also ends the requests in flight on pub.
+func (h *tcHandler) unpublish(pub *tcPublication, abort bool) bool {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.pub != pub {
-		return false
+	published := h.unpublishLocked(pub)
+	h.mu.Unlock()
+	if abort {
+		pub.cancel()
 	}
-	h.unpublishLocked()
-	return true
+	return published
 }
 
-func (h *tcHandler) unpublishLocked() {
-	if h.pub != nil {
-		h.pub.cancel()
-		h.pub = nil
-		h.broadcastLocked()
+// unpublishLocked unpublishes pub, if it is still published, and reports whether it was.
+func (h *tcHandler) unpublishLocked(pub *tcPublication) bool {
+	if pub == nil || h.pub != pub {
+		return false
 	}
+	h.pub = nil
+	h.broadcastLocked()
+	return true
 }
 
 func (h *tcHandler) broadcastLocked() {
@@ -353,26 +374,27 @@ func (h *tcHandler) refresh() {
 	h.mu.Unlock()
 	switch {
 	case !sameAddrs(h.using, target):
-		h.leave()
+		h.leave(true)
 		h.log.WithField("broker", target.PhysicalAddr).Info("The transaction coordinator moved, reconnecting")
 		h.connect()
 	case h.active != nil && pub != h.active:
+		h.leave(false)
 		h.reconnectLater(newError(CategoryNotConnected, "a request dropped the connection", nil))
 	}
 }
 
-// reconnectLater leaves the connection, if any, and reconnects to the target after the backoff.
+// reconnectLater reconnects to the target after the backoff.
 func (h *tcHandler) reconnectLater(err error) {
-	h.leave()
 	delay := h.backoff.next()
 	h.log.WithError(err).WithField("delay", delay).Warn("Reconnecting to the transaction coordinator")
 	h.retry = time.NewTimer(delay)
 }
 
 // leave unpublishes the goroutine's connection, abandons its connect and cancels its reconnect.
-func (h *tcHandler) leave() {
+// With abort, it also ends the requests in flight on the connection.
+func (h *tcHandler) leave(abort bool) {
 	if h.active != nil {
-		h.unpublish(h.active)
+		h.unpublish(h.active, abort)
 		h.active = nil
 	}
 	if h.attempt != nil {

@@ -91,7 +91,7 @@ func (f *fakeLookup) lookedUp() []string {
 	return slices.Clone(f.topics)
 }
 
-// fakePool hands out a new fakeConn on every GetConnection call.
+// fakePool hands out a new fakeConn on every GetConnection call, unless reuse is set.
 type fakePool struct {
 	internal.ConnectionPool // only GetConnection and GenerateRoundRobinIndex are implemented
 
@@ -102,6 +102,9 @@ type fakePool struct {
 	features func(logical, physical *url.URL) (scalable, tcDiscovery bool)
 	// dialErr, when set, fails every GetConnection call.
 	dialErr error
+	// reuse makes GetConnection hand out the open connection of an earlier call for the same
+	// addresses, as the v4 pool does, instead of a new one.
+	reuse bool
 
 	mu    sync.Mutex
 	conns []*fakeConn
@@ -114,6 +117,16 @@ func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	addrs := [2]string{logical.String(), physical.String()}
+	if p.reuse {
+		for i, c := range p.conns {
+			if p.addrs[i] == addrs && !c.isClosed() {
+				p.conns = append(p.conns, c)
+				p.addrs = append(p.addrs, addrs)
+				return c, nil
+			}
+		}
+	}
 	c := &fakeConn{
 		scalable: p.scalable,
 		proxied:  p.proxied,
@@ -124,7 +137,7 @@ func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.
 		c.scalable, c.tcDiscovery = p.features(logical, physical)
 	}
 	p.conns = append(p.conns, c)
-	p.addrs = append(p.addrs, [2]string{logical.String(), physical.String()})
+	p.addrs = append(p.addrs, addrs)
 	return c, nil
 }
 
@@ -226,6 +239,12 @@ func (c *fakeConn) record(cmdType pb.BaseCommand_Type, msg proto.Message) error 
 	}
 	c.sent = append(c.sent, sentCommand{cmdType: cmdType, msg: msg})
 	return nil
+}
+
+func (c *fakeConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *fakeConn) commandCount() int {

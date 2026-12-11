@@ -20,8 +20,10 @@ package pulsarv5
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -143,6 +145,25 @@ func (r *tcRPC) sentAt(typ pb.BaseCommand_Type) []string {
 	return out
 }
 
+// labels names each call, oldest first: "connect" for a TC_CLIENT_CONNECT_REQUEST and "end <least
+// bits>" for an END_TXN.
+func (r *tcRPC) labels() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, c := range r.calls {
+		switch c.typ {
+		case pb.BaseCommand_TC_CLIENT_CONNECT_REQUEST:
+			out = append(out, "connect")
+		case pb.BaseCommand_END_TXN:
+			out = append(out, fmt.Sprintf("end %d", c.msg.(*pb.CommandEndTxn).GetTxnidLeastBits()))
+		default:
+			out = append(out, c.typ.String())
+		}
+	}
+	return out
+}
+
 func (r *tcRPC) callCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -225,11 +246,16 @@ func (f *tcFakes) handler(t *testing.T, tcID uint64, leader *url.URL) *tcHandler
 
 // endTxnOn commits transaction (h.tcID, 1) on h.
 func endTxnOn(ctx context.Context, h *tcHandler) error {
+	return endTxnOf(ctx, h, 1)
+}
+
+// endTxnOf commits transaction (h.tcID, least) on h.
+func endTxnOf(ctx context.Context, h *tcHandler, least uint64) error {
 	_, err := h.request(ctx, pb.BaseCommand_END_TXN, func(requestID uint64) proto.Message {
 		return &pb.CommandEndTxn{
 			RequestId:      proto.Uint64(requestID),
 			TxnidMostBits:  proto.Uint64(h.tcID),
-			TxnidLeastBits: proto.Uint64(1),
+			TxnidLeastBits: proto.Uint64(least),
 			TxnAction:      pb.TxnAction_COMMIT.Enum(),
 			Scalable:       proto.Bool(true),
 		}
@@ -409,4 +435,92 @@ func TestTCHandlerCloseEndsRequests(t *testing.T) {
 	assert.ErrorIs(t, endTxnOn(context.Background(), h), ErrAlreadyClosed)
 	h.retarget(tcTarget(tcLeaderB)) // a no-op once closed
 	assert.Equal(t, 1, f.pool.getConnectionCalls())
+}
+
+// indexesOf returns the indexes of label in labels.
+func indexesOf(labels []string, label string) []int {
+	var out []int
+	for i, l := range labels {
+		if l == label {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func TestTCHandlerNotFoundKeepsSiblingRequests(t *testing.T) {
+	gateX, gateY := make(chan struct{}), make(chan struct{})
+	var xSends atomic.Int32
+	f := newTCFakes(func(c tcCall) tcReply {
+		if c.typ != pb.BaseCommand_END_TXN {
+			return tcReply{}
+		}
+		if c.msg.(*pb.CommandEndTxn).GetTxnidLeastBits() == 2 { // Y: succeeds once gateY opens
+			return tcReply{wait: gateY}
+		}
+		if xSends.Add(1) == 1 { // X: the coordinator is not found, once gateX opens
+			return tcReply{wait: gateX, serverErr: pb.ServerError_TransactionCoordinatorNotFound.Enum()}
+		}
+		return tcReply{}
+	})
+	f.pool.reuse = true
+	h := f.handler(t, 0, tcLeaderA)
+	x := async(func() error { return endTxnOf(context.Background(), h, 1) })
+	y := async(func() error { return endTxnOf(context.Background(), h, 2) })
+	require.Eventually(t, func() bool {
+		return len(f.rpc.sent(tcLeaderA, pb.BaseCommand_END_TXN)) == 2
+	}, dagWatchWait, time.Millisecond)
+
+	// X gets TransactionCoordinatorNotFound and is retried after the handler reconnects, which
+	// takes the same pooled connection, while Y is still waiting for its answer on it.
+	close(gateX)
+	require.NoError(t, awaitErr(t, x))
+	requirePending(t, y, 20*time.Millisecond)
+	close(gateY)
+	require.NoError(t, awaitErr(t, y))
+
+	require.Equal(t, 2, f.pool.getConnectionCalls())
+	assert.Same(t, f.pool.connAt(0), f.pool.connAt(1))
+	labels := f.rpc.labels()
+	assert.Len(t, indexesOf(labels, "end 2"), 1, labels)
+	connects, xs := indexesOf(labels, "connect"), indexesOf(labels, "end 1")
+	require.Len(t, connects, 2, labels)
+	require.Len(t, xs, 2, labels)
+	assert.Less(t, xs[0], connects[1], labels)
+	assert.Greater(t, xs[1], connects[1], labels)
+}
+
+func TestTCHandlerRetargetAbortsRequestsInFlight(t *testing.T) {
+	f := newTCFakes(func(c tcCall) tcReply {
+		if c.typ == pb.BaseCommand_END_TXN && c.addr == tcLeaderA.String() {
+			return tcReply{wait: make(chan struct{})} // the old leader never answers
+		}
+		return tcReply{}
+	})
+	h := f.handler(t, 0, tcLeaderA)
+	res := async(func() error { return endTxnOn(context.Background(), h) })
+	require.Eventually(t, func() bool {
+		return len(f.rpc.sent(tcLeaderA, pb.BaseCommand_END_TXN)) == 1
+	}, dagWatchWait, time.Millisecond)
+	h.retarget(tcTarget(tcLeaderB))
+	require.NoError(t, awaitErr(t, res))
+	assert.Len(t, f.rpc.sent(tcLeaderA, pb.BaseCommand_END_TXN), 1)
+	assert.Len(t, f.rpc.sent(tcLeaderB, pb.BaseCommand_END_TXN), 1)
+}
+
+func TestTCHandlerCloseEndsRequestsInFlight(t *testing.T) {
+	f := newTCFakes(func(c tcCall) tcReply {
+		if c.typ == pb.BaseCommand_END_TXN {
+			return tcReply{wait: make(chan struct{})} // never answers
+		}
+		return tcReply{}
+	})
+	h := f.handler(t, 0, tcLeaderA)
+	res := async(func() error { return endTxnOn(context.Background(), h) })
+	require.Eventually(t, func() bool {
+		return len(f.rpc.sent(tcLeaderA, pb.BaseCommand_END_TXN)) == 1
+	}, dagWatchWait, time.Millisecond)
+	h.close()
+	assert.ErrorIs(t, awaitErr(t, res), ErrAlreadyClosed)
+	assert.Len(t, f.rpc.sent(nil, pb.BaseCommand_END_TXN), 1)
 }
