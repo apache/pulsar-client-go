@@ -311,7 +311,12 @@ type partitionConsumer struct {
 // This method will be called When the parent consumer performs the seek operation.
 // After the seek operation, the dispatcher will continue dispatching messages automatically.
 func (pc *partitionConsumer) pauseDispatchMessage() {
-	pc.dispatcherSeekingControlCh <- struct{}{}
+	select {
+	case pc.dispatcherSeekingControlCh <- struct{}{}:
+	case <-pc.closeCh:
+		// The dispatcher has exited, so nobody receives from the channel.
+		// Seek and SeekByTime report the closed consumer.
+	}
 }
 
 func (pc *partitionConsumer) Topic() string {
