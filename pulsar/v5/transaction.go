@@ -99,11 +99,14 @@ func (c *Client) NewTransaction(ctx context.Context, timeout time.Duration) (*Tr
 	return &Transaction{v4: v4.(pulsar.Transaction)}, nil
 }
 
-// Commit commits the transaction. It waits for the sends and acknowledgments in flight in the
-// transaction to complete, and for the coordinator, until ctx ends. Committing a transaction that is
-// not open fails with ErrTransactionConflict. So does Commit when a send or an acknowledgment of the
-// transaction failed, also while Commit waits for it: the transaction is then in
-// TransactionStateError, and the application aborts it and retries the work in a new transaction.
+// Commit commits the transaction. It waits for the sends and acknowledgments of the transaction that
+// are in flight on a segment to complete, and for the coordinator, until ctx ends. It does not wait
+// for a send that the producer still holds before it hands it to a segment, so call Commit once the
+// sends of the transaction have completed, and only if they all succeeded (see
+// ProducerMessage.Transaction). Committing a transaction that is not open fails with
+// ErrTransactionConflict. So does Commit when a send or an acknowledgment failed once a segment had
+// it, also while Commit waits for it: the transaction is then in TransactionStateError, and the
+// application aborts it and retries the work in a new transaction.
 func (t *Transaction) Commit(ctx context.Context) error {
 	return fromV4Error(t.v4.Commit(ctx))
 }
