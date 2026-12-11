@@ -167,9 +167,12 @@ func (w *tcWatch) dial() {
 }
 
 // connect returns a connection to the service URL's next host when it supports TC discovery.
-// A broker that supports scalable topics without it cannot serve a watch. A connection that
-// supports neither is a proxy's: it is paired with a broker of the proxy's choice, to ask that
-// broker instead.
+// A broker that supports scalable topics or topic-list watchers without it cannot serve a watch.
+// A proxy's lookup connection advertises none of them: it is paired with a broker of the proxy's
+// choice, to ask that broker instead. As in the Java client, a connection that advertises topic-list
+// watchers is not paired: behind a load balancer in front of brokers of mixed versions, the pairing
+// dial could reach a newer broker, and every TC handler would then dial through the load balancer as
+// if it were a proxy, reaching whichever broker it picks rather than the coordinator's leader.
 func (w *tcWatch) connect() (internal.Connection, error) {
 	host, err := w.deps.serviceHost()
 	if err != nil {
@@ -187,7 +190,7 @@ func (w *tcWatch) connect() (internal.Connection, error) {
 	if probe.SupportsTCMetadataDiscovery() {
 		return probe, nil
 	}
-	if probe.SupportsScalableTopics() {
+	if probe.SupportsScalableTopics() || probe.SupportsTopicWatchers() {
 		return nil, newError(CategoryNotSupported, "broker does not support scalable-topics transactions", nil)
 	}
 	paired, err := pool.GetConnection(internal.ProxyToAnyBrokerURL, host, key)

@@ -76,6 +76,10 @@ func (c *connection) SupportsTCMetadataDiscovery() bool {
 	return c.brokerFeatureFlags.Load().GetSupportsTcMetadataDiscovery()
 }
 
+func (c *connection) SupportsTopicWatchers() bool {
+	return c.brokerFeatureFlags.Load().GetSupportsTopicWatchers()
+}
+
 func (c *connection) RegisterScalableSession(kind ScalableSessionKind, id uint64, h ScalableSessionHandler) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

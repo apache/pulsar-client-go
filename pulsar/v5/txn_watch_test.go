@@ -73,7 +73,13 @@ func (h *tcWatchHarness) failureList() []error {
 func newTCWatchHarness(t *testing.T, tlsClient bool, listener string,
 	features func(logical, physical *url.URL) (bool, bool), proxied bool) *tcWatchHarness {
 	t.Helper()
-	h := &tcWatchHarness{lookup: &fakeLookup{}, pool: &fakePool{features: features, proxied: proxied}}
+	return newTCWatchHarnessOn(t, &fakePool{features: features, proxied: proxied}, tlsClient, listener)
+}
+
+// newTCWatchHarnessOn starts a watch that dials with pool.
+func newTCWatchHarnessOn(t *testing.T, pool *fakePool, tlsClient bool, listener string) *tcWatchHarness {
+	t.Helper()
+	h := &tcWatchHarness{lookup: &fakeLookup{}, pool: pool}
 	h.w = newTCWatch(txnDeps{
 		pool:             h.pool,
 		rpc:              &fakeRPC{},
@@ -266,6 +272,16 @@ func TestTCWatchPairsThroughProxy(t *testing.T) {
 		h := newTCWatchHarness(t, false, "", feature(false), true)
 		assert.ErrorIs(t, h.awaitFailure(t), ErrNotSupported)
 		assert.Equal(t, 2, h.pool.getConnectionCalls())
+	})
+	t.Run("broker with topic watchers", func(t *testing.T) {
+		// A broker without TC discovery, as behind a load balancer during a rolling upgrade, is
+		// not taken for a proxy, though the pairing dial could reach a broker that supports it.
+		h := newTCWatchHarnessOn(t, &fakePool{features: feature(true), proxied: true,
+			topicWatchers: func(logical, _ *url.URL) bool { return logical.Host != internal.ProxyToAnyBrokerURL.Host },
+		}, false, "")
+		assert.ErrorIs(t, h.awaitFailure(t), ErrNotSupported)
+		assert.Equal(t, 1, h.pool.getConnectionCalls(), "the watch does not pair")
+		assert.Empty(t, tcCommands(h.pool.connAt(0), pb.BaseCommand_WATCH_TC_ASSIGNMENTS))
 	})
 }
 

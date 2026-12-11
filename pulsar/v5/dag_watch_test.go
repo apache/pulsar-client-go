@@ -100,6 +100,9 @@ type fakePool struct {
 	// features, when set, overrides scalable for each GetConnection call, and says whether the
 	// new connection supports TC metadata discovery.
 	features func(logical, physical *url.URL) (scalable, tcDiscovery bool)
+	// topicWatchers, when set, says whether the new connection of each GetConnection call
+	// supports topic-list watchers.
+	topicWatchers func(logical, physical *url.URL) bool
 	// dialErr, when set, fails every GetConnection call.
 	dialErr error
 	// reuse makes GetConnection hand out the open connection of an earlier call for the same
@@ -135,6 +138,9 @@ func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.
 	}
 	if p.features != nil {
 		c.scalable, c.tcDiscovery = p.features(logical, physical)
+	}
+	if p.topicWatchers != nil {
+		c.topicWatchers = p.topicWatchers(logical, physical)
 	}
 	p.conns = append(p.conns, c)
 	p.addrs = append(p.addrs, addrs)
@@ -174,9 +180,10 @@ type sentCommand struct {
 // fakeConn is an internal.Connection that records its scalable-session registrations and the
 // commands fakeRPC sends on it.
 type fakeConn struct {
-	scalable    bool
-	tcDiscovery bool
-	proxied     bool
+	scalable      bool
+	tcDiscovery   bool
+	topicWatchers bool
+	proxied       bool
 
 	mu           sync.Mutex
 	closed       bool
@@ -316,6 +323,7 @@ func (c *fakeConn) ID() string                                                 {
 func (c *fakeConn) GetMaxMessageSize() int32                                   { return 0 }
 func (c *fakeConn) IsProxied() bool                                            { return c.proxied }
 func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return c.tcDiscovery }
+func (c *fakeConn) SupportsTopicWatchers() bool                                { return c.topicWatchers }
 
 // WaitForClose returns a channel that Close closes.
 func (c *fakeConn) WaitForClose() <-chan struct{} {

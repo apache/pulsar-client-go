@@ -115,6 +115,8 @@ type Connection interface {
 	SupportsScalableTopics() bool
 	// SupportsTCMetadataDiscovery reports whether the broker advertised TC metadata discovery.
 	SupportsTCMetadataDiscovery() bool
+	// SupportsTopicWatchers reports whether the broker advertised topic-list watchers.
+	SupportsTopicWatchers() bool
 	// RegisterScalableSession registers a handler for scalable-topic session commands.
 	// It fails if the connection is closed or the (kind, id) is already registered.
 	RegisterScalableSession(kind ScalableSessionKind, id uint64, h ScalableSessionHandler) error

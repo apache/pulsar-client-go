@@ -379,6 +379,10 @@ func (dummyConnection) SupportsTCMetadataDiscovery() bool {
 	return false
 }
 
+func (dummyConnection) SupportsTopicWatchers() bool {
+	return false
+}
+
 func (dummyConnection) RegisterScalableSession(_ internal.ScalableSessionKind, _ uint64,
 	_ internal.ScalableSessionHandler) error {
 	return nil
