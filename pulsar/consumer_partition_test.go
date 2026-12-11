@@ -203,6 +203,129 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 	assert.Zero(t, memLimit.CurrentUsage())
 }
 
+// TestCloseReleasesMemoryOfBufferedMessages verifies that, with the auto-scaled receiver queue,
+// closing the consumer releases the memory reserved for the messages that are still buffered
+// when it closes, so the client's memory usage stays balanced.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1635
+func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
+	// Without the dispatcher the batch stays in queueCh; with it, the dispatcher takes the batch
+	// and holds it in its local slice because nothing reads the message channel.
+	for _, startDispatcher := range []bool{false, true} {
+		t.Run(fmt.Sprintf("startDispatcher=%v", startDispatcher), func(t *testing.T) {
+			brokerURL, _ := url.Parse("pulsar://localhost:6650")
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{
+				cnx: cnx,
+				lookupResult: &internal.LookupResult{
+					LogicalAddr:  brokerURL,
+					PhysicalAddr: brokerURL,
+				},
+			}
+			pool := &grabConnMockPool{cnx: cnx}
+
+			memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+			c := &client{
+				cnxPool:   pool,
+				rpcClient: rpc,
+				log:       log.DefaultNopLogger(),
+				memLimit:  memLimit,
+			}
+
+			opts := &partitionConsumerOpts{
+				topic:                 "persistent://public/default/test",
+				subscription:          "sub",
+				autoReceiverQueueSize: true,
+				receiverQueueSize:     1000,
+			}
+			pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+				newTestMetrics(), startDispatcher)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)); err != nil {
+				t.Fatal(err)
+			}
+			// The batch of 10 messages is charged to the memory limit.
+			assert.EqualValues(t, 50, memLimit.CurrentUsage())
+
+			pc.Close()
+
+			// Closing the consumer must release the reservation of the messages that were
+			// never handed to the application.
+			assert.Eventually(t, func() bool { return memLimit.CurrentUsage() == 0 },
+				5*time.Second, 10*time.Millisecond)
+			assert.Zero(t, pc.incomingMessages.Load())
+		})
+	}
+}
+
+// blockingInterceptor blocks BeforeConsume until release is closed.
+type blockingInterceptor struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingInterceptor) BeforeConsume(ConsumerMessage) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+}
+func (b *blockingInterceptor) OnAcknowledge(Consumer, MessageID)        {}
+func (b *blockingInterceptor) OnNegativeAcksSend(Consumer, []MessageID) {}
+
+// TestCloseReleasesMemoryOfBatchReceivedWhileClosing verifies that a batch whose delivery is still in
+// progress when the consumer closes does not leave its reserved memory behind: the receive path
+// releases the reservation of a batch it can no longer enqueue.
+func TestCloseReleasesMemoryOfBatchReceivedWhileClosing(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+		memLimit:  memLimit,
+	}
+	interceptor := &blockingInterceptor{entered: make(chan struct{}), release: make(chan struct{})}
+	opts := &partitionConsumerOpts{
+		topic:                 "persistent://public/default/test",
+		subscription:          "sub",
+		autoReceiverQueueSize: true,
+		receiverQueueSize:     1000,
+		interceptors:          ConsumerInterceptors{interceptor},
+	}
+	pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+		newTestMetrics(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	received := make(chan error, 1)
+	go func() {
+		received <- pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10))
+	}()
+	<-interceptor.entered
+
+	// The consumer closes, and the dispatcher exits, while the batch is still being received.
+	pc.Close()
+	<-pc.closeCh
+	close(interceptor.release)
+	assert.NoError(t, <-received)
+
+	assert.Eventually(t, func() bool { return memLimit.CurrentUsage() == 0 },
+		5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, pc.incomingMessages.Load())
+	assert.Empty(t, pc.queueCh)
+}
+
 // failingDecryptor is a Decryptor that always fails, simulating an undecryptable message.
 type failingDecryptor struct{}
 
@@ -950,6 +1073,8 @@ type grabConnSpyRPCClient struct {
 
 func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 
+func (r *grabConnSpyRPCClient) NewConsumerID() uint64 { return 1 }
+
 func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
 	cmdType pb.BaseCommand_Type, cmd proto.Message) error {
 	if cmdType == pb.BaseCommand_FLOW {
@@ -1023,6 +1148,8 @@ func (m *grabConnMockPool) GetConnection(_ *url.URL, _ *url.URL, _ int32) (inter
 	}
 	return m.cnx, nil
 }
+
+func (m *grabConnMockPool) GenerateRoundRobinIndex() int32 { return 0 }
 
 type closeRecordingConnection struct {
 	dummyConnection
