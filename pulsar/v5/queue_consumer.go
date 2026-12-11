@@ -704,7 +704,9 @@ func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 // The arguments are checked first: a nil txn, a Transaction that Client.NewTransaction did not
 // make, or the zero id fails with ErrInvalidConfiguration. Then an ended ctx fails with ctx's
 // error, a txn that is not open with ErrTransactionConflict, and a closed consumer with
-// ErrAlreadyClosed.
+// ErrAlreadyClosed. ctx is checked only before the acknowledgment is sent: AckWithTxn then waits
+// for the broker whatever ctx does, for up to about twice the client's operation timeout, which
+// bounds both adding the subscription to txn and the broker's answer.
 func (q *QueueConsumer[T]) AckWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	if err := checkTransaction(txn); err != nil {
 		return err

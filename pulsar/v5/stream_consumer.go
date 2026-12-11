@@ -603,10 +603,6 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // count as plain ones for the release of a segment that the controller moves to other consumers
 // (see StreamConsumer), whether txn commits or not.
 //
-// If txn aborts, the broker redelivers the messages acknowledged in txn on a shared segment. On a
-// segment owned alone, the messages acknowledged cumulatively in txn are not redelivered until the
-// consumer of the segment reconnects, as when the consumer is closed and subscribed again.
-//
 // AckCumulativeWithTxn returns nil once the broker has recorded in txn every acknowledgment that it
 // sent. It skips, as AckCumulative does, the positions whose messages cannot be redelivered: those
 // of a segment that the consumer released once its drain completed, which required every message
@@ -622,10 +618,22 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // its messages sends it again. On a shared segment, the messages stay unacknowledged, since they
 // entered no transaction.
 //
+// If txn aborts, the broker redelivers the messages acknowledged in txn on a shared segment. On a
+// segment owned alone, the messages acknowledged cumulatively in txn are not redelivered until the
+// consumer of the segment reconnects, and a later cumulative acknowledgment, plain or in another
+// transaction, would cover them: they would be acknowledged without their work ever being
+// committed. So once a transaction in which AckCumulativeWithTxn acknowledged ends without
+// committing, as when it aborts or times out, close the StreamConsumer and subscribe again before
+// acknowledging anything else.
+//
 // The arguments are checked first: a nil txn, a Transaction that Client.NewTransaction did not
 // make, or the zero id fails with ErrInvalidConfiguration. Then an ended ctx fails with ctx's
 // error, a txn that is not open with ErrTransactionConflict, and a closed consumer with
-// ErrAlreadyClosed.
+// ErrAlreadyClosed. ctx is checked only before the acknowledgments are sent: AckCumulativeWithTxn
+// then waits for the broker whatever ctx does, for up to about twice the client's operation timeout
+// for each acknowledgment, which bounds both adding the subscription to txn and the broker's
+// answer. It sends the acknowledgments one after the other: one for each segment owned alone, and
+// one for each message on a shared segment.
 func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	if err := checkTransaction(txn); err != nil {
 		return err

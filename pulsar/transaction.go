@@ -30,10 +30,10 @@ const (
 	// TxnOpen The transaction in TxnOpen state can be used to send/ack messages.
 	TxnOpen
 	// TxnCommitting The state of the transaction will be TxnCommitting after the commit method is called.
-	// The transaction in TxnCommitting state can be committed again.
+	// Commit and Abort refuse a transaction in TxnCommitting.
 	TxnCommitting
 	// TxnAborting The state of the transaction will be TxnAborting after the abort method is called.
-	// The transaction in TxnAborting state can be aborted again.
+	// Commit and Abort refuse a transaction in TxnAborting.
 	TxnAborting
 	// TxnCommitted The state of the transaction will be TxnCommitted after the commit method is executed success.
 	// This means that all the operations with the transaction are success.

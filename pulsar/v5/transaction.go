@@ -44,7 +44,10 @@ const (
 	// TransactionStateError means that an operation of the transaction failed for good. A
 	// transaction whose send or acknowledgment failed cannot be committed, but can be aborted.
 	TransactionStateError
-	// TransactionStateTimedOut means that the timeout of the transaction has passed.
+	// TransactionStateTimedOut means that the timeout of the transaction has passed, or that a Commit
+	// or an Abort of the open transaction waited longer than the client's operation timeout for its
+	// sends and acknowledgments in flight. The transaction can no longer be used, and the broker
+	// aborts it.
 	TransactionStateTimedOut
 )
 
@@ -122,14 +125,21 @@ func (c *Client) NewTransaction(ctx context.Context, timeout time.Duration) (*Tr
 	return &Transaction{v4: v4.(pulsar.Transaction)}, nil
 }
 
-// Commit commits the transaction. It waits for the sends and acknowledgments of the transaction that
-// are in flight on a segment to complete, and for the coordinator, until ctx ends. It does not wait
-// for a send that the producer still holds before it hands it to a segment, so call Commit once the
-// sends of the transaction have completed, and only if they all succeeded (see
-// ProducerMessage.Transaction). Committing a transaction that is not open fails with
-// ErrTransactionConflict. So does Commit when a send or an acknowledgment failed once a segment had
-// it, also while Commit waits for it: the transaction is then in TransactionStateError, and the
-// application aborts it and retries the work in a new transaction.
+// Commit commits the transaction. It waits, until ctx ends, for the sends and acknowledgments of
+// the transaction that are in flight on a segment to complete, for up to the client's operation
+// timeout, then for the coordinator. It does not wait for a send that the producer still holds
+// before it hands it to a segment, and it fails on its own only for a send or an acknowledgment that
+// failed after the transaction recorded it: one that failed before, as when adding its segment or
+// its subscription to the transaction failed, leaves the transaction open. So call Commit once the
+// sends and acknowledgments of the transaction have completed, and only if they all succeeded (see
+// ProducerMessage.Transaction); otherwise abort the transaction.
+//
+// Committing a transaction that is not open fails with ErrTransactionConflict. So does Commit when
+// a send or an acknowledgment failed after the transaction recorded it, also while Commit waits for
+// it: the transaction is then in TransactionStateError, and the application aborts it and retries
+// the work in a new transaction. If the operations in flight outlast the operation timeout, Commit
+// fails with ErrTimeout, and the transaction is in TransactionStateTimedOut: it can no longer be
+// committed or aborted, and the broker aborts it when its timeout passes.
 func (t *Transaction) Commit(ctx context.Context) error {
 	if err := checkTransaction(t); err != nil {
 		return err
@@ -137,11 +147,16 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	return fromV4Error(t.v4.Commit(ctx))
 }
 
-// Abort aborts the transaction. It waits for the coordinator until ctx ends. It also aborts a
-// transaction in TransactionStateError whose send or acknowledgment failed, so that the coordinator
-// ends it at once rather than when it times out. Aborting a transaction that has ended, as when it
-// committed, aborted or timed out, or when the coordinator refused to commit or abort it, or that is
-// committing or aborting, fails with ErrTransactionConflict.
+// Abort aborts the transaction. As Commit does, it waits, until ctx ends, for the sends and
+// acknowledgments of the transaction that are in flight on a segment to complete, for up to the
+// client's operation timeout, then for the coordinator. It also aborts a transaction in
+// TransactionStateError whose send or acknowledgment failed, so that the coordinator ends it at once
+// rather than when it times out. Aborting a transaction that has ended, as when it committed,
+// aborted or timed out, or when the coordinator refused to commit or abort it, or that is committing
+// or aborting, fails with ErrTransactionConflict. If the operations in flight outlast the operation
+// timeout, Abort fails with ErrTimeout: an open transaction is then in TransactionStateTimedOut,
+// which a later Abort refuses, and the broker aborts it when its timeout passes; a transaction in
+// TransactionStateError stays in it, and can be aborted again.
 func (t *Transaction) Abort(ctx context.Context) error {
 	if err := checkTransaction(t); err != nil {
 		return err
