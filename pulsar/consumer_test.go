@@ -7226,6 +7226,106 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	assert.Error(t, c.AckIDCumulative(LatestMessageID()))
 }
 
+// TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh verifies that Seek does not hang
+// when another goroutine receives from the consumer at the same time. The drain loop in
+// consumer.Seek checks len(c.messageCh) and then receives from it; if the receiver goroutine
+// takes the last buffered message between the two operations, the receive blocks on the
+// emptied channel. Since pauseDispatchMessage has put the dispatcher into seeking mode,
+// nothing sends to messageCh anymore and Seek never returns.
+// See https://github.com/apache/pulsar-client-go/issues/1667.
+func TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh(t *testing.T) {
+	const iterations = 80
+	blocked := 0
+	for i := 0; i < iterations; i++ {
+		eventsCh := make(chan interface{}, 1)
+		pc := &partitionConsumer{
+			topic:                      "persistent://public/default/test-topic",
+			eventsCh:                   eventsCh,
+			dispatcherSeekingControlCh: make(chan struct{}, 1),
+			log:                        plog.DefaultNopLogger(),
+		}
+		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+
+		c := &consumer{
+			topic:     "persistent://public/default/test-topic",
+			messageCh: make(chan ConsumerMessage, 1000),
+		}
+		c.consumers.Store([]*partitionConsumer{pc})
+
+		// Fill the consumer's message channel so the drain loop has work to do while
+		// the receiver goroutine races it for the buffered messages.
+		for j := 0; j < cap(c.messageCh); j++ {
+			c.messageCh <- ConsumerMessage{}
+		}
+
+		// A goroutine standing in for the application's receive loop
+		// (for m := range consumer.Chan() or a Receive() call).
+		recvDone := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case _, ok := <-c.messageCh:
+					if !ok {
+						return
+					}
+				case <-recvDone:
+					return
+				}
+			}
+		}()
+
+		// A goroutine standing in for the dispatcher's events loop: it takes the
+		// seek request off eventsCh and completes it.
+		go func() {
+			if event, ok := <-eventsCh; ok {
+				if req, isSeek := event.(*seekRequest); isSeek {
+					close(req.doneCh)
+				}
+			}
+		}()
+
+		seekDone := make(chan error, 1)
+		go func() {
+			seekDone <- c.Seek(EarliestMessageID())
+		}()
+
+		select {
+		case <-seekDone:
+			// Seek completed as expected.
+		case <-time.After(500 * time.Millisecond):
+			// Seek is stuck in the drain loop waiting on the emptied messageCh.
+			// Nothing will ever send to messageCh again while the dispatcher is
+			// paused for the seek, so it can never return.
+			blocked++
+		}
+		close(recvDone)
+	}
+	assert.Equal(t, 0, blocked,
+		"Seek was blocked in the drain loop in %d of %d iterations", blocked, iterations)
+}
+
+// TestDrainMessageChClosedChannel verifies that drainMessageCh returns on a closed channel
+// instead of spinning on its always-ready receive.
+func TestDrainMessageChClosedChannel(t *testing.T) {
+	ch := make(chan ConsumerMessage, 10)
+	for i := 0; i < 5; i++ {
+		ch <- ConsumerMessage{}
+	}
+	close(ch)
+
+	done := make(chan struct{})
+	go func() {
+		drainMessageCh(ch)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drainMessageCh did not return on a closed channel")
+	}
+	assert.Equal(t, 0, len(ch))
+}
+
 func TestConsumerNonPersistentTopicReceiveAfterAck(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,
