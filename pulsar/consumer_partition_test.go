@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
@@ -1740,4 +1741,86 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
+}
+
+// TestGetLastMessageIDReturnsErrorWhenEventsLoopExited verifies that
+// getLastMessageIDAndMarkDeletePosition - the function Reader.HasNext, Reader.GetLastMessageID
+// and Consumer.GetLastMessageID all funnel into - returns an error instead of blocking forever
+// when it races with the partition consumer's events loop exiting. The events loop exits when
+// the consumer closes itself (closeCh closed), and the state check at the top of the function
+// has already passed, so the request is sent to the buffered eventsCh and then waits on a
+// doneCh that nobody will ever complete.
+// Regression test for https://github.com/apache/pulsar-client-go/issues/1652
+func TestGetLastMessageIDReturnsErrorWhenEventsLoopExited(t *testing.T) {
+	pc := partitionConsumer{
+		eventsCh:          make(chan interface{}, 10), // same buffer size as in newPartitionConsumer
+		closeCh:           make(chan struct{}),
+		connectClosedCh:   make(chan *connectionClosed),
+		options:           &partitionConsumerOpts{},
+		metrics:           newTestMetrics(),
+		log:               log.DefaultNopLogger(),
+		client:            &client{operationTimeout: 30 * time.Second},
+		backoffPolicyFunc: backoff.NewDefaultBackoff,
+	}
+
+	// Run the real events loop and let it exit, as happens when the consumer closes
+	// itself: after that nobody reads eventsCh anymore.
+	loopExited := make(chan struct{})
+	go func() {
+		defer close(loopExited)
+		pc.runEventsLoop()
+	}()
+	close(pc.closeCh)
+	<-loopExited
+
+	// The state check at the top of getLastMessageIDAndMarkDeletePosition passes because
+	// the state is still consumerReady: the state only turns to closing inside
+	// internalClose, which runs on the events loop that has now exited.
+	pc.setConsumerState(consumerReady)
+
+	// The call must return with an error ("closing or closed consumer") instead of
+	// blocking forever on a request that nobody will complete.
+	done := make(chan error, 1)
+	go func() {
+		_, err := pc.getLastMessageIDAndMarkDeletePosition()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		// it must fail right away, not be retried until the operation timeout
+		assert.ErrorContains(t, err, "closing or closed consumer")
+	case <-time.After(5 * time.Second):
+		t.Fatal("getLastMessageIDAndMarkDeletePosition blocked forever after the events loop " +
+			"exited; HasNext and GetLastMessageID hang the same way")
+	}
+}
+
+// TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest verifies that a request the
+// events loop completed is not reported as closed when closeCh is closed right after it. The
+// caller's wait races with the two closes, so a single run may miss a regression: repeat it.
+func TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		pc := partitionConsumer{
+			eventsCh:          make(chan interface{}),
+			closeCh:           make(chan struct{}),
+			options:           &partitionConsumerOpts{},
+			log:               log.DefaultNopLogger(),
+			client:            &client{operationTimeout: 30 * time.Second},
+			backoffPolicyFunc: backoff.NewDefaultBackoff,
+		}
+		pc.setConsumerState(consumerReady)
+
+		go func() {
+			req := (<-pc.eventsCh).(*getLastMsgIDRequest)
+			req.msgID = &trackingMessageID{messageID: &messageID{ledgerID: 1, entryID: 2}}
+			close(req.doneCh)
+			close(pc.closeCh)
+		}()
+
+		res, err := pc.getLastMessageIDAndMarkDeletePosition()
+		if !assert.NoError(t, err, "iteration %d", i) || !assert.NotNil(t, res, "iteration %d", i) {
+			return
+		}
+		assert.Equal(t, int64(2), res.msgID.entryID)
+	}
 }
