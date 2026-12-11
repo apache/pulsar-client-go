@@ -2449,9 +2449,11 @@ func (pc *partitionConsumer) runEventsLoop() {
 
 func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	defer close(req.doneCh)
+	// The events loop returns right after this function, so closeCh must be closed on every path:
+	// requests waiting on closeCh rely on it to learn that the loop has exited.
+	defer close(pc.closeCh)
 	if req.unsubscribed {
 		pc.closeCompressionProviders()
-		close(pc.closeCh)
 		return
 	}
 
@@ -2495,7 +2497,6 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	if pc.nackTracker != nil {
 		pc.nackTracker.Close()
 	}
-	close(pc.closeCh)
 }
 
 func (pc *partitionConsumer) closeCompressionProviders() {

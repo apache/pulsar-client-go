@@ -836,6 +836,29 @@ func TestRequestsFailFastWhenEventsLoopHasExited(t *testing.T) {
 		})
 	}
 
+	// Close() overlapping Unsubscribe(): the consumer is already closed when the events loop handles
+	// a non-unsubscribed closeRequest, which used to leave closeCh open after the loop exited.
+	t.Run("UnsubscribeAfterEarlyClose", func(t *testing.T) {
+		cnx := newSpyConnection()
+		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
+		pc.eventsCh = make(chan interface{}, 10)
+		pc.closeCh = make(chan struct{})
+		pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+		pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+		pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+		pc.setConsumerState(consumerClosed)
+		pc.eventsCh <- &closeRequest{doneCh: make(chan struct{})}
+		pc.runEventsLoop()
+
+		doneCh := make(chan struct{})
+		go func() { pc.closeAndWait(true); close(doneCh) }()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("closeAndWait blocked forever: the events loop exited without closing closeCh")
+		}
+	})
+
 	t.Run("Redeliver", func(t *testing.T) {
 		cnx := newSpyConnection()
 		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
