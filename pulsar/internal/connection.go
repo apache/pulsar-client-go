@@ -367,20 +367,7 @@ func (c *connection) doHandshake() bool {
 	// During the initial handshake, the internal keep alive is not
 	// active yet, so we need to timeout write and read requests
 	c.cnx.SetDeadline(time.Now().Add(c.keepAliveInterval))
-	cmdConnect := &pb.CommandConnect{
-		ProtocolVersion: proto.Int32(PulsarProtocolVersion),
-		ClientVersion:   proto.String(c.getClientVersion()),
-		AuthMethodName:  proto.String(c.auth.Name()),
-		AuthData:        authData,
-		FeatureFlags: &pb.FeatureFlags{
-			SupportsAuthRefresh:         proto.Bool(true),
-			SupportsBrokerEntryMetadata: proto.Bool(true),
-		},
-	}
-
-	if c.IsProxied() {
-		cmdConnect.ProxyToBrokerUrl = proto.String(c.logicalAddr.Host)
-	}
+	cmdConnect := c.connectCommand(authData)
 	c.writeCommand(baseCommand(pb.BaseCommand_CONNECT, cmdConnect))
 	cmd, _, err := c.reader.readSingleCommand()
 	if err != nil {
@@ -409,6 +396,30 @@ func (c *connection) doHandshake() bool {
 	c.setStateReady()
 	close(c.readyCh) // broadcast the readiness of the connection.
 	return true
+}
+
+// connectCommand builds the CONNECT command. On a proxied connection it names the target broker, or
+// sends an empty proxy_to_broker_url for ProxyToAnyBrokerURL so the proxy picks the broker.
+func (c *connection) connectCommand(authData []byte) *pb.CommandConnect {
+	cmdConnect := &pb.CommandConnect{
+		ProtocolVersion: proto.Int32(PulsarProtocolVersion),
+		ClientVersion:   proto.String(c.getClientVersion()),
+		AuthMethodName:  proto.String(c.auth.Name()),
+		AuthData:        authData,
+		FeatureFlags: &pb.FeatureFlags{
+			SupportsAuthRefresh:         proto.Bool(true),
+			SupportsBrokerEntryMetadata: proto.Bool(true),
+		},
+	}
+
+	if c.IsProxied() {
+		if c.logicalAddr.Host == ProxyToAnyBrokerURL.Host {
+			cmdConnect.ProxyToBrokerUrl = proto.String("")
+		} else {
+			cmdConnect.ProxyToBrokerUrl = proto.String(c.logicalAddr.Host)
+		}
+	}
+	return cmdConnect
 }
 
 func (c *connection) getClientVersion() string {
@@ -706,6 +717,9 @@ func (c *connection) receivedCommand(cmd *pb.BaseCommand, headersAndPayload Buff
 
 	case pb.BaseCommand_SCALABLE_TOPIC_ASSIGNMENT_UPDATE:
 		c.handleScalableTopicAssignmentUpdate(cmd)
+
+	case pb.BaseCommand_WATCH_TC_ASSIGNMENTS_UPDATE:
+		c.handleWatchTcAssignmentsUpdate(cmd)
 
 	case pb.BaseCommand_SCALABLE_TOPIC_SUBSCRIBE_RESPONSE:
 		c.handleResponse(cmd.GetScalableTopicSubscribeResponse().GetRequestId(), cmd)

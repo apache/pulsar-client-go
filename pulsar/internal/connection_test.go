@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/auth"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
@@ -577,4 +578,60 @@ func TestReachedEndOfTopicUnknownConsumerDoesNotCloseConnection(t *testing.T) {
 	}, nil)
 
 	assert.False(t, c.closed(), "REACHED_END_OF_TOPIC for an unknown consumer must not close the connection")
+}
+
+func TestConnectionDispatchesTcAssignmentsUpdate(t *testing.T) {
+	c := newTestConnection()
+	dag := &fakeScalableHandler{}
+	tc := &fakeScalableHandler{}
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionDagWatch, 7, dag))
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionTcWatch, 7, tc))
+
+	send := func(id uint64) {
+		c.receivedCommand(&pb.BaseCommand{
+			Type:                     pb.BaseCommand_WATCH_TC_ASSIGNMENTS_UPDATE.Enum(),
+			WatchTcAssignmentsUpdate: &pb.CommandWatchTcAssignmentsUpdate{WatchId: proto.Uint64(id)},
+		}, nil)
+	}
+	send(7)
+	assert.Equal(t, int32(1), tc.commands.Load())
+	assert.Equal(t, int32(0), dag.commands.Load())
+	send(8)
+	assert.Equal(t, int32(1), tc.commands.Load())
+	assert.False(t, c.closed())
+
+	c.UnregisterScalableSession(ScalableSessionTcWatch, 7)
+	send(7)
+	assert.Equal(t, int32(1), tc.commands.Load())
+	assert.Equal(t, int32(0), dag.commands.Load())
+}
+
+func TestConnectCommandProxyTarget(t *testing.T) {
+	proxy := &url.URL{Scheme: "pulsar", Host: "proxy:6650"}
+	broker := &url.URL{Scheme: "pulsar", Host: "broker:6650"}
+	tests := []struct {
+		name     string
+		logical  *url.URL
+		physical *url.URL
+		want     *string
+	}{
+		{"any broker through a proxy", ProxyToAnyBrokerURL, proxy, proto.String("")},
+		{"named broker through a proxy", broker, proxy, proto.String("broker:6650")},
+		{"direct", broker, broker, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestConnection()
+			c.logicalAddr = tt.logical
+			c.physicalAddr = tt.physical
+			c.auth = auth.NewAuthDisabled()
+			got := c.connectCommand(nil).ProxyToBrokerUrl
+			if tt.want == nil {
+				assert.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				assert.Equal(t, *tt.want, *got)
+			}
+		})
+	}
 }

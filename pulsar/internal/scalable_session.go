@@ -19,6 +19,7 @@ package internal
 
 import (
 	"errors"
+	"net/url"
 
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 )
@@ -31,7 +32,14 @@ const (
 	ScalableSessionDagWatch ScalableSessionKind = 1
 	// ScalableSessionAssignment is a stream-consumer assignment session, keyed by consumer_id.
 	ScalableSessionAssignment ScalableSessionKind = 2
+	// ScalableSessionTcWatch is a transaction-coordinator assignments watch session, keyed by watch_id.
+	ScalableSessionTcWatch ScalableSessionKind = 3
 )
+
+// ProxyToAnyBrokerURL is a sentinel logical address. A connection whose logical address is this URL
+// asks the proxy at its physical address to pair it with a broker of the proxy's choice: CONNECT
+// carries an empty proxy_to_broker_url.
+var ProxyToAnyBrokerURL = &url.URL{Scheme: "pulsar", Host: "proxy-to-any-broker.pulsar.invalid:0"}
 
 // ScalableSessionHandler receives commands for a scalable-topic session.
 type ScalableSessionHandler interface {
@@ -113,5 +121,14 @@ func (c *connection) handleScalableTopicAssignmentUpdate(cmd *pb.BaseCommand) {
 		h.HandleScalableCommand(cmd)
 	} else {
 		c.log.WithField("consumerID", id).Debug("Scalable topic assignment update for unknown consumer, ignoring")
+	}
+}
+
+func (c *connection) handleWatchTcAssignmentsUpdate(cmd *pb.BaseCommand) {
+	id := cmd.GetWatchTcAssignmentsUpdate().GetWatchId()
+	if h, ok := c.scalableSession(ScalableSessionTcWatch, id); ok {
+		h.HandleScalableCommand(cmd)
+	} else {
+		c.log.WithField("watchID", id).Debug("TC assignments update for unknown watch, ignoring")
 	}
 }
