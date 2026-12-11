@@ -1800,9 +1800,10 @@ func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
 		dispatcherSeekingControlCh: make(chan struct{}),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
 		dlq:                        dlq,
-		metrics:                    internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("persistent://public/default/test"),
-		decryptor:                  crypto.NewNoopDecryptor(),
-		log:                        log.DefaultNopLogger(),
+		metrics: internal.NewMetricsProvider(4, map[string]string{}, registry).
+			GetLeveledMetrics("persistent://public/default/test"),
+		decryptor: crypto.NewNoopDecryptor(),
+		log:       log.DefaultNopLogger(),
 	}
 	pc._setConn(dummyConnection{})
 	pc.availablePermits = &availablePermits{pc: pc}
