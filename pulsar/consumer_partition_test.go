@@ -1741,3 +1741,88 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
 }
+
+// failingRequestRPCClient fails one command type after a successful subscribe,
+// and answers GET_LAST_MESSAGE_ID with an existing message otherwise.
+type failingRequestRPCClient struct {
+	*grabConnSpyRPCClient
+	failCmd pb.BaseCommand_Type
+	// dropConn reports the connection as closed to the consumer before the
+	// failing request returns, as a connection that drops mid-request does.
+	dropConn bool
+}
+
+func (r *failingRequestRPCClient) NewConsumerID() uint64 { return 1 }
+
+func (r *failingRequestRPCClient) RequestOnCnx(ctx context.Context, cnx internal.Connection, requestID uint64,
+	cmdType pb.BaseCommand_Type, msg proto.Message) (*internal.RPCResult, error) {
+	switch {
+	case cmdType == r.failCmd:
+		if r.dropConn {
+			r.cnx.handler.Load().(*partitionConsumer).ConnectionClosed(cnx, nil)
+		}
+		return nil, fmt.Errorf("injected %v failure", cmdType)
+	case cmdType == pb.BaseCommand_GET_LAST_MESSAGE_ID:
+		return &internal.RPCResult{Response: &pb.BaseCommand{
+			GetLastMessageIdResponse: &pb.CommandGetLastMessageIdResponse{
+				LastMessageId: &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+			},
+		}}, nil
+	case cmdType == pb.BaseCommand_SEEK:
+		return &internal.RPCResult{}, nil
+	}
+	return r.grabConnSpyRPCClient.RequestOnCnx(ctx, cnx, requestID, cmdType, msg)
+}
+
+type roundRobinMockPool struct{ *grabConnMockPool }
+
+func (m *roundRobinMockPool) GenerateRoundRobinIndex() int32 { return 0 }
+
+// TestNewPartitionConsumerReturnsErrorWhenStartInclusiveRequestFails verifies that
+// newPartitionConsumer returns the error, instead of hanging in Close, when
+// GetLastMessageId or the initial seek fails for a consumer that starts inclusive
+// at the latest message, also when the connection drops at the same time.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1636
+func TestNewPartitionConsumerReturnsErrorWhenStartInclusiveRequestFails(t *testing.T) {
+	tests := []struct {
+		name     string
+		failCmd  pb.BaseCommand_Type
+		dropConn bool
+	}{
+		{"GetLastMessageId", pb.BaseCommand_GET_LAST_MESSAGE_ID, false},
+		{"Seek", pb.BaseCommand_SEEK, false},
+		{"GetLastMessageIdOnDroppedConnection", pb.BaseCommand_GET_LAST_MESSAGE_ID, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := newSpyConnection()
+			spy := &grabConnSpyRPCClient{cnx: cnx}
+			c := newGrabConnTestConsumer(cnx, spy).client
+			c.rpcClient = &failingRequestRPCClient{grabConnSpyRPCClient: spy, failCmd: tt.failCmd, dropConn: tt.dropConn}
+			c.cnxPool = &roundRobinMockPool{grabConnMockPool: c.cnxPool.(*grabConnMockPool)}
+			opts := &partitionConsumerOpts{
+				topic:                   "persistent://public/default/test",
+				subscription:            "sub",
+				receiverQueueSize:       10,
+				nackRedeliveryDelay:     time.Second,
+				startMessageID:          &trackingMessageID{messageID: latestMessageID},
+				startMessageIDInclusive: true,
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), nil, newTestMetrics(), false)
+				errCh <- err
+			}()
+
+			select {
+			case err := <-errCh:
+				assert.ErrorContains(t, err, "injected")
+			case <-time.After(5 * time.Second):
+				t.Fatalf("newPartitionConsumer did not return after %v failed", tt.failCmd)
+			}
+			assert.True(t, spy.closeSentOnCnx.Load(), "the subscribed consumer must be closed on the broker")
+			assert.True(t, cnx.handlerRemoved.Load())
+		})
+	}
+}
