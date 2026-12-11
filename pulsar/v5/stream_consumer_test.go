@@ -857,6 +857,101 @@ func TestStreamAckCumulativeWithTxnSharedSegment(t *testing.T) {
 	assert.Equal(t, []pulsar.MessageID{d4}, r.acked(), "only the fourth message was left to acknowledge")
 }
 
+// TestStreamAckCumulativeWithTxnSharedSegmentRetriesFailedAck fails, on a shared segment, the
+// acknowledgment in a transaction of the second of three messages: the message entered no
+// transaction, so it stays unacknowledged, for a later AckCumulativeWithTxn to acknowledge.
+func TestStreamAckCumulativeWithTxnSharedSegmentRetriesFailedAck(t *testing.T) {
+	d1 := pulsar.NewMessageID(11, 1, -1, 0)
+	d2 := pulsar.NewMessageID(11, 2, -1, 0)
+	d3 := pulsar.NewMessageID(11, 3, -1, 0)
+	v4err := errors.New("TransactionConflict")
+	// failSecond makes the second ack of r fail, after calling during, if not nil. The acks of a
+	// shared segment are sent one by one in the order received, on the caller's goroutine.
+	failSecond := func(r *fakeReceiver, during func()) {
+		calls := 0
+		r.setAckHook(func() error {
+			if calls++; calls != 2 {
+				return nil
+			}
+			if during != nil {
+				during()
+			}
+			return v4err
+		})
+	}
+	// txnAckedIDs returns the ids acknowledged in txn on r, in order.
+	txnAckedIDs := func(r *fakeReceiver, txn pulsar.Transaction) []pulsar.MessageID {
+		var ids []pulsar.MessageID
+		for _, a := range r.txnAcked() {
+			if a.txn == txn {
+				ids = append(ids, a.id)
+			}
+		}
+		return ids
+	}
+	// unackedSequence returns the sequence of the unacknowledged message of sc at id, 0 if none.
+	unackedSequence := func(s *StreamConsumer[string], sc *streamSegment, id pulsar.MessageID) uint64 {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return sc.unacked[positionOf(id)].sequence
+	}
+
+	t.Run("retried in another transaction", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, newStreamAssignment(1, sharedSegment(1)), StreamConsumerOptions{})
+		ctx := testContext(t)
+		r := fr.receiver(1)
+		sc := streamSegmentOf(s, 1)
+		streamDeliver(t, s, r, d1)
+		m2 := streamDeliver(t, s, r, d2)
+		m3 := streamDeliver(t, s, r, d3)
+		txn1, txn2 := &fakeV4Transaction{}, &fakeV4Transaction{}
+
+		failSecond(r, nil)
+		err := s.AckCumulativeWithTxn(ctx, m3.ID(), &Transaction{v4: txn1})
+		assert.ErrorIs(t, err, v4err)
+		require.Equal(t, []pulsar.MessageID{d1, d3}, txnAckedIDs(r, txn1), "the ack of message 2 failed")
+		assert.Equal(t, 1, unackedCount(s, sc), "message 2 stays unacknowledged")
+		assert.Equal(t, m2.ID().sequence, unackedSequence(s, sc, d2), "message 2 keeps its place in the order received")
+
+		r.setAckHook(nil)
+		require.NoError(t, s.AckCumulativeWithTxn(ctx, m3.ID(), &Transaction{v4: txn2}))
+		assert.Equal(t, []pulsar.MessageID{d2}, txnAckedIDs(r, txn2), "only message 2 is acknowledged again")
+		assert.Zero(t, unackedCount(s, sc))
+		assert.Empty(t, r.acked(), "no plain ack is sent")
+	})
+	t.Run("redelivered meanwhile", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, newStreamAssignment(1, sharedSegment(1)), StreamConsumerOptions{})
+		ctx := testContext(t)
+		r := fr.receiver(1)
+		sc := streamSegmentOf(s, 1)
+		streamDeliver(t, s, r, d1)
+		streamDeliver(t, s, r, d2)
+		m3 := streamDeliver(t, s, r, d3)
+		txn1, txn2 := &fakeV4Transaction{}, &fakeV4Transaction{}
+
+		// The broker redelivers message 2 while its ack is in flight, before the ack fails.
+		failSecond(r, func() {
+			r.deliver(d2, "d2 again")
+			require.Eventually(t, func() bool { return queuedMessages(s) == 1 }, queueTestWait, time.Millisecond)
+		})
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(ctx, m3.ID(), &Transaction{v4: txn1}), v4err)
+		again, err := s.Receive(ctx)
+		require.NoError(t, err)
+		require.Equal(t, d2, again.ID().v4ID())
+		assert.Equal(t, again.ID().sequence, unackedSequence(s, sc, d2),
+			"the entry of the redelivery is kept, not replaced by the failed one")
+
+		r.setAckHook(nil)
+		require.NoError(t, s.AckCumulativeWithTxn(ctx, m3.ID(), &Transaction{v4: txn2}))
+		assert.Empty(t, txnAckedIDs(r, txn2), "the redelivery of message 2 was received after message 3")
+		require.NoError(t, s.AckCumulativeWithTxn(ctx, again.ID(), &Transaction{v4: txn2}))
+		assert.Equal(t, []pulsar.MessageID{d2}, txnAckedIDs(r, txn2))
+		assert.Zero(t, unackedCount(s, sc))
+	})
+}
+
 func TestStreamAckCumulativeWithTxnResetsAfterRedelivery(t *testing.T) {
 	fr := newFakeReceivers()
 	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1), StreamConsumerOptions{})

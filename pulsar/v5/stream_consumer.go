@@ -216,9 +216,11 @@ type streamAck struct {
 	sc   *streamSegment
 	recv streamReceiver
 	upTo pulsar.MessageID   // on a segment owned alone, the position to acknowledge cumulatively
-	ids  []pulsar.MessageID // on a shared segment, the ids to acknowledge one by one
+	msgs []unackedMessage   // on a shared segment, the messages to acknowledge one by one, in order
 	txn  pulsar.Transaction // the transaction of the acknowledgments, nil for plain ones
 	err  error              // the first failure of the v4 acknowledgments
+	// failed are the messages of msgs whose acknowledgment in txn failed.
+	failed []unackedMessage
 }
 
 // SubscribeStream subscribes a stream consumer to o.Topic and creates the topic if it does not
@@ -598,7 +600,9 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // consumer of the segment reconnects, as when the consumer is closed and subscribed again.
 //
 // A nil txn, or the zero id, fails with ErrInvalidConfiguration. Otherwise AckCumulativeWithTxn
-// fails as AckCumulative does.
+// fails as AckCumulative does, except that on a shared segment a message whose acknowledgment in
+// txn fails stays unacknowledged, since it entered no transaction: a later AckCumulativeWithTxn
+// that covers it acknowledges it again.
 func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	switch {
 	case txn == nil || txn.v4 == nil:
@@ -651,8 +655,11 @@ func (s *StreamConsumer[T]) ackCumulative(ctx context.Context, id MessageID, txn
 		a.sc.inflightAcks--
 		// The failure for a segment detached meanwhile is ignored, as an ack for a segment that is
 		// not attached is skipped.
-		if a.err != nil && err == nil && s.holdsLocked(a.sc) {
-			err = fromV4Error(a.err)
+		if a.err != nil && s.holdsLocked(a.sc) {
+			if err == nil {
+				err = fromV4Error(a.err)
+			}
+			a.unackFailedLocked()
 		}
 		s.checkDrainedLocked(a.sc)
 	}
@@ -687,10 +694,7 @@ func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, s
 			return streamAck{}, false
 		}
 		slices.SortFunc(acked, func(x, y unackedMessage) int { return cmp.Compare(x.sequence, y.sequence) })
-		a.ids = make([]pulsar.MessageID, len(acked))
-		for i, m := range acked {
-			a.ids[i] = m.id
-		}
+		a.msgs = acked
 	} else if txn != nil {
 		// A position at or below the mark is skipped only if the transaction that set the mark is txn,
 		// or has committed: the broker has the position. After one that ended without committing, the
@@ -724,16 +728,32 @@ func (a *streamAck) send() {
 		}
 		return
 	}
-	for _, id := range a.ids {
-		id = batchIndexAckID(segmentAckID(id))
+	for _, m := range a.msgs {
+		id := batchIndexAckID(segmentAckID(m.id))
 		var err error
 		if a.txn != nil {
-			err = a.recv.AckIDWithTxn(id, a.txn)
+			if err = a.recv.AckIDWithTxn(id, a.txn); err != nil {
+				a.failed = append(a.failed, m)
+			}
 		} else {
 			err = a.recv.AckID(id)
 		}
 		if err != nil && a.err == nil {
 			a.err = err
+		}
+	}
+}
+
+// unackFailedLocked puts the messages whose acknowledgment in a transaction failed back among the
+// unacknowledged messages of a.sc, so that a later AckCumulativeWithTxn acknowledges them again:
+// they entered no transaction, so the broker would not redeliver them when it aborts. A message
+// that the broker has delivered again meanwhile keeps the entry of its latest delivery. The caller
+// holds the StreamConsumer's mu, and a.sc is still attached or draining.
+func (a *streamAck) unackFailedLocked() {
+	for _, m := range a.failed {
+		key := positionOf(m.id)
+		if _, ok := a.sc.unacked[key]; !ok {
+			a.sc.unacked[key] = m
 		}
 	}
 }
