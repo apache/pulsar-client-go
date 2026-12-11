@@ -228,10 +228,12 @@
 // by one: those of a queue consumer, and those of the segments that a stream consumer shares with
 // other consumers. The messages that a stream consumer acknowledged cumulatively in the
 // transaction, on a segment that it owns alone, are not redelivered until the consumer of the
-// segment reconnects, and a later cumulative acknowledgment would cover them, without their work
-// ever being committed. So once a transaction in which a StreamConsumer acknowledged ends without
-// committing, as when it aborts or times out, close the StreamConsumer and subscribe again before
-// acknowledging anything else.
+// segment reconnects, and neither are those whose work was in the transaction but whose
+// acknowledgment was not, since a stream consumer redelivers nothing on its own. A later cumulative
+// acknowledgment would cover them, without their work ever being committed. So once a transaction
+// that holds the work of messages that a StreamConsumer delivered ends without committing, as when
+// it aborts or times out, close the StreamConsumer and subscribe again before acknowledging
+// anything else.
 //
 // In the example, q is a QueueConsumer[string] of the input topic, p a Producer[string] of the
 // output topic, and transform stands for the application's own function:

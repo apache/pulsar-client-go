@@ -620,11 +620,12 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 //
 // If txn aborts, the broker redelivers the messages acknowledged in txn on a shared segment. On a
 // segment owned alone, the messages acknowledged cumulatively in txn are not redelivered until the
-// consumer of the segment reconnects, and a later cumulative acknowledgment, plain or in another
-// transaction, would cover them: they would be acknowledged without their work ever being
-// committed. So once a transaction in which AckCumulativeWithTxn acknowledged ends without
-// committing, as when it aborts or times out, close the StreamConsumer and subscribe again before
-// acknowledging anything else.
+// consumer of the segment reconnects, and neither are the messages whose acknowledgment failed or
+// was never made, since the consumer redelivers nothing on its own. A later cumulative
+// acknowledgment, plain or in another transaction, would cover them: they would be acknowledged
+// without their work ever being committed. So once a transaction that holds the work of messages
+// that the consumer delivered ends without committing, as when it aborts or times out, close the
+// StreamConsumer and subscribe again before acknowledging anything else.
 //
 // The arguments are checked first: a nil txn, a Transaction that Client.NewTransaction did not
 // make, or the zero id fails with ErrInvalidConfiguration. Then an ended ctx fails with ctx's
