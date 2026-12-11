@@ -2279,12 +2279,7 @@ func (pc *partitionConsumer) dispatcher() {
 			pc.log.Debug("dispatcher received connection event")
 
 			// the local batch is dropped, so release what was reserved for it in MessageReceived
-			if pc.options.autoReceiverQueueSize {
-				for _, m := range messages {
-					pc.incomingMessages.Dec()
-					pc.client.memLimit.ReleaseMemory(int64(m.size()))
-				}
-			}
+			pc.releaseMessages(messages)
 			messages = nil
 			pc.initializeAvailablePermits(gen)
 
