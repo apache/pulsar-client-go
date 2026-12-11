@@ -2189,3 +2189,136 @@ func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
 	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
 }
+
+// Regression for issue 1619 (matching Java BatchMessageKeyBasedContainer.createOpSendMsgs and
+// broker MessageDeduplication.isDuplicateNormal): a key-based flush with (A, 0), (B, 1), (A, 2)
+// must write B (sequence_id=1, highest_sequence_id=1) before A (sequence_id=2, highest_sequence_id=2)
+// so broker deduplication accepts every fresh message, pending receipts match and advance
+// LastSequenceID() to 2, and a later replay of (A, 2) falls at or below the deduplication cutoff.
+func TestKeyBasedBatchSequenceIDsReceiptsAndDedupCutoff(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.topic = "persistent://public/default/key-based-dedup"
+	setTestBatchBuilder(t, p, KeyBasedBatchBuilder, p.encryptor)
+
+	type outcome struct {
+		id  MessageID
+		err error
+	}
+	results := make(map[string]outcome)
+	sendKeyed := func(key, payload string, seq int64) {
+		sr := prepareSend(t, p, &ProducerMessage{
+			Key:        key,
+			Payload:    []byte(payload),
+			SequenceID: proto.Int64(seq),
+		}, false)
+		sr.callback = func(id MessageID, _ *ProducerMessage, err error) {
+			results[payload] = outcome{id: id, err: err}
+		}
+		p.internalSend(sr)
+	}
+
+	sendKeyed("A", "a-0", 0)
+	sendKeyed("B", "b-1", 1)
+	sendKeyed("A", "a-2", 2)
+	p.internalFlushCurrentBatch()
+
+	require.Len(t, cnx.sends, 2)
+	require.Equal(t, uint64(1), cnx.sends[0].GetSequenceId())
+	require.NotNil(t, cnx.sends[0].HighestSequenceId)
+	require.Equal(t, uint64(1), cnx.sends[0].GetHighestSequenceId())
+	require.Equal(t, int32(1), cnx.sends[0].GetNumMessages())
+
+	require.Equal(t, uint64(2), cnx.sends[1].GetSequenceId())
+	require.NotNil(t, cnx.sends[1].HighestSequenceId)
+	require.Equal(t, uint64(2), cnx.sends[1].GetHighestSequenceId())
+	require.Equal(t, int32(2), cnx.sends[1].GetNumMessages())
+
+	// Simulate broker MessageDeduplication.isDuplicateNormal and receipt echo.
+	dedupCutoff := int64(-1)
+	nextEntryID := uint64(0)
+	ackFrame := func(send *pb.CommandSend) bool {
+		seq := int64(send.GetSequenceId())
+		highest := seq
+		if send.HighestSequenceId != nil && int64(send.GetHighestSequenceId()) > highest {
+			highest = int64(send.GetHighestSequenceId())
+		}
+		var ledgerID, entryID uint64
+		dup := seq <= dedupCutoff
+		if dup {
+			ledgerID = ^uint64(0) // -1
+			entryID = ^uint64(0)  // -1
+		} else {
+			dedupCutoff = highest
+			ledgerID = 1
+			entryID = nextEntryID
+			nextEntryID++
+		}
+		p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+			SequenceId:        proto.Uint64(send.GetSequenceId()),
+			HighestSequenceId: send.HighestSequenceId,
+			MessageId: &pb.MessageIdData{
+				LedgerId: proto.Uint64(ledgerID),
+				EntryId:  proto.Uint64(entryID),
+			},
+		})
+		return dup
+	}
+
+	require.False(t, ackFrame(cnx.sends[0]), "B [1] must not be treated as a duplicate")
+	require.Equal(t, int64(1), p.LastSequenceID())
+	require.False(t, ackFrame(cnx.sends[1]), "A [0, 2] must not be treated as a duplicate")
+	require.Equal(t, int64(2), p.LastSequenceID())
+	require.Zero(t, p.pendingQueue.Size())
+	require.Equal(t, int64(2), dedupCutoff)
+
+	for _, name := range []string{"a-0", "b-1", "a-2"} {
+		out, ok := results[name]
+		require.True(t, ok, "missing callback for %s", name)
+		require.NoError(t, out.err)
+		require.Equal(t, int64(1), out.id.LedgerID(), "%s must be persisted", name)
+	}
+
+	// Replaying (A, 2) must fall at or below the broker's deduplication cutoff (2).
+	sendKeyed("A", "a-2-replay", 2)
+	p.internalFlushCurrentBatch()
+
+	require.Len(t, cnx.sends, 3)
+	require.Equal(t, uint64(2), cnx.sends[2].GetSequenceId())
+	require.NotNil(t, cnx.sends[2].HighestSequenceId)
+	require.Equal(t, uint64(2), cnx.sends[2].GetHighestSequenceId())
+	require.True(t, ackFrame(cnx.sends[2]), "replay of sequence id 2 must be deduplicated")
+	require.Equal(t, int64(2), p.LastSequenceID())
+	require.Zero(t, p.pendingQueue.Size())
+	require.NoError(t, results["a-2-replay"].err)
+	require.Equal(t, int64(-1), results["a-2-replay"].id.LedgerID())
+}
+
+// With key-based batching, mixing automatic sequence ids with an explicit id 100 and then sending
+// an unbatched delayed message must flush sub-batches in increasing highest-id order and assign
+// the delayed message an id above 100 so broker deduplication drops none of them.
+func TestKeyBasedBatchAutomaticSequenceIDAfterExplicitID(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	setTestBatchBuilder(t, p, KeyBasedBatchBuilder, p.encryptor)
+
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Key: "A", Payload: []byte("a-auto")}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Key: "B", Payload: []byte("b-auto")}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{
+		Key:        "A",
+		Payload:    []byte("a-explicit"),
+		SequenceID: proto.Int64(100),
+	}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{
+		Key:          "B",
+		Payload:      []byte("delayed"),
+		DeliverAfter: time.Minute,
+	}, false))
+
+	require.Len(t, cnx.sends, 3)
+	require.Equal(t, uint64(1), cnx.sends[0].GetSequenceId())
+	require.Equal(t, uint64(1), cnx.sends[0].GetHighestSequenceId())
+	require.Equal(t, uint64(100), cnx.sends[1].GetSequenceId())
+	require.Equal(t, uint64(100), cnx.sends[1].GetHighestSequenceId())
+	require.Equal(t, uint64(101), cnx.sends[2].GetSequenceId())
+}

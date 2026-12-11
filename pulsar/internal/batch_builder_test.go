@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal/compression"
+	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
@@ -36,13 +37,29 @@ import (
 // batch frame: [TOTAL_SIZE][CMD_SIZE][CMD][MAGIC][CHECKSUM][METADATA_SIZE][METADATA][PAYLOAD].
 func parseSendFrame(t *testing.T, frame []byte) (*pb.CommandSend, *pb.MessageMetadata) {
 	t.Helper()
+	send, meta, _ := parseSendFrameWithMessages(t, frame)
+	return send, meta
+}
+
+func parseSendFrameWithMessages(t *testing.T, frame []byte) (
+	*pb.CommandSend, *pb.MessageMetadata, []*pb.SingleMessageMetadata,
+) {
+	t.Helper()
 	require.GreaterOrEqual(t, len(frame), 8)
 	cmdSize := binary.BigEndian.Uint32(frame[4:8])
 	var cmd pb.BaseCommand
 	require.NoError(t, proto.Unmarshal(frame[8:8+cmdSize], &cmd))
-	meta, err := NewMessageReaderFromArray(frame[8+cmdSize:]).ReadMessageMetadata()
+	reader := NewMessageReaderFromArray(frame[8+cmdSize:])
+	meta, err := reader.ReadMessageMetadata()
 	require.NoError(t, err)
-	return cmd.GetSend(), meta
+	numMsgs := int(meta.GetNumMessagesInBatch())
+	singles := make([]*pb.SingleMessageMetadata, 0, numMsgs)
+	for i := 0; i < numMsgs; i++ {
+		smm, _, err := reader.ReadMessage()
+		require.NoError(t, err)
+		singles = append(singles, smm)
+	}
+	return cmd.GetSend(), meta, singles
 }
 
 func newTestBatchBuilder(t *testing.T, batchingKeyed bool) BatchBuilder {
@@ -51,12 +68,12 @@ func newTestBatchBuilder(t *testing.T, batchingKeyed bool) BatchBuilder {
 	logger := log.NewLoggerWithLogrus(logrus.StandardLogger())
 	if batchingKeyed {
 		b, err := NewKeyBasedBatchBuilder(1000, 1000, 1000, "test", 1, pb.CompressionType_NONE,
-			compression.Level(0), &bufferPoolImpl{}, metrics, logger, &mockEncryptor{})
+			compression.Level(0), &bufferPoolImpl{}, metrics, logger, crypto.NewNoopEncryptor())
 		require.NoError(t, err)
 		return b
 	}
 	b, err := NewBatchBuilder(1000, 1000, 1000, "test", 1, pb.CompressionType_NONE,
-		compression.Level(0), &bufferPoolImpl{}, metrics, logger, &mockEncryptor{})
+		compression.Level(0), &bufferPoolImpl{}, metrics, logger, crypto.NewNoopEncryptor())
 	require.NoError(t, err)
 	return b
 }
@@ -96,28 +113,103 @@ func TestBatchBuilderFlushSetsHighestSequenceID(t *testing.T) {
 	require.Equal(t, uint64(7), meta.GetHighestSequenceId())
 }
 
-// Key-based sub-batches can interleave sequence ids (a: 1,3; b: 2,4), so advertising a
-// sub-batch's last id as highest_sequence_id could make the broker drop a later-sent
-// sub-batch with lower ids as a duplicate. They must not set highest_sequence_id.
-func TestKeyBasedBatchFlushDoesNotSetHighestSequenceID(t *testing.T) {
+// Regression for issue 1619 (matching Java BatchMessageKeyBasedContainer.createOpSendMsgs and
+// BatchMessageContainerImpl.createOpSendMsg): each key-based sub-batch uses its last message's
+// sequence id as both sequence_id and highest_sequence_id on CommandSend and MessageMetadata,
+// reports that same id on FlushBatch.SequenceID, and is sorted in increasing order of that id
+// while keeping each inner message's own sequence id intact. Unlike Java's 1-message shortcut
+// (which omits highest_sequence_id), Go always serializes sub-batches as batch frames and sets
+// highest_sequence_id on 1-message sub-batches as well.
+func TestKeyBasedBatchFlushUsesHighestSequenceIDAndOrder(t *testing.T) {
+	type inputMsg struct {
+		key string
+		seq uint64
+	}
+	type expectedBatch struct {
+		key       string
+		outerSeq  uint64
+		innerSeqs []uint64
+	}
+
+	cases := []struct {
+		name     string
+		inputs   []inputMsg
+		expected []expectedBatch
+	}{
+		{
+			name: "interleaved single and multi (issue 1619)",
+			inputs: []inputMsg{
+				{key: "A", seq: 0},
+				{key: "B", seq: 1},
+				{key: "A", seq: 2},
+			},
+			expected: []expectedBatch{
+				{key: "B", outerSeq: 1, innerSeqs: []uint64{1}},
+				{key: "A", outerSeq: 2, innerSeqs: []uint64{0, 2}},
+			},
+		},
+		{
+			name: "interleaved multi-message sub-batches",
+			inputs: []inputMsg{
+				{key: "A", seq: 0},
+				{key: "B", seq: 1},
+				{key: "B", seq: 2},
+				{key: "A", seq: 3},
+				{key: "A", seq: 4},
+			},
+			expected: []expectedBatch{
+				{key: "B", outerSeq: 2, innerSeqs: []uint64{1, 2}},
+				{key: "A", outerSeq: 4, innerSeqs: []uint64{0, 3, 4}},
+			},
+		},
+		{
+			name: "distant sequence ids above int32 max",
+			inputs: []inputMsg{
+				{key: "A", seq: 0},
+				{key: "B", seq: 1},
+				{key: "B", seq: (1 << 31) + 1},
+				{key: "A", seq: (1 << 32) + 5},
+			},
+			expected: []expectedBatch{
+				{key: "B", outerSeq: (1 << 31) + 1, innerSeqs: []uint64{1, (1 << 31) + 1}},
+				{key: "A", outerSeq: (1 << 32) + 5, innerSeqs: []uint64{0, (1 << 32) + 5}},
+			},
+		},
+	}
+
 	b := newTestBatchBuilder(t, true)
 	defer b.Close()
 
-	addWithSequenceID(b, 1, "a")
-	addWithSequenceID(b, 2, "b")
-	addWithSequenceID(b, 3, "a")
-	addWithSequenceID(b, 4, "b")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, msg := range tc.inputs {
+				addWithSequenceID(b, msg.seq, msg.key)
+			}
 
-	batches := b.FlushBatches()
-	require.Len(t, batches, 2)
-	for i, fb := range batches {
-		first := uint64(i + 1)
-		require.NoError(t, fb.Error)
-		require.Equal(t, first, fb.SequenceID)
-		send, meta := parseSendFrame(t, fb.BatchData.ReadableSlice())
-		require.Equal(t, first, send.GetSequenceId())
-		require.Nil(t, send.HighestSequenceId)
-		require.Equal(t, first, meta.GetSequenceId())
-		require.Nil(t, meta.HighestSequenceId)
+			batches := b.FlushBatches()
+			require.Len(t, batches, len(tc.expected))
+			for i, want := range tc.expected {
+				fb := batches[i]
+				require.NoError(t, fb.Error)
+				require.Equal(t, want.outerSeq, fb.SequenceID)
+
+				send, meta, singles := parseSendFrameWithMessages(t, fb.BatchData.ReadableSlice())
+				require.Equal(t, want.outerSeq, send.GetSequenceId())
+				require.NotNil(t, send.HighestSequenceId)
+				require.Equal(t, want.outerSeq, send.GetHighestSequenceId())
+				require.Equal(t, int32(len(want.innerSeqs)), send.GetNumMessages())
+
+				require.Equal(t, want.outerSeq, meta.GetSequenceId())
+				require.NotNil(t, meta.HighestSequenceId)
+				require.Equal(t, want.outerSeq, meta.GetHighestSequenceId())
+				require.Equal(t, int32(len(want.innerSeqs)), meta.GetNumMessagesInBatch())
+
+				require.Len(t, singles, len(want.innerSeqs))
+				for j, wantSeq := range want.innerSeqs {
+					require.Equal(t, []byte(want.key), singles[j].GetOrderingKey())
+					require.Equal(t, wantSeq, singles[j].GetSequenceId())
+				}
+			}
+		})
 	}
 }
