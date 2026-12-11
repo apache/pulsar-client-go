@@ -1428,7 +1428,6 @@ func (p *partitionProducer) internalFlushCurrentBatches() {
 
 			if errors.Is(b.Error, internal.ErrExceedMaxMessageSize) {
 				p.log.WithError(ErrMessageTooLarge).Errorf("internal err: %s", b.Error)
-				return
 			}
 
 			continue
