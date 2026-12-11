@@ -1576,6 +1576,20 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	pc.metrics.MessagesReceived.Add(float64(numMsgs))
 	pc.metrics.PrefetchedMessages.Add(float64(numMsgs))
 
+	// discardBatch drops the whole batch, releasing what was charged for the
+	// messages already read from it.
+	discardBatch := func() {
+		if pc.options.autoReceiverQueueSize && len(messages) > 0 {
+			var size int64
+			for _, m := range messages {
+				size += int64(m.size())
+			}
+			pc.client.memLimit.ReleaseMemory(size)
+			pc.incomingMessages.Sub(int32(len(messages)))
+		}
+		pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_BatchDeSerializeError)
+	}
+
 	var skippedMessages int32
 	for i := 0; i < numMsgs; i++ {
 		smm, payload, err := reader.ReadMessage()
@@ -1591,11 +1605,11 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				// intent unambiguous.
 				err = nil //nolint:ineffassign
 			} else {
-				pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_BatchDeSerializeError)
+				discardBatch()
 				return err
 			}
 		} else if payload == nil && !isNullValue {
-			pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_BatchDeSerializeError)
+			discardBatch()
 			return err
 		}
 		if isNullValue {
