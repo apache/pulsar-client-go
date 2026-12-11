@@ -221,6 +221,9 @@ type streamAck struct {
 	err  error              // the first failure of the v4 acknowledgments
 	// failed are the messages of msgs whose acknowledgment in txn failed.
 	failed []unackedMessage
+	// prevTxnAcked and prevTxnAckedBy are, for upTo in txn, the mark of sc before upTo replaced it.
+	prevTxnAcked   pulsar.MessageID
+	prevTxnAckedBy pulsar.Transaction
 }
 
 // SubscribeStream subscribes a stream consumer to o.Topic and creates the topic if it does not
@@ -600,9 +603,9 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // consumer of the segment reconnects, as when the consumer is closed and subscribed again.
 //
 // A nil txn, or the zero id, fails with ErrInvalidConfiguration. Otherwise AckCumulativeWithTxn
-// fails as AckCumulative does, except that on a shared segment a message whose acknowledgment in
-// txn fails stays unacknowledged, since it entered no transaction: a later AckCumulativeWithTxn
-// that covers it acknowledges it again.
+// fails as AckCumulative does, except that an acknowledgment in txn that fails does not count as
+// made: a later AckCumulativeWithTxn that covers its messages sends it again. On a shared segment,
+// the messages stay unacknowledged, since they entered no transaction.
 func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	switch {
 	case txn == nil || txn.v4 == nil:
@@ -659,7 +662,7 @@ func (s *StreamConsumer[T]) ackCumulative(ctx context.Context, id MessageID, txn
 			if err == nil {
 				err = fromV4Error(a.err)
 			}
-			a.unackFailedLocked()
+			a.undoFailedLocked()
 		}
 		s.checkDrainedLocked(a.sc)
 	}
@@ -705,6 +708,7 @@ func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, s
 			(sc.txnAckedBy == txn || sc.txnAckedBy.GetState() == pulsar.TxnCommitted) {
 			return streamAck{}, false
 		}
+		a.prevTxnAcked, a.prevTxnAckedBy = sc.txnAcked, sc.txnAckedBy
 		sc.txnAcked, sc.txnAckedBy, a.upTo = pos, txn, pos
 	} else {
 		if compareV4(pos, sc.acked) <= 0 { // a nil acked sorts before every position
@@ -744,12 +748,24 @@ func (a *streamAck) send() {
 	}
 }
 
-// unackFailedLocked puts the messages whose acknowledgment in a transaction failed back among the
-// unacknowledged messages of a.sc, so that a later AckCumulativeWithTxn acknowledges them again:
-// they entered no transaction, so the broker would not redeliver them when it aborts. A message
-// that the broker has delivered again meanwhile keeps the entry of its latest delivery. The caller
-// holds the StreamConsumer's mu, and a.sc is still attached or draining.
-func (a *streamAck) unackFailedLocked() {
+// undoFailedLocked undoes what ackLocked recorded for the acknowledgments in a transaction that
+// failed, so that a later AckCumulativeWithTxn sends them again; a failed plain acknowledgment
+// stays recorded. On a segment owned alone, the mark of a.sc goes back to what it was, unless
+// another call has moved it meanwhile. On a shared segment, the messages whose acknowledgment
+// failed go back among the unacknowledged messages of a.sc: they entered no transaction, so the
+// broker would not redeliver them when it aborts. A message that the broker has delivered again
+// meanwhile keeps the entry of its latest delivery. The caller holds the StreamConsumer's mu, and
+// a.sc is still attached or draining.
+func (a *streamAck) undoFailedLocked() {
+	if a.txn == nil {
+		return
+	}
+	if a.upTo != nil {
+		if a.sc.txnAckedBy == a.txn && compareV4(a.sc.txnAcked, a.upTo) == 0 {
+			a.sc.txnAcked, a.sc.txnAckedBy = a.prevTxnAcked, a.prevTxnAckedBy
+		}
+		return
+	}
 	for _, m := range a.failed {
 		key := positionOf(m.id)
 		if _, ok := a.sc.unacked[key]; !ok {

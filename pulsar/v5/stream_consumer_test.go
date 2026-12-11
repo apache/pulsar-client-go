@@ -952,6 +952,90 @@ func TestStreamAckCumulativeWithTxnSharedSegmentRetriesFailedAck(t *testing.T) {
 	})
 }
 
+// TestStreamAckCumulativeWithTxnOwnedSegmentRetriesFailedAck fails, on a segment owned alone, a
+// cumulative acknowledgment in a transaction that stays open, as when v4 fails it before
+// registering it with the transaction: it does not count as made, so a retry in the same
+// transaction sends it again, unless another call has moved the mark meanwhile.
+func TestStreamAckCumulativeWithTxnOwnedSegmentRetriesFailedAck(t *testing.T) {
+	d1 := pulsar.NewMessageID(11, 1, -1, 0)
+	d2 := pulsar.NewMessageID(11, 2, -1, 0)
+	d3 := pulsar.NewMessageID(11, 3, -1, 0)
+	v4err := errors.New("consumer state is closed")
+	// txnMark returns the mark of sc, a segment of s owned alone, and the transaction that set it.
+	txnMark := func(s *StreamConsumer[string], sc *streamSegment) (pulsar.MessageID, pulsar.Transaction) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return sc.txnAcked, sc.txnAckedBy
+	}
+	// ackedIDs returns the ids acknowledged cumulatively in a transaction on r, in order.
+	ackedIDs := func(r *fakeReceiver) []pulsar.MessageID {
+		acks := r.cumulativeTxnAcked()
+		ids := make([]pulsar.MessageID, 0, len(acks))
+		for _, a := range acks {
+			ids = append(ids, a.id)
+		}
+		return ids
+	}
+
+	t.Run("retried in the same transaction", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1), StreamConsumerOptions{})
+		ctx := testContext(t)
+		r := fr.receiver(1)
+		sc := streamSegmentOf(s, 1)
+		m1 := streamDeliver(t, s, r, d1)
+		m2 := streamDeliver(t, s, r, d2)
+		txn1 := &fakeV4Transaction{}
+		require.NoError(t, s.AckCumulativeWithTxn(ctx, m1.ID(), &Transaction{v4: txn1}))
+
+		r.setAckHook(func() error { return v4err })
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(ctx, m2.ID(), &Transaction{v4: txn1}), v4err)
+		require.Equal(t, pulsar.TxnOpen, txn1.GetState(), "the transaction stays open")
+		mark, by := txnMark(s, sc)
+		assert.Equal(t, d1, mark, "the mark is back where it was before the failed acknowledgment")
+		assert.Same(t, txn1, by)
+
+		r.setAckHook(nil)
+		require.NoError(t, s.AckCumulativeWithTxn(ctx, m2.ID(), &Transaction{v4: txn1}))
+		assert.Equal(t, []pulsar.MessageID{d1, d2}, ackedIDs(r), "the retry sends the acknowledgment again")
+		mark, by = txnMark(s, sc)
+		assert.Equal(t, d2, mark)
+		assert.Same(t, txn1, by)
+	})
+	t.Run("mark moved meanwhile", func(t *testing.T) {
+		fr := newFakeReceivers()
+		s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1), StreamConsumerOptions{})
+		ctx := testContext(t)
+		r := fr.receiver(1)
+		sc := streamSegmentOf(s, 1)
+		streamDeliver(t, s, r, d1)
+		m2 := streamDeliver(t, s, r, d2)
+		m3 := streamDeliver(t, s, r, d3)
+		txn1 := &fakeV4Transaction{}
+
+		// While the acknowledgment of message 2 is in flight, another call acknowledges message 3,
+		// which succeeds; then the acknowledgment of message 2 fails. The hook runs on the caller's
+		// goroutine, without the consumer's lock.
+		calls := 0
+		r.setAckHook(func() error {
+			if calls++; calls == 1 {
+				require.NoError(t, s.AckCumulativeWithTxn(ctx, m3.ID(), &Transaction{v4: txn1}))
+				return v4err
+			}
+			return nil
+		})
+		assert.ErrorIs(t, s.AckCumulativeWithTxn(ctx, m2.ID(), &Transaction{v4: txn1}), v4err)
+		require.Equal(t, 2, calls)
+		mark, by := txnMark(s, sc)
+		assert.Equal(t, d3, mark, "the mark that the other call moved is kept")
+		assert.Same(t, txn1, by)
+
+		r.setAckHook(nil)
+		require.NoError(t, s.AckCumulativeWithTxn(ctx, m2.ID(), &Transaction{v4: txn1}))
+		assert.Equal(t, []pulsar.MessageID{d3}, ackedIDs(r), "message 2 is covered by the acknowledgment of message 3")
+	})
+}
+
 func TestStreamAckCumulativeWithTxnResetsAfterRedelivery(t *testing.T) {
 	fr := newFakeReceivers()
 	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1), StreamConsumerOptions{})
