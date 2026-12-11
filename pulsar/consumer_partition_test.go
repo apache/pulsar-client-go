@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
@@ -199,6 +200,58 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 	for _, m := range messages {
 		memLimit.ReleaseMemory(int64(m.size()))
 	}
+	assert.Zero(t, memLimit.CurrentUsage())
+}
+
+// failingDecryptor is a Decryptor that always fails, simulating an undecryptable message.
+type failingDecryptor struct{}
+
+func (f *failingDecryptor) Decrypt(_ []byte, _ *pb.MessageIdData,
+	_ *pb.MessageMetadata) ([]byte, error) {
+	return nil, fmt.Errorf("decryption failed")
+}
+
+// TestUndecryptedMessageReservesMemory verifies that, with the auto-scaled receiver queue and
+// ConsumerCryptoFailureActionConsume, an undecryptable message reserves its size from the client
+// memory limit before it is queued, like the batch path does, so that the dispatcher's release
+// does not release bytes that were never reserved and drive the shared usage below zero.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1641
+func TestUndecryptedMessageReservesMemory(t *testing.T) {
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc := partitionConsumer{
+		client:               &client{memLimit: memLimit},
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 1),
+		compressionProviders: sync.Map{},
+		options: &partitionConsumerOpts{
+			autoReceiverQueueSize: true,
+			receiverQueueSize:     1000,
+			decryption: &MessageDecryptionInfo{
+				ConsumerCryptoFailureAction: pulsarcrypto.ConsumerCryptoFailureActionConsume,
+			},
+		},
+		metrics:   newTestMetrics(),
+		decryptor: &failingDecryptor{},
+		log:       log.DefaultNopLogger(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: &pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	if err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawCompatSingleMessage)); err != nil {
+		t.Fatal(err)
+	}
+	messages := <-pc.queueCh
+	assert.Len(t, messages, 1)
+	reserved := int64(messages[0].size())
+	assert.Positive(t, reserved)
+
+	// the message must be reserved from the memory limit before being queued
+	assert.Equal(t, reserved, memLimit.CurrentUsage())
+
+	// the dispatcher releases the size of each message it hands to the application
+	memLimit.ReleaseMemory(reserved)
 	assert.Zero(t, memLimit.CurrentUsage())
 }
 
