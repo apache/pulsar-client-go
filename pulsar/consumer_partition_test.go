@@ -2068,3 +2068,73 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
 }
+
+// ackRecordingRPCClient records the CommandAck that it is asked to send.
+type ackRecordingRPCClient struct {
+	stubRPCClient
+	acks []*pb.CommandAck
+}
+
+func (r *ackRecordingRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64,
+	_ pb.BaseCommand_Type, message proto.Message) (*internal.RPCResult, error) {
+	r.acks = append(r.acks, message.(*pb.CommandAck))
+	return &internal.RPCResult{}, nil
+}
+
+func newCumulativeTxnAckHarness(subType SubscriptionType) (*partitionConsumer, *ackRecordingRPCClient, *transaction) {
+	rpc := &ackRecordingRPCClient{}
+	var iconn internal.Connection = &closeRecordingConnection{}
+	pc := &partitionConsumer{
+		client:   &client{rpcClient: rpc},
+		log:      log.DefaultNopLogger(),
+		options:  &partitionConsumerOpts{topic: "t", subscription: "s", subscriptionType: subType},
+		metrics:  newTestMetrics(),
+		eventsCh: make(chan interface{}, 1),
+	}
+	pc.conn.Store(&iconn)
+	go func() {
+		for ev := range pc.eventsCh {
+			pc.internalAckWithTxn(ev.(*ackWithTxnRequest))
+		}
+	}()
+
+	txn := &transaction{
+		txnID: TxnID{MostSigBits: 3, LeastSigBits: 4},
+		registerAckSubscriptions: map[subscription]bool{
+			{topic: "t", subscription: "s"}: true,
+		},
+		opsFlow:   make(chan bool, 1),
+		opTimeout: time.Second,
+	}
+	txn.state.Store(int32(TxnOpen))
+	txn.opsFlow <- true
+	return pc, rpc, txn
+}
+
+func TestAckIDCumulativeWithTxnSendsCumulativeAck(t *testing.T) {
+	pc, rpc, txn := newCumulativeTxnAckHarness(Failover)
+	defer close(pc.eventsCh)
+
+	require.NoError(t, pc.ackIDCumulativeWithTxn(newTrackingMessageID(5, 6, 0, 0, 0, nil), txn))
+
+	require.Len(t, rpc.acks, 1)
+	ack := rpc.acks[0]
+	assert.Equal(t, pb.CommandAck_Cumulative, ack.GetAckType())
+	assert.Equal(t, uint64(3), ack.GetTxnidMostBits())
+	assert.Equal(t, uint64(4), ack.GetTxnidLeastBits())
+	require.Len(t, ack.GetMessageId(), 1)
+	assert.Equal(t, uint64(5), ack.GetMessageId()[0].GetLedgerId())
+	assert.Equal(t, uint64(6), ack.GetMessageId()[0].GetEntryId())
+	assert.True(t, ack.RequestId != nil)
+	assert.Zero(t, txn.opsCount.Load())
+}
+
+func TestAckIDCumulativeWithTxnRejectsSharedSubscriptions(t *testing.T) {
+	for _, subType := range []SubscriptionType{Shared, KeyShared} {
+		pc, rpc, txn := newCumulativeTxnAckHarness(subType)
+		err := pc.ackIDCumulativeWithTxn(newTrackingMessageID(5, 6, 0, 0, 0, nil), txn)
+		assert.ErrorIs(t, err, ErrInvalidAck)
+		assert.Empty(t, rpc.acks)
+		close(pc.eventsCh)
+	}
+}

@@ -72,7 +72,7 @@ func TestTxn_TCClient(t *testing.T) {
 	stats2, err := transactionStats(id2)
 	assert.NoError(t, err)
 	assert.Equal(t, "OPEN", stats2["status"])
-	err = tc.endTxn(id2, pb.TxnAction_COMMIT)
+	err = tc.endTxn(context.Background(), id2, pb.TxnAction_COMMIT)
 	assert.NoError(t, err)
 	stats2, err = transactionStats(id2)
 	//The transaction will be removed from txnMeta. Therefore, it is expected that stats2 is zero

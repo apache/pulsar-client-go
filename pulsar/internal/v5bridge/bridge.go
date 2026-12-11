@@ -85,6 +85,23 @@ type SegmentConsumerOptions struct {
 	EntryBucketDispatch bool
 }
 
+// TxnCoordinator is the coordinator of a transaction made by NewTransaction.
+type TxnCoordinator interface {
+	AddPublishPartitionToTxn(mostSigBits, leastSigBits uint64, partitions []string) error
+	AddSubscriptionToTxn(mostSigBits, leastSigBits uint64, topic, subscription string) error
+	EndTxn(ctx context.Context, mostSigBits, leastSigBits uint64, action pb.TxnAction) error
+}
+
+// TxnServerError is a coordinator's ServerError answer. Error() is "<Code>: <Message>".
+type TxnServerError struct {
+	Code    pb.ServerError
+	Message string
+}
+
+func (e *TxnServerError) Error() string {
+	return e.Code.String() + ": " + e.Message
+}
+
 // ErrReaderClosed is wrapped by the failure of HasNextOrErr on a reader that is closed.
 var ErrReaderClosed = errors.New("the reader is closed")
 
@@ -114,4 +131,10 @@ var (
 	// acknowledges only that message instead of the whole batch. It reports false for any other
 	// id, which needs no change.
 	BatchIndexAckID func(id any) (any, bool)
+	// NewTransaction returns a pulsar.Transaction with id (mostSigBits, leastSigBits) that runs on coordinator.
+	NewTransaction func(client any, coordinator TxnCoordinator, mostSigBits, leastSigBits uint64,
+		timeout time.Duration) (any, error)
+	// AckIDWithTxn acknowledges id in txn, a transaction made by NewTransaction, on consumer, a consumer
+	// made by SubscribeSegment. With cumulative, the ack covers every message up to id.
+	AckIDWithTxn func(consumer any, id any, txn any, cumulative bool) error
 )

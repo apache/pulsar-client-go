@@ -38,7 +38,7 @@ type transaction struct {
 	mu                       sync.Mutex
 	txnID                    TxnID
 	state                    atomic.Int32
-	tcClient                 *transactionCoordinatorClient
+	tcClient                 txnCoordinator
 	registerPartitions       map[string]bool
 	registerAckSubscriptions map[subscription]bool
 	// opsFlow It has two effects:
@@ -61,14 +61,27 @@ type transaction struct {
 	log       log.Logger
 }
 
+// txnCoordinator is what a transaction needs of its coordinator.
+type txnCoordinator interface {
+	addPublishPartitionToTxn(id *TxnID, partitions []string) error
+	addSubscriptionToTxn(id *TxnID, topic string, subscription string) error
+	endTxn(ctx context.Context, id *TxnID, action pb.TxnAction) error
+}
+
 func newTransaction(id TxnID, tcClient *transactionCoordinatorClient, timeout time.Duration) *transaction {
+	return newTransactionWith(id, tcClient, tcClient.client.operationTimeout, tcClient.log, timeout)
+}
+
+// newTransactionWith makes a transaction that runs on tc.
+func newTransactionWith(id TxnID, tc txnCoordinator, opTimeout time.Duration, logger log.Logger,
+	timeout time.Duration) *transaction {
 	transaction := &transaction{
 		txnID:                    id,
 		registerPartitions:       make(map[string]bool),
 		registerAckSubscriptions: make(map[subscription]bool),
 		opsFlow:                  make(chan bool, 1),
-		opTimeout:                tcClient.client.operationTimeout,
-		tcClient:                 tcClient,
+		opTimeout:                opTimeout,
+		tcClient:                 tc,
 	}
 	transaction.state.Store(int32(TxnOpen))
 	// This means there are not pending requests with this transaction. The transaction can be committed or aborted.
@@ -78,7 +91,7 @@ func newTransaction(id TxnID, tcClient *transactionCoordinatorClient, timeout ti
 		<-time.After(timeout)
 		transaction.state.CompareAndSwap(int32(TxnOpen), int32(TxnTimeout))
 	}()
-	transaction.log = tcClient.log.SubLogger(log.Fields{})
+	transaction.log = logger.SubLogger(log.Fields{})
 	return transaction
 }
 
@@ -103,7 +116,7 @@ func (txn *transaction) Commit(ctx context.Context) error {
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
 	// Send commit transaction command to transaction coordinator
-	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_COMMIT)
+	err := txn.tcClient.endTxn(ctx, &txn.txnID, pb.TxnAction_COMMIT)
 	if err == nil {
 		txn.state.Store(int32(TxnCommitted))
 	} else {
@@ -134,7 +147,7 @@ func (txn *transaction) Abort(ctx context.Context) error {
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
 	// Send abort transaction command to transaction coordinator
-	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_ABORT)
+	err := txn.tcClient.endTxn(ctx, &txn.txnID, pb.TxnAction_ABORT)
 	if err == nil {
 		txn.state.Store(int32(TxnAborted))
 	} else {

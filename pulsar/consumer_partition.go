@@ -809,10 +809,14 @@ func (pc *partitionConsumer) internalAckWithTxn(req *ackWithTxnRequest) {
 
 	reqID := pc.client.rpcClient.NewRequestID()
 	txnID := req.Transaction.GetTxnID()
+	ackType := pb.CommandAck_Individual.Enum()
+	if req.ackType == cumulativeAck {
+		ackType = pb.CommandAck_Cumulative.Enum()
+	}
 	cmdAck := &pb.CommandAck{
 		ConsumerId:     proto.Uint64(pc.consumerID),
 		MessageId:      messageIDs,
-		AckType:        pb.CommandAck_Individual.Enum(),
+		AckType:        ackType,
 		TxnidMostBits:  proto.Uint64(txnID.MostSigBits),
 		TxnidLeastBits: proto.Uint64(txnID.LeastSigBits),
 	}
@@ -1108,6 +1112,61 @@ func (pc *partitionConsumer) isAllowAckCumulative() bool {
 	return pc.options.subscriptionType != Shared && pc.options.subscriptionType != KeyShared
 }
 
+// cumulativeAckTarget returns the id to acknowledge cumulatively for id, or false while the rest of a
+// batch is awaited.
+func (pc *partitionConsumer) cumulativeAckTarget(id *trackingMessageID) (*trackingMessageID, bool) {
+	if id.ackCumulative() || pc.options.enableBatchIndexAck {
+		return id, true
+	}
+	if !id.tracker.hasPrevBatchAcked() {
+		// get previous batch message id
+		prev := id.prev()
+		id.tracker.setPrevBatchAcked()
+		return prev, true
+	}
+	return nil, false
+}
+
+// ackIDCumulativeWithTxn acknowledges every message up to msgID in txn and waits for the broker.
+func (pc *partitionConsumer) ackIDCumulativeWithTxn(msgID MessageID, txn *transaction) error {
+	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
+		pc.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
+		return errors.New("consumer state is closed")
+	}
+	if !pc.isAllowAckCumulative() {
+		return errors.Wrap(ErrInvalidAck, "cumulative ack is not allowed for the Shared/KeyShared subscription type")
+	}
+	// chunk message id will be converted to tracking message id
+	trackingID := toTrackingMessageID(msgID)
+	if trackingID == nil {
+		return errors.New("failed to convert trackingMessageID")
+	}
+	msgIDToAck, ok := pc.cumulativeAckTarget(trackingID)
+	if !ok {
+		// waiting for all the msgs are acked in this batch
+		return nil
+	}
+
+	pc.metrics.AcksCounter.Inc()
+	pc.observeProcessingTime(msgID)
+
+	ackReq := &ackWithTxnRequest{
+		Transaction: txn,
+		doneCh:      make(chan struct{}),
+		ackType:     cumulativeAck,
+		msgID:       *msgIDToAck,
+	}
+	pc.eventsCh <- ackReq
+	<-ackReq.doneCh
+
+	pc.options.interceptors.OnAcknowledge(pc.parentConsumer, msgID)
+
+	if cmid, ok := msgID.(*chunkMessageID); ok {
+		pc.unAckChunksTracker.remove(cmid)
+	}
+	return ackReq.err
+}
+
 func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withResponse bool) error {
 	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
 		pc.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
@@ -1124,14 +1183,8 @@ func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withRespon
 		return errors.New("failed to convert trackingMessageID")
 	}
 
-	var msgIDToAck *trackingMessageID
-	if trackingID.ackCumulative() || pc.options.enableBatchIndexAck {
-		msgIDToAck = trackingID
-	} else if !trackingID.tracker.hasPrevBatchAcked() {
-		// get previous batch message id
-		msgIDToAck = trackingID.prev()
-		trackingID.tracker.setPrevBatchAcked()
-	} else {
+	msgIDToAck, ok := pc.cumulativeAckTarget(trackingID)
+	if !ok {
 		// waiting for all the msgs are acked in this batch
 		return nil
 	}

@@ -421,7 +421,7 @@ func (tc *transactionCoordinatorClient) addSubscriptionToTxn(id *TxnID, topic st
 }
 
 // endTxn commit or abort the transactionImpl.
-func (tc *transactionCoordinatorClient) endTxn(id *TxnID, action pb.TxnAction) error {
+func (tc *transactionCoordinatorClient) endTxn(_ context.Context, id *TxnID, action pb.TxnAction) error {
 	if err := tc.canSendRequest(); err != nil {
 		return err
 	}
