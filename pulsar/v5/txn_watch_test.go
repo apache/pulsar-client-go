@@ -323,3 +323,32 @@ func TestTCWatchCloseSendsClose(t *testing.T) {
 		t.Fatal("done not closed after close returned")
 	}
 }
+
+func TestTCWatchRejectsHTTPServiceURL(t *testing.T) {
+	h := &tcWatchHarness{lookup: &fakeLookup{}, pool: &fakePool{features: tcCapable}}
+	h.w = newTCWatch(txnDeps{
+		pool:        h.pool,
+		rpc:         &fakeRPC{},
+		lookup:      h.lookup,
+		serviceHost: func() (*url.URL, error) { return &url.URL{Scheme: "http", Host: "service:8080"}, nil },
+		logger:      log.DefaultNopLogger(),
+	}, h.onTargets, h.onFailure)
+	t.Cleanup(h.w.close)
+	err := h.awaitFailure(t)
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+	assert.Contains(t, err.Error(), "TC assignment watches require a pulsar:// service URL")
+	<-h.w.done
+	assert.Equal(t, 0, h.pool.getConnectionCalls())
+}
+
+func TestTxnDepsFrom(t *testing.T) {
+	c, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650", ListenerName: "internal"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	d := txnDepsFrom(c)
+	assert.Equal(t, "internal", d.listenerName)
+	assert.False(t, d.tls)
+	host, err := d.serviceHost()
+	require.NoError(t, err)
+	assert.Equal(t, "localhost:6650", host.Host)
+}

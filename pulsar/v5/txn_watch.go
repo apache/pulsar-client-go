@@ -204,6 +204,9 @@ func (w *tcWatch) connect() (internal.Connection, error) {
 	if err != nil {
 		return nil, fromV4Error(err)
 	}
+	if host.Scheme != "pulsar" && host.Scheme != "pulsar+ssl" {
+		return nil, newError(CategoryInvalidConfiguration, "TC assignment watches require a pulsar:// service URL", nil)
+	}
 	pool := w.deps.pool
 	key := pool.GenerateRoundRobinIndex()
 	probe, err := pool.GetConnection(host, host, key)
@@ -229,7 +232,7 @@ func (w *tcWatch) connect() (internal.Connection, error) {
 // attach registers a new session on the dialed connection and sends the watch request.
 func (w *tcWatch) attach(r tcDialResult) {
 	if r.err != nil {
-		w.retryOrFail(r.err, errors.Is(r.err, ErrNotSupported))
+		w.retryOrFail(r.err, errors.Is(r.err, ErrNotSupported) || errors.Is(r.err, ErrInvalidConfiguration))
 		return
 	}
 	gen := w.gen + 1
