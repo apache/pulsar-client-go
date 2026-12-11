@@ -427,16 +427,65 @@ func TestTransactionAtomicAcrossSplit(t *testing.T) {
 	case errors.Is(err, ErrTransactionConflict):
 		t.Logf("branch: conflict (%v); messages per segment %v, %d sends failed, the first: %v",
 			err, counts, len(failed), failed[:min(1, len(failed))])
-		// A send that failed leaves the transaction in error, which Abort refuses as it refuses
-		// any transaction that is not open; the coordinator aborts it once it times out.
-		if abortErr := txn.Abort(ctx); abortErr != nil {
-			require.ErrorIs(t, abortErr, ErrTransactionConflict)
-			require.Equal(t, TransactionStateError, txn.State(), "Abort fails only for a transaction in error")
-		}
+		require.NoError(t, txn.Abort(ctx))
+		require.Equal(t, TransactionStateAborted, txn.State())
 		assert.Empty(t, receiveFor(t, f.consumer, quietPeriod), "no message is delivered")
 	default:
 		require.FailNow(t, "Commit either succeeds or fails with ErrTransactionConflict", "%v", err)
 	}
+}
+
+// TestTransactionAbortAfterFailedSend seals a segment under transactional sends that are still in
+// their batch: they fail, so Commit fails, and Abort ends the transaction on the coordinator. Its
+// messages are never delivered, and they do not hold back a message published after the Abort,
+// which the consumer receives only once the sealed segment is read to its end (decision 8).
+func TestTransactionAbortAfterFailedSend(t *testing.T) {
+	// The batches wait far longer than the split takes, unless a Send flushes them.
+	f := newTxnSendFixture(t, 1, ProducerOptions{BatchingMaxPublishDelay: time.Minute})
+	parent := scalableMetadata(t, f.topic).active()
+	require.Len(t, parent, 1)
+	txn := f.begin(t)
+	// Send flushes each message: these are written to the segment, in the open transaction.
+	f.sendKeyed(t, txn, 0, 5)
+
+	ctx := testContext(t)
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
+	for i := 5; i < 10; i++ {
+		m := &ProducerMessage[string]{Key: fmt.Sprintf("k-%d", i), Value: fmt.Sprintf("txn-%d", i), Transaction: txn}
+		f.producer.SendAsync(ctx, m, func(_ MessageID, _ *ProducerMessage[string], err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			errs = append(errs, err)
+		})
+	}
+	// Once the producer of the segment has the sends, the transaction counts them as in flight.
+	d := f.producer.dispatch
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		x := d.segs[parent[0].SegmentID]
+		return x != nil && len(x.queue) == 0 && x.sender != nil && x.sender.ops == 0
+	}, 10*time.Second, 10*time.Millisecond, "the producer of the segment has the sends")
+	splitSegment(t, f.topic, parent[0].SegmentID)
+	require.NoError(t, f.producer.Flush(ctx))
+	mu.Lock()
+	results := slices.Clone(errs)
+	mu.Unlock()
+	require.Len(t, results, 5)
+	for _, err := range results {
+		require.Error(t, err, "a send sealed in its batch fails")
+	}
+
+	require.ErrorIs(t, txn.Commit(ctx), ErrTransactionConflict)
+	require.NoError(t, txn.Abort(ctx))
+	require.Equal(t, TransactionStateAborted, txn.State())
+
+	_, err := f.producer.Send(ctx, &ProducerMessage[string]{Key: "plain", Value: "plain"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"plain"}, receiveAll(t, f.consumer, 1), "only the plain message is delivered")
 }
 
 // TestTransactionSuccessorSegmentJoins sends in a transaction before and after a split that the
