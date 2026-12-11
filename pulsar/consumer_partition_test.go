@@ -1745,9 +1745,9 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 // Issue 1657: Close() must return even when the consumer's event queue is full.
 // When eventsCh is full, the nack tracker goroutine blocks in Redeliver sending
 // its redeliveryRequest, and negativeAcksTracker.Close() waits for that goroutine
-// to receive on the unbuffered doneCh, while closeCh is only closed after
-// nackTracker.Close() returns. The two waits form a cycle and internalClose never
-// returns, so the close request never completes.
+// to receive on the unbuffered doneCh, while only the events loop, which is the
+// caller of Close(), drains eventsCh. The two waits form a cycle and internalClose
+// never returns, so the close request never completes.
 func TestInternalCloseDoesNotBlockWhenEventQueueIsFullAndNackTrackerBlocked(t *testing.T) {
 	// Fill the event queue so every send to it blocks. Nothing consumes the queue:
 	// the events loop is replaced by the direct internalClose call below, which is
@@ -1770,8 +1770,7 @@ func TestInternalCloseDoesNotBlockWhenEventQueueIsFullAndNackTrackerBlocked(t *t
 	pc.nackTracker.Add(&messageID{ledgerID: 1, entryID: 1})
 
 	// Wait until the tracker goroutine drains the expired entry. It then calls
-	// Redeliver, whose send to the full eventsCh blocks forever: there is no
-	// receiver and closeCh is not closed.
+	// Redeliver, whose send to the full eventsCh blocks: there is no receiver.
 	require.Eventually(t, func() bool {
 		pc.nackTracker.Lock()
 		defer pc.nackTracker.Unlock()
