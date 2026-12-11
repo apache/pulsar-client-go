@@ -43,6 +43,7 @@ const (
 // returns.
 func (c *CheckpointConsumer[T]) run(sc *checkpointSegment) {
 	defer c.tasks.Done()
+	defer func() { sc.resume = nil }()
 	start, ok := c.resolveStart(sc)
 	if !ok {
 		return
@@ -125,7 +126,7 @@ func (c *CheckpointConsumer[T]) openReader(sc *checkpointSegment) (segmentReader
 	sc.backoff.reset()
 	readCtx, cancelRead := context.WithCancel(sc.ctx)
 	c.mu.Lock()
-	sc.reader, sc.cancelRead = r, cancelRead
+	sc.cancelRead = cancelRead
 	c.mu.Unlock()
 	if !isDone(sc.ready) {
 		close(sc.ready)
@@ -233,14 +234,22 @@ func (c *CheckpointConsumer[T]) build(sc *checkpointSegment, m pulsar.Message) *
 }
 
 // closeReader closes r, the reader of sc. If drained, the segment, sealed, has been read to its
-// end: it is not read again while it stays in the target, and the segments that were held for it
-// alone are released.
+// end: it is not read again while it stays in the target, the segments that were held for it
+// alone are released, and its position becomes, once it reaches the last message queued from the
+// segment, a copy that keeps no reference to r.
 func (c *CheckpointConsumer[T]) closeReader(sc *checkpointSegment, r segmentReader, drained bool) {
+	var last pulsar.MessageID
+	if drained {
+		last = detachedID(sc.resume)
+	}
 	c.mu.Lock()
 	cancelRead := sc.cancelRead
-	sc.reader, sc.cancelRead = nil, nil
+	sc.cancelRead = nil
 	if drained {
-		sc.drained = true
+		sc.drained, sc.last = true, last
+		if compareV4(sc.position, last) == 0 {
+			sc.position = last
+		}
 		c.releaseLocked()
 	}
 	c.mu.Unlock()

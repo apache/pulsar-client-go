@@ -46,11 +46,18 @@ type CheckpointConsumerOptions struct {
 	Topic string
 	// StartPosition is where the consumer starts reading each segment of the topic: after the
 	// position that it holds for the segment, or at the first message of a segment that it holds
-	// no position for. The zero value is LatestCheckpoint, which starts after the last message of
-	// each segment, except that, without a consumer group, a segment created after the consumer is
-	// read from its first message; EarliestCheckpoint starts at the first one. A checkpoint that
-	// CheckpointConsumer.Checkpoint returned, also through Bytes and ParseCheckpoint, resumes after
-	// the messages it covers.
+	// no position for. A checkpoint that CheckpointConsumer.Checkpoint returned, also through Bytes
+	// and ParseCheckpoint, resumes after the messages it covers. EarliestCheckpoint starts every
+	// segment at its first message.
+	//
+	// The zero value is LatestCheckpoint. Without a consumer group, it starts every segment that
+	// exists when the consumer is created after its last message, and the consumer reads each
+	// segment created later, by a split or a merge, from its first message. With a ConsumerGroup,
+	// it starts each segment after its last message when the consumer attaches the segment, once
+	// the controller has assigned it, including a segment that a split or a merge creates later
+	// and a segment that a rebalance moves to the consumer: the messages written to a segment
+	// before the consumer attaches it are skipped. Use EarliestCheckpoint to read the assigned
+	// segments in full.
 	StartPosition Checkpoint
 	// ConsumerGroup, when set, makes the consumers of the topic that share it, in any process,
 	// share the segments of the topic. "" reads every segment.
@@ -137,9 +144,11 @@ type checkpointSegment struct {
 	err   error
 
 	// Guarded by the CheckpointConsumer's mu.
-	position pulsar.MessageID // the position of the checkpoint; nil until the start is resolved
-	gone     bool             // the segment does not exist
-	reader   segmentReader    // the open reader of the segment, nil if none
+	//
+	// position is the position of the checkpoint; nil until the start is resolved. It is replaced,
+	// never changed in place.
+	position pulsar.MessageID
+	gone     bool // the segment does not exist
 	// lastErr is the latest failure to open the segment, to resolve its start, or to probe its
 	// reader for a message left once the segment is sealed.
 	lastErr error
@@ -149,12 +158,19 @@ type checkpointSegment struct {
 	release chan struct{}
 	sealed  bool // the segment is sealed: its reader reads it to its end, then stops
 	drained bool // the segment, sealed, has been read to its end; it is not read again
+	// last is set once the segment has been read to its end: it is the position of the last message
+	// queued from the segment, detached from the reader, which is closed for good. The position
+	// becomes last once it reaches it, so that it keeps no reference to the closed reader.
+	last pulsar.MessageID
 	// cancelRead ends the reads of the open reader, which then reads in sealed mode; nil if none.
 	cancelRead context.CancelFunc
 
 	// Used only by the segment's goroutine.
-	resume  pulsar.MessageID // the reader opens after it: the start, then the last message queued
-	backoff *backoff         // paces the retries; reset after each successful open
+	//
+	// resume is where the reader opens after: the start, then the last message queued. It is nil
+	// once the goroutine has stopped, so that it keeps no reference to a closed reader.
+	resume  pulsar.MessageID
+	backoff *backoff // paces the retries; reset after each successful open
 }
 
 // NewCheckpointConsumer creates a checkpoint consumer of o.Topic, and creates the topic if it does
@@ -422,6 +438,9 @@ func (c *CheckpointConsumer[T]) awaitReady(ctx context.Context, sc *checkpointSe
 	case <-c.closing:
 		return errCheckpointConsumerClosed
 	case <-deadline:
+		if isDone(sc.ready) {
+			return sc.err // select picks at random among the cases that are ready
+		}
 		c.mu.Lock()
 		err := sc.lastErr
 		c.mu.Unlock()
@@ -603,6 +622,9 @@ func (c *CheckpointConsumer[T]) advance(ms ...*Message[T]) {
 			continue
 		}
 		if id := m.id.v4ID(); compareV4(id, sc.position) > 0 {
+			if sc.drained && compareV4(id, sc.last) == 0 {
+				id = sc.last // the same position, detached from the closed reader
+			}
 			sc.position = id
 		}
 	}
@@ -615,13 +637,18 @@ func (c *CheckpointConsumer[T]) advance(ms ...*Message[T]) {
 // has not been resolved yet, has no position. Checkpoint still answers after Close.
 func (c *CheckpointConsumer[T]) Checkpoint() Checkpoint {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	positions := make(map[int64]pulsar.MessageID, len(c.segs))
 	for id, sc := range c.segs {
 		if sc.gone || sc.position == nil {
 			continue
 		}
-		positions[id] = detachedID(sc.position)
+		positions[id] = sc.position
+	}
+	c.mu.Unlock()
+	// A position is replaced, never changed in place, and v4 does not change an id once it has
+	// returned it, so the positions copied are detached without c.mu held.
+	for id, p := range positions {
+		positions[id] = detachedID(p)
 	}
 	return Checkpoint{kind: checkpointPositions, positions: positions}
 }
@@ -647,7 +674,9 @@ func (c *CheckpointConsumer[T]) Topic() string { return c.topic }
 func (c *CheckpointConsumer[T]) Name() string { return c.opts.Name }
 
 // Close stops reading and closes the reader of each segment, then stops following the segments of
-// the topic. It waits for the opens of readers in flight. Close acknowledges nothing, since a
+// the topic. It waits for what each segment has in flight: the open of its reader, the lookup of
+// its last message id, or the probe of a sealed segment for its end, which can take up to the
+// client's operation timeout while the broker cannot be reached. Close acknowledges nothing, since a
 // checkpoint consumer never does: Checkpoint still returns the positions of the messages received
 // before Close, from which a new consumer can resume. Afterwards Receive fails with
 // ErrAlreadyClosed. Close is idempotent.

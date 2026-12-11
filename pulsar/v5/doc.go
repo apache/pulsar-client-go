@@ -120,18 +120,25 @@
 // itself. It reads a segment that a split or a merge creates only once each of its parents has been
 // read to its end, so the messages of a key stay in order across them. With a ConsumerGroup, the
 // consumers that share the group, in any process, divide the segments among them through the topic's
-// controller. A member reads each segment that it is given in full and on its own, so the messages
-// of a key are not kept in order across a split or a merge, and no position of the group is stored
-// anywhere.
+// controller. A member reads each segment that it is given on its own, from the start position, so
+// the messages of a key are not kept in order across a split or a merge, and no position of the
+// group is stored anywhere.
 //
 // The checkpoint is a value that the application stores itself: Bytes serializes it, in the layout
 // of Java V5's CheckpointV5, and ParseCheckpoint reads it back. Passing it as
 // CheckpointConsumerOptions.StartPosition resumes after the messages that it covers. A segment that
-// the checkpoint holds no position for is read from its first message. The two sentinels start every
-// segment at its first message (EarliestCheckpoint) or after its last one (LatestCheckpoint). The
-// zero Checkpoint is LatestCheckpoint, so a consumer without a StartPosition reads only new
-// messages. Checkpoint still answers after Close, so an application can close the consumer and then
-// store the final checkpoint.
+// the checkpoint holds no position for is read from its first message. EarliestCheckpoint starts
+// every segment at its first message. The zero Checkpoint is LatestCheckpoint, which starts a
+// segment after its last message. Without a ConsumerGroup, a consumer without a StartPosition starts
+// every segment that exists when it is created after its last message, and reads each segment
+// created later, by a split or a merge, from its first message. In a consumer group, a Latest start
+// applies to each segment when the member attaches it, once the controller has assigned it to the
+// member, including a segment that a split or a merge creates later, or that a rebalance moves to
+// the member: the messages written to a segment before the member attaches it are skipped. Use
+// EarliestCheckpoint to read the assigned segments in full. Checkpoint still answers after Close, so
+// an application can close the consumer and then store the final checkpoint.
+//
+// In the example, process, store and load stand for the application's own functions:
 //
 //	c, err := pulsarv5.NewCheckpointConsumer(ctx, client, pulsarv5.StringSchema(),
 //		pulsarv5.CheckpointConsumerOptions{
@@ -146,13 +153,20 @@
 //		if err != nil {
 //			return err
 //		}
-//		// Process m.Value(), then store the position, to resume from it later:
-//		saved := c.Checkpoint().Bytes()
-//		_ = saved
+//		process(m.Value())
+//		// Store the position, here after every message, to resume after it later:
+//		cp := c.Checkpoint()
+//		if err := store(cp.Bytes()); err != nil {
+//			return err
+//		}
 //	}
 //
 // To resume, parse the stored bytes and pass them as the start position:
 //
+//	saved, err := load()
+//	if err != nil {
+//		return err
+//	}
 //	cp, err := pulsarv5.ParseCheckpoint(saved)
 //	if err != nil {
 //		return err

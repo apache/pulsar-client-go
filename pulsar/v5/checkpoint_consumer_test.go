@@ -758,6 +758,54 @@ func TestCheckpointDrainedSegmentKeepsPosition(t *testing.T) {
 	assert.Equal(t, want, positionsIn(t, cc.Checkpoint()))
 }
 
+func TestCheckpointDrainedPositionIsDetached(t *testing.T) {
+	positionOf := func(cc *CheckpointConsumer[string]) pulsar.MessageID {
+		cc.mu.Lock()
+		defer cc.mu.Unlock()
+		return cc.segs[1].position
+	}
+	for name, receivedFirst := range map[string]bool{"received before the drain": true, "received after": false} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeSegmentReaders()
+			cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1),
+				testProbeInterval)
+			parent := fr.reader(1)
+			m1 := pulsar.NewMessageID(5, 1, -1, 0)
+			parent.deliver(m1, "a")
+			receive := func() {
+				m, err := cc.Receive(testContext(t))
+				require.NoError(t, err)
+				require.Same(t, m1, m.ID().v4ID())
+			}
+			if receivedFirst {
+				receive()
+				require.Same(t, m1, positionOf(cc))
+			}
+			parent.setEnd(true)
+			require.Eventually(t, func() bool { return fr.attempts(2) == 1 }, queueTestWait, time.Millisecond,
+				"the parent drains")
+			if !receivedFirst {
+				receive()
+			}
+			position := positionOf(cc)
+			assert.Equal(t, m1, position)
+			assert.NotSame(t, m1, position, "the position keeps no reference to the closed reader")
+		})
+	}
+}
+
+func TestCheckpointAwaitReadyPrefersReadyOverDeadline(t *testing.T) {
+	cc := newTestCheckpointConsumer(newFakeQueueClient(), newFakeSegmentReaders(), CheckpointConsumerOptions{})
+	sc := &checkpointSegment{seg: readerSegment{id: 1}, ctx: testContext(t), ready: make(chan struct{})}
+	sc.lastErr = errors.New("a failure that the segment has recovered from since")
+	close(sc.ready)
+	fired := make(chan time.Time)
+	close(fired)
+	for range 100 {
+		require.NoError(t, cc.awaitReady(testContext(t), sc, fired), "a segment that is ready does not fail")
+	}
+}
+
 // ckptTarget returns a target at epoch of the segments ids.
 func ckptTarget(epoch uint64, ids ...int64) *checkpointTarget {
 	ids = slices.Sorted(slices.Values(ids))

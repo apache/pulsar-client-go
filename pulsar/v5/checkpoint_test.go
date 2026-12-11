@@ -107,6 +107,14 @@ func TestNewCheckpointCopiesPositions(t *testing.T) {
 	assert.Equal(t, newCheckpoint(map[int64]pulsar.MessageID{1: pulsar.NewMessageID(1, 2, -1, 0)}).Bytes(), cp.Bytes())
 }
 
+func TestCheckpointWithoutNilPositions(t *testing.T) {
+	id := pulsar.NewMessageID(1, 2, -1, 0)
+	cp := newCheckpoint(map[int64]pulsar.MessageID{1: id, 2: nil})
+	assert.Equal(t, map[int64]pulsar.MessageID{1: id}, cp.positions)
+	assert.Equal(t, newCheckpoint(map[int64]pulsar.MessageID{1: id}).Bytes(), cp.Bytes(), "Bytes does not panic")
+	assert.Equal(t, EarliestCheckpoint().startFor(2), cp.startFor(2))
+}
+
 // malformedCheckpoints are inputs that Java rejects too, by name.
 func malformedCheckpoints() map[string][]byte {
 	v4b := pulsar.NewMessageID(10, 20, -1, 0).Serialize()

@@ -47,8 +47,8 @@ const (
 // Java V5's CheckpointV5. The zero Checkpoint is the latest one.
 type Checkpoint struct {
 	kind checkpointKind
-	// positions maps each segment to its position; it is set only for checkpointPositions and is
-	// never mutated.
+	// positions maps each segment to its position, which is never nil; it is set only for
+	// checkpointPositions and is never mutated.
 	positions map[int64]pulsar.MessageID
 }
 
@@ -58,12 +58,15 @@ func EarliestCheckpoint() Checkpoint { return Checkpoint{kind: checkpointEarlies
 // LatestCheckpoint returns the checkpoint at the end of every segment of a topic.
 func LatestCheckpoint() Checkpoint { return Checkpoint{} }
 
-// newCheckpoint returns a checkpoint of the given per-segment positions, which it copies. A segment
-// that it has no position for starts at the earliest message.
+// newCheckpoint returns a checkpoint of the given per-segment positions, which it copies, without
+// the nil ones: the positions of a checkpoint are never nil. A segment that it has no position for
+// starts at the earliest message.
 func newCheckpoint(positions map[int64]pulsar.MessageID) Checkpoint {
 	cp := make(map[int64]pulsar.MessageID, len(positions))
 	for seg, id := range positions {
-		cp[seg] = id
+		if id != nil {
+			cp[seg] = id
+		}
 	}
 	return Checkpoint{kind: checkpointPositions, positions: cp}
 }
