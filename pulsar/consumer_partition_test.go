@@ -688,27 +688,7 @@ func TestPrefetchGaugesBalancedAfterDispatchOrClose(t *testing.T) {
 		{"dispatchedToApplication", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			brokerURL, _ := url.Parse("pulsar://localhost:6650")
-			cnx := newSpyConnection()
-			c := &client{
-				cnxPool: &grabConnMockPool{cnx: cnx},
-				rpcClient: &grabConnSpyRPCClient{cnx: cnx, lookupResult: &internal.LookupResult{
-					LogicalAddr:  brokerURL,
-					PhysicalAddr: brokerURL,
-				}},
-				log:      log.DefaultNopLogger(),
-				memLimit: internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
-			}
-			registry := prometheus.NewRegistry()
-			metrics := internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("topic")
-			messageCh := make(chan ConsumerMessage)
-			opts := &partitionConsumerOpts{
-				topic:             "persistent://public/default/test",
-				subscription:      "sub",
-				receiverQueueSize: 1000,
-			}
-			pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, metrics, tc.startDispatcher)
-			require.NoError(t, err)
+			pc, registry, messageCh := newPrefetchGaugeConsumer(t, tc.startDispatcher)
 
 			if tc.startDispatcher {
 				// The dispatcher drops its local batch when it handles the connection event, so let it
@@ -733,6 +713,83 @@ func TestPrefetchGaugesBalancedAfterDispatchOrClose(t *testing.T) {
 					<-messageCh
 				}
 			}
+
+			assert.Eventually(t, func() bool {
+				return gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages") == 0 &&
+					gaugeValue(t, registry, "pulsar_client_consumer_prefetched_bytes") == 0
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+// newPrefetchGaugeConsumer creates a partitionConsumer whose metrics are registered in a dedicated registry,
+// so the pre-fetch gauges start at zero. The unbuffered messageCh is returned so that a test decides when the
+// dispatcher can hand over a message.
+func newPrefetchGaugeConsumer(t *testing.T, startDispatcher bool) (
+	*partitionConsumer, *prometheus.Registry, chan ConsumerMessage) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	c := &client{
+		cnxPool: &grabConnMockPool{cnx: cnx},
+		rpcClient: &grabConnSpyRPCClient{cnx: cnx, lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		}},
+		log:      log.DefaultNopLogger(),
+		memLimit: internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+	}
+	registry := prometheus.NewRegistry()
+	metrics := internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("topic")
+	messageCh := make(chan ConsumerMessage)
+	opts := &partitionConsumerOpts{
+		topic:             "persistent://public/default/test",
+		subscription:      "sub",
+		receiverQueueSize: 1000,
+	}
+	pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, metrics, startDispatcher)
+	require.NoError(t, err)
+	return pc, registry, messageCh
+}
+
+// TestPrefetchGaugesBalancedWhenDispatcherDropsMessages verifies that the gauges return to zero when the
+// dispatcher drops messages it holds or that are still queued, which happens on every seek and reconnect.
+// Regression test for https://github.com/apache/pulsar-client-go/issues/1664
+func TestPrefetchGaugesBalancedWhenDispatcherDropsMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// drop makes the dispatcher drop the batch it holds and, when queued is true, the batch in queueCh
+		drop   func(pc *partitionConsumer)
+		queued bool
+	}{
+		{"clearQueue", func(pc *partitionConsumer) {
+			pc.setConsumerState(consumerReady)
+			pc.clearQueueAndGetNextMessage()
+		}, true},
+		{"connectionEvent", func(pc *partitionConsumer) {
+			pc.connectedCh <- pc.connectGen.Load()
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pc, registry, _ := newPrefetchGaugeConsumer(t, true)
+			defer pc.Close()
+			require.Eventually(t, func() bool {
+				pc.permitMu.Lock()
+				defer pc.permitMu.Unlock()
+				return pc.permitsInitialized
+			}, 5*time.Second, 10*time.Millisecond)
+
+			// Nobody reads messageCh, so the dispatcher keeps the first batch.
+			require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+			require.Eventually(t, func() bool { return len(pc.queueCh) == 0 }, 5*time.Second, 10*time.Millisecond)
+			wantMessages, wantBytes := float64(10), float64(50)
+			if tc.queued {
+				require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+				wantMessages, wantBytes = 20, 100
+			}
+			assert.Equal(t, wantMessages, gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages"))
+			assert.Equal(t, wantBytes, gaugeValue(t, registry, "pulsar_client_consumer_prefetched_bytes"))
+
+			tc.drop(pc)
 
 			assert.Eventually(t, func() bool {
 				return gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages") == 0 &&

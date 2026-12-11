@@ -1739,7 +1739,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 // ever consume them, so their reserved memory is released here instead.
 func (pc *partitionConsumer) enqueueMessages(messages []*message) {
 	// Count the messages as pre-fetched only now that they are queued. Every path that drops them
-	// without dispatching goes through releaseMessages or releasePrefetched, which subtract them.
+	// without dispatching calls releasePrefetched, which subtracts them.
 	for _, m := range messages {
 		pc.metrics.PrefetchedMessages.Inc()
 		pc.metrics.PrefetchedBytes.Add(float64(len(m.payLoad)))
@@ -1747,12 +1747,14 @@ func (pc *partitionConsumer) enqueueMessages(messages []*message) {
 	pc.queueMu.RLock()
 	defer pc.queueMu.RUnlock()
 	if pc.queueClosed {
+		pc.releasePrefetched(messages)
 		pc.releaseMessages(messages)
 		return
 	}
 	select {
 	case pc.queueCh <- messages:
 	case <-pc.closeCh:
+		pc.releasePrefetched(messages)
 		pc.releaseMessages(messages)
 	}
 }
@@ -2271,6 +2273,7 @@ func (pc *partitionConsumer) dispatcher() {
 
 		select {
 		case <-pc.closeCh:
+			pc.releasePrefetched(messages)
 			pc.releaseMessages(messages)
 			return
 
@@ -2519,6 +2522,7 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 				sawClearQueueMarker = true
 				continue
 			}
+			pc.releasePrefetched(msgs)
 			pc.releaseMessages(msgs)
 		default:
 			if sawClearQueueMarker {
@@ -2529,7 +2533,8 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 	}
 }
 
-// releasePrefetched removes messages that left the pre-fetch queue from the pre-fetch gauges.
+// releasePrefetched removes messages that left the pre-fetch queue from the pre-fetch gauges. It must only
+// be called for messages that went through enqueueMessages, which is where they are added.
 func (pc *partitionConsumer) releasePrefetched(messages []*message) {
 	for _, m := range messages {
 		pc.metrics.PrefetchedMessages.Dec()
@@ -2539,7 +2544,6 @@ func (pc *partitionConsumer) releasePrefetched(messages []*message) {
 
 // releaseMessages releases the memory reserved for messages that were dropped without being dispatched.
 func (pc *partitionConsumer) releaseMessages(messages []*message) {
-	pc.releasePrefetched(messages)
 	if !pc.options.autoReceiverQueueSize {
 		return
 	}
