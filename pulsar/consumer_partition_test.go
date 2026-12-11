@@ -26,12 +26,14 @@ import (
 	"testing"
 	"time"
 
+	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -256,6 +258,58 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 			assert.Zero(t, pc.incomingMessages.Load())
 		})
 	}
+}
+
+// failingDecryptor is a Decryptor that always fails, simulating an undecryptable message.
+type failingDecryptor struct{}
+
+func (f *failingDecryptor) Decrypt(_ []byte, _ *pb.MessageIdData,
+	_ *pb.MessageMetadata) ([]byte, error) {
+	return nil, fmt.Errorf("decryption failed")
+}
+
+// TestUndecryptedMessageReservesMemory verifies that, with the auto-scaled receiver queue and
+// ConsumerCryptoFailureActionConsume, an undecryptable message reserves its size from the client
+// memory limit before it is queued, like the batch path does, so that the dispatcher's release
+// does not release bytes that were never reserved and drive the shared usage below zero.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1641
+func TestUndecryptedMessageReservesMemory(t *testing.T) {
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc := partitionConsumer{
+		client:               &client{memLimit: memLimit},
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 1),
+		compressionProviders: sync.Map{},
+		options: &partitionConsumerOpts{
+			autoReceiverQueueSize: true,
+			receiverQueueSize:     1000,
+			decryption: &MessageDecryptionInfo{
+				ConsumerCryptoFailureAction: pulsarcrypto.ConsumerCryptoFailureActionConsume,
+			},
+		},
+		metrics:   newTestMetrics(),
+		decryptor: &failingDecryptor{},
+		log:       log.DefaultNopLogger(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: &pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	if err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawCompatSingleMessage)); err != nil {
+		t.Fatal(err)
+	}
+	messages := <-pc.queueCh
+	assert.Len(t, messages, 1)
+	reserved := int64(messages[0].size())
+	assert.Positive(t, reserved)
+
+	// the message must be reserved from the memory limit before being queued
+	assert.Equal(t, reserved, memLimit.CurrentUsage())
+
+	// the dispatcher releases the size of each message it hands to the application
+	memLimit.ReleaseMemory(reserved)
+	assert.Zero(t, memLimit.CurrentUsage())
 }
 
 // TestProcessingTimeMetric verifies that pulsar_client_consumer_processing_time_seconds records the time
@@ -592,7 +646,7 @@ func TestGrabConn_HandlerRegisteredBeforeSubscribe(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.NoError(t, err)
 
 	// Drain the connectedCh goroutine spawned on success to assert it fires
@@ -614,7 +668,7 @@ func TestGrabConn_HandlerRemovedOnSubscribeFailure(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.Error(t, err)
 
 	assert.True(t, cnx.handlerRemoved.Load(),
@@ -632,7 +686,7 @@ func TestGrabConn_HandlerRemovedOnSubscribeTimeout(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorIs(t, err, internal.ErrRequestTimeOut)
 
 	assert.True(t, cnx.handlerRemoved.Load(),
@@ -652,7 +706,7 @@ func TestGrabConn_ConnResetOnFirstCallFailure(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumerNoConn(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.Error(t, err)
 
 	assert.Nil(t, pc.conn.Load(),
@@ -680,7 +734,7 @@ func TestGrabConn_BrokerFrameDuringSubscribe(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.NoError(t, err)
 
 	// Drain the connectedCh goroutine spawned on success.
@@ -728,7 +782,7 @@ func TestGrabConn_MessageReceivedDuringSubscribe_NilConn(t *testing.T) {
 
 	// This must not panic.
 	assert.NotPanics(t, func() {
-		_ = pc.grabConn("")
+		_ = pc.grabConn(assignedBrokerTarget{})
 	})
 }
 
@@ -742,7 +796,7 @@ func TestGrabConn_GetConnectionFailure(t *testing.T) {
 	// Override the pool to return an error
 	pc.client.cnxPool = &grabConnMockPool{err: fmt.Errorf("connection refused")}
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection refused")
 
 	assert.False(t, cnx.handlerRegistered.Load(),
@@ -757,7 +811,7 @@ func TestGrabConn_AddConsumeHandlerFailure(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection closed")
 
 	assert.False(t, rpc.handlerRegisteredDuringRPC.Load(),
@@ -772,7 +826,7 @@ func TestGrabConn_ConnResetOnAddHandlerFailure(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumerNoConn(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection closed")
 
 	assert.Nil(t, pc.conn.Load(),
@@ -846,7 +900,8 @@ func newGrabConnTestConsumer(cnx *spyConnection, rpc *grabConnSpyRPCClient) *par
 		options:              &partitionConsumerOpts{subscription: "sub"},
 		log:                  log.DefaultNopLogger(),
 		compressionProviders: sync.Map{},
-		connectedCh:          make(chan struct{}, 1),
+		connectedCh:          make(chan uint64, 1),
+		flowWakeCh:           make(chan struct{}, 1),
 		metrics:              newTestMetrics(),
 	}
 	// Required: lookupTopic calls _getConn().IsProxied() when assignedBrokerURL != "".
@@ -885,7 +940,8 @@ func newGrabConnTestConsumerNoConn(cnx *spyConnection, rpc *grabConnSpyRPCClient
 		options:              &partitionConsumerOpts{subscription: "sub"},
 		log:                  log.DefaultNopLogger(),
 		compressionProviders: sync.Map{},
-		connectedCh:          make(chan struct{}, 1),
+		connectedCh:          make(chan uint64, 1),
+		flowWakeCh:           make(chan struct{}, 1),
 		metrics:              newTestMetrics(),
 	}
 	pc.availablePermits = &availablePermits{pc: pc}
@@ -944,6 +1000,9 @@ type grabConnSpyRPCClient struct {
 	// closeSentOnCnx is true if a CLOSE_CONSUMER was sent via RequestOnCnx
 	// (as opposed to RequestWithCnxKeySuffix which could pick a different connection).
 	closeSentOnCnx atomic.Bool
+
+	flowMu sync.Mutex
+	flows  []uint32
 }
 
 func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
@@ -951,8 +1010,19 @@ func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 func (r *grabConnSpyRPCClient) NewConsumerID() uint64 { return 1 }
 
 func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
-	_ pb.BaseCommand_Type, _ proto.Message) error {
+	cmdType pb.BaseCommand_Type, cmd proto.Message) error {
+	if cmdType == pb.BaseCommand_FLOW {
+		r.flowMu.Lock()
+		r.flows = append(r.flows, cmd.(*pb.CommandFlow).GetMessagePermits())
+		r.flowMu.Unlock()
+	}
 	return nil
+}
+
+func (r *grabConnSpyRPCClient) flowPermits() []uint32 {
+	r.flowMu.Lock()
+	defer r.flowMu.Unlock()
+	return append([]uint32(nil), r.flows...)
 }
 
 func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64,
@@ -1211,4 +1281,397 @@ func TestInternalAckWithTxnFailsFastOnClosedConsumerConnection(t *testing.T) {
 	assert.Zero(t, txn.opsCount.Load())
 	assert.Equal(t, int32(TxnError), txn.state.Load())
 	<-req.doneCh
+}
+
+func TestShrinkReceiverQueueSizeBalanceIsPermitDebt(t *testing.T) {
+	pc := newPermitRegressionConsumer(&flowCapturingRPCClient{})
+	pc.currentQueueSize.Store(2)
+	pc.availablePermits.permits.Store(0)
+
+	pc.shrinkReceiverQueueSize()
+
+	assert.Equal(t, int32(1), pc.currentQueueSize.Load())
+	// Shrinking 2 -> 1 takes back a permit that the broker may already hold.
+	// A negative balance is debt, not an underflow bug, and must not be clamped.
+	assert.Equal(t, int32(-1), pc.availablePermits.get())
+}
+
+func TestShrinkReceiverQueueSizeDebtIsRepaidByConsumption(t *testing.T) {
+	rpc := &flowCapturingRPCClient{}
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(2)
+	pc.availablePermits.permits.Store(0)
+
+	pc.shrinkReceiverQueueSize()
+	assert.Equal(t, int32(-1), pc.availablePermits.get())
+
+	// Both messages granted for the old capacity can still be in flight.
+	// Consuming the first pays the debt and leaves a zero balance, which is
+	// below the flow threshold for a queue of one.
+	pc.availablePermits.inc()
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+	pc.drainFlowQueue()
+	assert.Empty(t, rpc.flowPermits())
+	assert.Equal(t, int32(1), pc.currentQueueSize.Load())
+
+	// Consuming the second repays the remaining capacity and resumes flow.
+	pc.availablePermits.inc()
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+	pc.drainFlowQueue()
+	assert.Equal(t, []uint32{1}, rpc.flowPermits())
+}
+
+func TestResizeDoesNotAdjustPermitsWhenCASFails(t *testing.T) {
+	rpc := &flowCapturingRPCClient{}
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(4)
+	pc.availablePermits.permits.Store(3)
+
+	// Another resize already moved the queue before this stale resize runs.
+	require.True(t, pc.currentQueueSize.CompareAndSwap(4, 8))
+	assert.False(t, pc.resizeCurrentQueueSize(4, 2))
+
+	assert.Equal(t, int32(8), pc.currentQueueSize.Load())
+	assert.Equal(t, int32(3), pc.availablePermits.get())
+	assert.Empty(t, rpc.flowPermits())
+}
+
+func TestShrinkDuringReconnectIsFoldedIntoInitialPermits(t *testing.T) {
+	rpc := &flowCapturingRPCClient{}
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(2)
+	pc.availablePermits.permits.Store(0)
+	pc.invalidateAvailablePermits()
+
+	// The shrink wins while the reconnect has reset the permit balance but has
+	// not granted the new window yet. It must resize the queue without booking
+	// debt against the previous window.
+	pc.shrinkReceiverQueueSize()
+	assert.Equal(t, int32(1), pc.currentQueueSize.Load())
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+
+	gen := pc.connectGen.Load()
+	pc.initializeAvailablePermits(gen)
+	pc.drainFlowQueue()
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+	assert.Equal(t, []uint32{1}, rpc.flowPermits())
+
+	// Consuming the newly granted permit must resume flow instead of paying
+	// phantom debt carried over from the previous capacity.
+	pc.availablePermits.inc()
+	pc.drainFlowQueue()
+	assert.Equal(t, []uint32{1, 1}, rpc.flowPermits())
+}
+
+func TestPermitWritesDuringConnectionTransitionDoNotFlow(t *testing.T) {
+	rpc := &flowCapturingRPCClient{}
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(4)
+	pc.availablePermits.permits.Store(10)
+
+	// Simulate ConnectionClosed / _setConn(newCnx): the old broker window is
+	// gone until the dispatcher grants the new one.
+	pc.invalidateAvailablePermits()
+	assert.False(t, pc.permitsInitialized)
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+
+	pc.scaleReceiverQueueHint.Store(true)
+	pc.expectMoreIncomingMessages()
+	assert.Equal(t, int32(8), pc.currentQueueSize.Load())
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+
+	pc.shrinkReceiverQueueSize()
+	assert.Equal(t, int32(4), pc.currentQueueSize.Load())
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+
+	// Old-window message consumption, skipped messages, and resume all have to
+	// stay off the new connection until the initial window is granted.
+	pc.availablePermits.inc()
+	pc.availablePermits.add(5)
+	pc.availablePermits.flush()
+	pc.drainFlowQueue()
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+	assert.Empty(t, rpc.flowPermits())
+
+	pc.initializeAvailablePermits(pc.connectGen.Load())
+	pc.drainFlowQueue()
+	assert.True(t, pc.permitsInitialized)
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+	assert.Equal(t, []uint32{4}, rpc.flowPermits())
+}
+
+func TestResizesApplyWhileInitialGrantIsInFlight(t *testing.T) {
+	rpc := newBlockingFlowRPCClient()
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(4)
+	pc.availablePermits.permits.Store(100)
+
+	pc.invalidateAvailablePermits()
+	pc.initializeAvailablePermits(pc.connectGen.Load())
+
+	// The flow sender owns the blocking enqueue; run it off the test goroutine.
+	sent := make(chan struct{})
+	go func() {
+		pc.drainFlowQueue()
+		close(sent)
+	}()
+
+	select {
+	case permits := <-rpc.entered:
+		assert.Equal(t, uint32(4), permits)
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial FLOW was not sent")
+	}
+	// The old balance is discarded while the initial grant is in flight.
+	assert.Equal(t, int32(0), pc.availablePermits.get())
+
+	// Resizes must not wait for the blocked FLOW enqueue: they only queue grants.
+	var resizes sync.WaitGroup
+	resizes.Add(2)
+	start := make(chan struct{})
+	go func() {
+		defer resizes.Done()
+		<-start
+		pc.resizeCurrentQueueSize(4, 2)
+	}()
+	go func() {
+		defer resizes.Done()
+		<-start
+		pc.resizeCurrentQueueSize(4, 8)
+	}()
+	close(start)
+	resizes.Wait()
+
+	// Release the initial grant. Exactly one resize can win the CAS from the
+	// shared old size of 4.
+	close(rpc.release)
+	<-sent
+
+	flows := rpc.flowPermits()
+	require.NotEmpty(t, flows)
+	assert.Equal(t, uint32(4), flows[0])
+	assert.NotContains(t, flows, uint32(100), "old-window balance must not be flushed")
+
+	switch pc.currentQueueSize.Load() {
+	case 2:
+		assert.Equal(t, int32(-2), pc.availablePermits.get())
+		assert.Equal(t, []uint32{4}, flows)
+	case 8:
+		assert.Equal(t, int32(0), pc.availablePermits.get())
+		assert.Equal(t, []uint32{4, 4}, flows)
+	default:
+		t.Fatalf("unexpected receiver queue size: %d", pc.currentQueueSize.Load())
+	}
+}
+
+// TestBlockedFlowEnqueueDoesNotBlockConnectionClosed reproduces the reader
+// stall: the connection's outgoing queue is full, so the flow sender is parked
+// inside the FLOW enqueue. The close callback must still return promptly.
+func TestBlockedFlowEnqueueDoesNotBlockConnectionClosed(t *testing.T) {
+	rpc := newBlockingFlowRPCClient()
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(2)
+	pc.availablePermits.permits.Store(1)
+
+	senderDone := make(chan struct{})
+	go func() {
+		pc.flowSender()
+		close(senderDone)
+	}()
+
+	// This brings the balance to 2, at the threshold for a queue of 2, so it
+	// queues a grant.
+	pc.availablePermits.inc()
+	select {
+	case permits := <-rpc.entered:
+		assert.Equal(t, uint32(2), permits)
+	case <-time.After(2 * time.Second):
+		t.Fatal("FLOW was not sent")
+	}
+
+	// Simulate CLOSE_CONSUMER arriving on the shared connection-reader goroutine
+	// while the enqueue is still blocked.
+	closed := make(chan struct{})
+	go func() {
+		pc.ConnectionClosed(dummyConnection{}, nil)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ConnectionClosed waited for a blocked FLOW enqueue")
+	}
+
+	close(rpc.release)
+	close(pc.closeCh)
+	select {
+	case <-senderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flow sender did not exit")
+	}
+}
+
+// TestConsumerCloseReleasesBlockedFlowEnqueue verifies that a FLOW enqueue
+// parked behind connection backpressure is released by the consumer context.
+func TestConsumerCloseReleasesBlockedFlowEnqueue(t *testing.T) {
+	rpc := newBlockingFlowRPCClient()
+	pc := newPermitRegressionConsumer(rpc)
+	pc.currentQueueSize.Store(2)
+	pc.availablePermits.permits.Store(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	pc.ctx = ctx
+	defer cancel()
+
+	senderDone := make(chan struct{})
+	go func() {
+		pc.flowSender()
+		close(senderDone)
+	}()
+
+	// This brings the balance to 2, at the threshold for a queue of 2, so it
+	// queues a grant.
+	pc.availablePermits.inc()
+	select {
+	case permits := <-rpc.entered:
+		assert.Equal(t, uint32(2), permits)
+	case <-time.After(2 * time.Second):
+		t.Fatal("FLOW was not sent")
+	}
+
+	// Closing the consumer cancels its context and must release the enqueue that
+	// is parked behind the connection. Do not release the fake explicitly: the
+	// cancelled context must be the only way out, otherwise this test would pass
+	// even if flowContext ignored pc.ctx.
+	cancel()
+	close(pc.closeCh)
+	select {
+	case <-senderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flow sender stayed blocked after the consumer context was cancelled")
+	}
+}
+
+// TestDelayedConnectedNotificationDoesNotGrantSecondWindow covers two
+// consecutive subscriptions that reuse the same pooled connection: the stale
+// notification of the first attempt must not grant a second initial window.
+func TestDelayedConnectedNotificationDoesNotGrantSecondWindow(t *testing.T) {
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{cnx: cnx}
+	pc := newGrabConnTestConsumer(cnx, rpc)
+	pc.options.autoReceiverQueueSize = true
+	pc.options.receiverQueueSize = 100
+	pc.currentQueueSize.Store(2)
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.connectClosedCh = make(chan *connectionClosed, 1)
+
+	// First subscription succeeds, but its notification is delayed.
+	require.NoError(t, pc.grabConn(assignedBrokerTarget{}))
+	firstGen := <-pc.connectedCh
+
+	// The consumer drops and a second subscription takes over on the same
+	// pooled connection.
+	require.NoError(t, pc.grabConn(assignedBrokerTarget{}))
+	secondGen := <-pc.connectedCh
+	require.Greater(t, secondGen, firstGen)
+
+	// The dispatcher handles the stale notification after the second
+	// subscription is current: it must not grant another initial window.
+	pc.initializeAvailablePermits(firstGen)
+	pc.drainFlowQueue()
+	assert.Empty(t, rpc.flowPermits())
+
+	// Only the current notification initializes the window.
+	pc.initializeAvailablePermits(secondGen)
+	pc.drainFlowQueue()
+	assert.Equal(t, []uint32{2}, rpc.flowPermits())
+}
+
+func newPermitRegressionConsumer(rpc internal.RPCClient) *partitionConsumer {
+	c := &client{
+		rpcClient: rpc,
+		memLimit:  internal.NewMemoryLimitController(100*1024*1024, 0.95),
+		log:       log.DefaultNopLogger(),
+	}
+	pc := &partitionConsumer{
+		client: c,
+		options: &partitionConsumerOpts{
+			autoReceiverQueueSize: true,
+			receiverQueueSize:     100,
+		},
+		log:                log.DefaultNopLogger(),
+		permitsInitialized: true,
+		connectedCh:        make(chan uint64, 1),
+		connectClosedCh:    make(chan *connectionClosed, 1),
+		closeCh:            make(chan struct{}),
+		flowWakeCh:         make(chan struct{}, 1),
+	}
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc._setConn(dummyConnection{})
+	return pc
+}
+
+type flowCapturingRPCClient struct {
+	internal.RPCClient
+	mu      sync.Mutex
+	permits []uint32
+}
+
+func (r *flowCapturingRPCClient) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
+	cmdType pb.BaseCommand_Type, cmd proto.Message,
+) error {
+	if cmdType == pb.BaseCommand_FLOW {
+		r.mu.Lock()
+		r.permits = append(r.permits, cmd.(*pb.CommandFlow).GetMessagePermits())
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+func (r *flowCapturingRPCClient) flowPermits() []uint32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]uint32(nil), r.permits...)
+}
+
+type blockingFlowRPCClient struct {
+	internal.RPCClient
+	entered chan uint32
+	release chan struct{}
+	mu      sync.Mutex
+	permits []uint32
+}
+
+func newBlockingFlowRPCClient() *blockingFlowRPCClient {
+	return &blockingFlowRPCClient{
+		entered: make(chan uint32, 4),
+		release: make(chan struct{}),
+	}
+}
+
+func (r *blockingFlowRPCClient) RequestOnCnxNoWait(ctx context.Context, _ internal.Connection,
+	cmdType pb.BaseCommand_Type, cmd proto.Message,
+) error {
+	if cmdType == pb.BaseCommand_FLOW {
+		permits := cmd.(*pb.CommandFlow).GetMessagePermits()
+		r.mu.Lock()
+		r.permits = append(r.permits, permits)
+		r.mu.Unlock()
+		select {
+		case r.entered <- permits:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (r *blockingFlowRPCClient) flowPermits() []uint32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]uint32(nil), r.permits...)
 }

@@ -6366,7 +6366,7 @@ func grabConnRetryingServiceNotReady(t *testing.T, pc *partitionConsumer) {
 	t.Helper()
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		err = pc.grabConn("")
+		err = pc.grabConn(assignedBrokerTarget{})
 		if err == nil || !strings.Contains(err.Error(), "ServiceNotReady") {
 			break
 		}
