@@ -260,6 +260,72 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 	}
 }
 
+// blockingInterceptor blocks BeforeConsume until release is closed.
+type blockingInterceptor struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingInterceptor) BeforeConsume(ConsumerMessage) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+}
+func (b *blockingInterceptor) OnAcknowledge(Consumer, MessageID)        {}
+func (b *blockingInterceptor) OnNegativeAcksSend(Consumer, []MessageID) {}
+
+// TestCloseReleasesMemoryOfBatchReceivedWhileClosing verifies that a batch whose delivery is still in
+// progress when the consumer closes does not leave its reserved memory behind: the receive path
+// releases the reservation of a batch it can no longer enqueue.
+func TestCloseReleasesMemoryOfBatchReceivedWhileClosing(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+		memLimit:  memLimit,
+	}
+	interceptor := &blockingInterceptor{entered: make(chan struct{}), release: make(chan struct{})}
+	opts := &partitionConsumerOpts{
+		topic:                 "persistent://public/default/test",
+		subscription:          "sub",
+		autoReceiverQueueSize: true,
+		receiverQueueSize:     1000,
+		interceptors:          ConsumerInterceptors{interceptor},
+	}
+	pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+		newTestMetrics(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	received := make(chan error, 1)
+	go func() {
+		received <- pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10))
+	}()
+	<-interceptor.entered
+
+	// The consumer closes, and the dispatcher exits, while the batch is still being received.
+	pc.Close()
+	<-pc.closeCh
+	close(interceptor.release)
+	assert.NoError(t, <-received)
+
+	assert.Eventually(t, func() bool { return memLimit.CurrentUsage() == 0 },
+		5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, pc.incomingMessages.Load())
+	assert.Empty(t, pc.queueCh)
+}
+
 // failingDecryptor is a Decryptor that always fails, simulating an undecryptable message.
 type failingDecryptor struct{}
 
