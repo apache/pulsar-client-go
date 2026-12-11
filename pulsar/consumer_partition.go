@@ -272,7 +272,11 @@ type partitionConsumer struct {
 	connectedCh     chan uint64
 	connectClosedCh chan *connectionClosed
 	closeCh         chan struct{}
-	clearQueueCh    chan func(id *trackingMessageID)
+	// queueMu orders the admission of batches to queueCh against the final drain of the
+	// queue on close. queueClosed is set, under the write lock, by that drain.
+	queueMu      sync.RWMutex
+	queueClosed  bool
+	clearQueueCh chan func(id *trackingMessageID)
 
 	nackTracker *negativeAcksTracker
 	dlq         *dlqRouter
@@ -1564,7 +1568,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				pc.markScaleIfNeed()
 			}
 
-			pc.queueCh <- messages
+			pc.enqueueMessages(messages)
 			return nil
 		}
 	}
@@ -1784,8 +1788,24 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	}
 
 	// send messages to the dispatcher
-	pc.queueCh <- messages
+	pc.enqueueMessages(messages)
 	return nil
+}
+
+// enqueueMessages hands the messages to the dispatcher. When the consumer has closed, nothing will
+// ever consume them, so their reserved memory is released here instead.
+func (pc *partitionConsumer) enqueueMessages(messages []*message) {
+	pc.queueMu.RLock()
+	defer pc.queueMu.RUnlock()
+	if pc.queueClosed {
+		pc.releaseMessages(messages)
+		return
+	}
+	select {
+	case pc.queueCh <- messages:
+	case <-pc.closeCh:
+		pc.releaseMessages(messages)
+	}
 }
 
 func (pc *partitionConsumer) processMessageChunk(compressedPayload internal.Buffer,
@@ -2304,6 +2324,7 @@ func (pc *partitionConsumer) dispatcher() {
 
 		select {
 		case <-pc.closeCh:
+			pc.releaseMessages(messages)
 			return
 
 		case gen, ok := <-pc.connectedCh:
@@ -2480,6 +2501,9 @@ func (pc *partitionConsumer) runEventsLoop() {
 
 func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	defer close(req.doneCh)
+	// The buffered messages are released after closeCh is closed: receivers blocked in enqueueMessages
+	// hold queueMu until closeCh is closed.
+	defer pc.releaseBufferedMessages()
 	// The events loop returns right after this function, so closeCh must be closed on every path:
 	// requests waiting on closeCh rely on it to learn that the loop has exited.
 	defer close(pc.closeCh)
@@ -2527,6 +2551,46 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	pc._getConn().DeleteConsumeHandler(pc.consumerID)
 	if pc.nackTracker != nil {
 		pc.nackTracker.Close()
+	}
+}
+
+// releaseBufferedMessages releases the memory reserved for the messages that are still in queueCh
+// when the consumer closes. They are never handed to the application, so the dispatcher never releases them.
+func (pc *partitionConsumer) releaseBufferedMessages() {
+	// Wait for the receivers that are enqueuing and make later ones release their own batch.
+	pc.queueMu.Lock()
+	defer pc.queueMu.Unlock()
+	pc.queueClosed = true
+	if !pc.options.autoReceiverQueueSize {
+		return
+	}
+	sawClearQueueMarker := false
+	for {
+		select {
+		case msgs := <-pc.queueCh:
+			if msgs == nil {
+				// the marker of an in-progress clearQueueCh drain: put it back below so that drain can finish
+				sawClearQueueMarker = true
+				continue
+			}
+			pc.releaseMessages(msgs)
+		default:
+			if sawClearQueueMarker {
+				pc.queueCh <- nil
+			}
+			return
+		}
+	}
+}
+
+// releaseMessages releases the memory reserved for messages that were dropped without being dispatched.
+func (pc *partitionConsumer) releaseMessages(messages []*message) {
+	if !pc.options.autoReceiverQueueSize {
+		return
+	}
+	pc.incomingMessages.Sub(int32(len(messages)))
+	for _, m := range messages {
+		pc.client.memLimit.ReleaseMemory(int64(m.size()))
 	}
 }
 
