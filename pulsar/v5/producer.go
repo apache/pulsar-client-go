@@ -188,9 +188,11 @@ type ProducerMessage[T any] struct {
 	// DeliverAt delays delivery until the given time.
 	DeliverAt time.Time
 	// Transaction, when set, makes the send part of the transaction: consumers receive the
-	// message only once the transaction commits, and never if it aborts. Wait for the send to
-	// complete (Send returns, the SendAsync callback runs, or Flush returns) before calling
-	// Commit. A send that fails makes Commit fail.
+	// message only once the transaction commits, and never if it aborts. Commit does not wait for
+	// a send that the producer still holds, so wait until the sends of the transaction have
+	// completed (Send returns, the SendAsync callback runs, or Flush returns), and commit only if
+	// they all succeeded; otherwise, abort. A send that fails once its segment has it also makes
+	// Commit fail.
 	Transaction *Transaction
 	// ReplicationClusters, when set, restricts the clusters the message is replicated to.
 	ReplicationClusters []string
