@@ -851,23 +851,40 @@ func (pc *partitionConsumer) getLastMessageID() (*trackingMessageID, error) {
 }
 
 func (pc *partitionConsumer) getLastMessageIDAndMarkDeletePosition() (*getLastMsgIDResult, error) {
+	errClosed := errors.New("failed to getLastMessageID for the closing or closed consumer")
 	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
 		pc.log.WithField("state", state).Error("Failed to getLastMessageID for the closing or closed consumer")
-		return nil, errors.New("failed to getLastMessageID for the closing or closed consumer")
+		return nil, errClosed
 	}
 	bo := pc.backoffPolicyFunc()
+
+	ctx, cancel := context.WithTimeout(context.Background(), pc.client.operationTimeout)
+	defer cancel()
 	request := func() (*getLastMsgIDResult, error) {
 		req := &getLastMsgIDRequest{doneCh: make(chan struct{})}
-		pc.eventsCh <- req
+		// closeCh is closed when the events loop exits, after which nobody reads eventsCh or completes req
+		select {
+		case pc.eventsCh <- req:
+		case <-pc.closeCh:
+			cancel() // a closed consumer is not retriable
+			return nil, errClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 
 		// wait for the request to complete
-		<-req.doneCh
+		select {
+		case <-req.doneCh:
+		case <-pc.closeCh:
+			cancel()
+			return nil, errClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		res := &getLastMsgIDResult{req.msgID, req.markDeletePosition}
 		return res, req.err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), pc.client.operationTimeout)
-	defer cancel()
 	res, err := internal.Retry(ctx, request, func(err error) time.Duration {
 		nextDelay := bo.Next()
 		pc.log.WithError(err).Errorf("Failed to get last message id from broker, retrying in %v...", nextDelay)
