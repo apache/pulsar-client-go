@@ -1086,6 +1086,9 @@ func TestReaderHasNextRetryFailed(t *testing.T) {
 	pc.Close()
 	pc.state.Store(consumerReady)
 	pc.eventsCh = c
+	// Close closed closeCh, which makes getLastMessageID fail without retrying. Use a fresh one so
+	// that the mock below plays the live events loop.
+	pc.closeCh = make(chan struct{})
 
 	go func() {
 		for e := range c {
