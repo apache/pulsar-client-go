@@ -18,6 +18,9 @@
 package pulsar
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
@@ -70,6 +73,49 @@ func init() {
 		}
 		cl.handlers.Add(consumer)
 		return consumer, nil
+	}
+	v5bridge.CreateSegmentReader = func(c any, options any, seg v5bridge.SegmentConsumerOptions) (any, error) {
+		cl, ok := c.(*client)
+		if !ok || cl == nil {
+			return nil, newError(InvalidConfiguration, "not a v4 client")
+		}
+		o, ok := options.(ReaderOptions)
+		if !ok {
+			return nil, newError(InvalidConfiguration, "options must be pulsar.ReaderOptions")
+		}
+		o.segment = &seg
+		r, err := newReader(cl, o)
+		if err != nil {
+			return nil, err
+		}
+		cl.handlers.Add(r)
+		return r, nil
+	}
+	v5bridge.ReachedEndOfTopic = func(rd any) bool {
+		r, ok := rd.(*reader)
+		if !ok || r == nil || r.c == nil {
+			return false
+		}
+		pcs := r.c.partitionConsumers()
+		return len(pcs) == 1 && pcs[0].reachedEndOfTopic.Load()
+	}
+	v5bridge.HasNextOrErr = func(rd any) (bool, error) {
+		r, ok := rd.(*reader)
+		if !ok || r == nil || r.c == nil {
+			return false, fmt.Errorf("HasNextOrErr needs a reader made by CreateSegmentReader, not a %T", rd)
+		}
+		pcs := r.c.partitionConsumers()
+		if len(pcs) != 1 {
+			return false, errors.New("HasNextOrErr needs a reader of a single partition")
+		}
+		hasNext, err := pcs[0].hasNextOrErr()
+		if err != nil {
+			if state := pcs[0].getConsumerState(); state == consumerClosing || state == consumerClosed {
+				return false, fmt.Errorf("%w: %w", v5bridge.ErrReaderClosed, err)
+			}
+			return false, err
+		}
+		return hasNext, nil
 	}
 	v5bridge.MessageSequenceID = func(msg any) (int64, bool) {
 		m, ok := msg.(*message)

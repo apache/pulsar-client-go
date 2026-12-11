@@ -106,6 +106,79 @@
 //	// Process the values of ms in order, then acknowledge them all:
 //	err = s.AckCumulative(ctx, ms[len(ms)-1].ID())
 //
+// # Checkpoint consumer
+//
+// NewCheckpointConsumer creates a CheckpointConsumer[T], which reads a topic without a subscription:
+// it keeps no cursor on the broker and acknowledges nothing, so it can read only the messages that
+// the topic's retention still keeps. Receive, ReceiveBatch and Messages return the messages as the
+// stream consumer does, but there is no Ack. Instead, Checkpoint returns the position of the
+// messages that the application has received so far, one position for each segment, as an atomic
+// snapshot. A message that the consumer has buffered but Receive has not returned yet is not in the
+// checkpoint.
+//
+// Without CheckpointConsumerOptions.ConsumerGroup, the consumer reads every segment of the topic
+// itself. It reads a segment that a split or a merge creates only once each of its parents has been
+// read to its end, so the messages of a key stay in order across them. With a ConsumerGroup, the
+// consumers that share the group, in any process, divide the segments among them through the topic's
+// controller. A member reads each segment that it is given on its own, from the start position, so
+// the messages of a key are not kept in order across a split or a merge, and no position of the
+// group is stored anywhere.
+//
+// The checkpoint is a value that the application stores itself: Bytes serializes it, in the layout
+// of Java V5's CheckpointV5, and ParseCheckpoint reads it back. Passing it as
+// CheckpointConsumerOptions.StartPosition resumes after the messages that it covers. A segment that
+// the checkpoint holds no position for is read from its first message. EarliestCheckpoint starts
+// every segment at its first message. The zero Checkpoint is LatestCheckpoint, which covers the
+// segments that exist when the consumer is created: each of them starts after its last message when
+// the consumer attaches it, and a segment that a split or a merge creates afterwards is read from
+// its first message, with or without a ConsumerGroup. A member of a consumer group attaches a
+// segment once the controller assigns it to the member. A segment that existed when the member was
+// created and that a rebalance moves to it later starts after its last message at that moment,
+// which skips the messages written to it before: a stored checkpoint is the way to resume without a
+// gap. A segment created afterwards is read from its first message even when a rebalance moves it,
+// so its messages can be delivered again. Checkpoint still answers after Close, so an application
+// can close the consumer and then store the final checkpoint.
+//
+// In the example, process, store and load stand for the application's own functions:
+//
+//	c, err := pulsarv5.NewCheckpointConsumer(ctx, client, pulsarv5.StringSchema(),
+//		pulsarv5.CheckpointConsumerOptions{
+//			Topic:         "topic://public/default/orders",
+//			StartPosition: pulsarv5.EarliestCheckpoint(),
+//		})
+//	if err != nil {
+//		return err
+//	}
+//	defer c.Close()
+//	for m, err := range c.Messages(ctx) {
+//		if err != nil {
+//			return err
+//		}
+//		v, err := m.Value()
+//		if err != nil {
+//			return err
+//		}
+//		process(v)
+//		// Store the position, here after every message, to resume after it later:
+//		cp := c.Checkpoint()
+//		if err := store(cp.Bytes()); err != nil {
+//			return err
+//		}
+//	}
+//
+// To resume, parse the stored bytes and pass them as the start position:
+//
+//	saved, err := load()
+//	if err != nil {
+//		return err
+//	}
+//	cp, err := pulsarv5.ParseCheckpoint(saved)
+//	if err != nil {
+//		return err
+//	}
+//	c, err = pulsarv5.NewCheckpointConsumer(ctx, client, pulsarv5.StringSchema(),
+//		pulsarv5.CheckpointConsumerOptions{Topic: "topic://public/default/orders", StartPosition: cp})
+//
 // # Errors
 //
 // The errors of the package have a category, which errors.Is matches against the Err* sentinels,

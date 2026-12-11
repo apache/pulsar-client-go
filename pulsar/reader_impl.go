@@ -118,6 +118,9 @@ func newReader(client *client, options ReaderOptions) (Reader, error) {
 		AutoAckIncompleteChunk:      options.AutoAckIncompleteChunk,
 		startMessageID:              startMessageID,
 		StartMessageIDInclusive:     options.StartMessageIDInclusive,
+		segment:                     options.segment,
+		// A segment reader starts with a small queue that grows with the application's pace.
+		EnableAutoScaledReceiverQueueSize: options.segment != nil,
 	}
 
 	reader := &reader{

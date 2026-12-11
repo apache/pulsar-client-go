@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/backoff"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 // ReaderMessage packages Reader and Message as a struct to use.
@@ -103,6 +104,9 @@ type ReaderOptions struct {
 	// AutoAckIncompleteChunk sets whether reader auto acknowledges incomplete chunked message when it should
 	// be removed (e.g.the chunked message pending queue is full). (default: false)
 	AutoAckIncompleteChunk bool
+
+	// segment is set by the V5 client to read a single scalable-topic segment.
+	segment *v5bridge.SegmentConsumerOptions
 }
 
 // Reader can be used to scan through all the messages currently available in a topic.

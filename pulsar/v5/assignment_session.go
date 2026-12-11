@@ -55,7 +55,8 @@ type assignmentSession struct {
 	topic        string
 	subscription string
 	consumerName string
-	consumerID   uint64 // fixed for the session
+	consumerType pb.ScalableConsumerType // how the session registers: STREAM or CHECKPOINT
+	consumerID   uint64                  // fixed for the session
 	onAssignment func(*assignment)
 	timeout      time.Duration // bounds each locate and each wait for a subscribe response
 	log          log.Logger
@@ -146,7 +147,7 @@ func (h *assignmentHandler) ScalableSessionClosed() {
 }
 
 func newAssignmentSession(c *Client, topic, subscription, consumerName string,
-	onAssignment func(*assignment)) *assignmentSession {
+	consumerType pb.ScalableConsumerType, onAssignment func(*assignment)) *assignmentSession {
 	consumerID := c.internals.RPCClient.NewConsumerID()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &assignmentSession{
@@ -154,6 +155,7 @@ func newAssignmentSession(c *Client, topic, subscription, consumerName string,
 		topic:        topic,
 		subscription: subscription,
 		consumerName: consumerName,
+		consumerType: consumerType,
 		consumerID:   consumerID,
 		onAssignment: onAssignment,
 		timeout:      c.internals.OperationTimeout,
@@ -428,7 +430,7 @@ func (s *assignmentSession) subscribe(target controllerTarget, err error) {
 			Subscription: proto.String(s.subscription),
 			ConsumerName: proto.String(s.consumerName),
 			ConsumerId:   proto.Uint64(s.consumerID),
-			ConsumerType: pb.ScalableConsumerType_STREAM.Enum(),
+			ConsumerType: s.consumerType.Enum(),
 		},
 	}, func(cmd *pb.BaseCommand, err error) {
 		s.post(sessionEvent{attempt: attempt, kind: eventResponse, cmd: cmd, err: err})

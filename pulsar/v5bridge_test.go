@@ -612,3 +612,61 @@ func TestClientInternalsTLSEnabled(t *testing.T) {
 		c.Close()
 	}
 }
+
+func TestCreateSegmentReaderRejectsWrongTypes(t *testing.T) {
+	c, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650"})
+	require.NoError(t, err)
+	defer c.Close()
+
+	_, err = v5bridge.CreateSegmentReader(42, ReaderOptions{}, v5bridge.SegmentConsumerOptions{})
+	var perr *Error
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, InvalidConfiguration, perr.Result())
+
+	_, err = v5bridge.CreateSegmentReader(c, ConsumerOptions{}, v5bridge.SegmentConsumerOptions{})
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, InvalidConfiguration, perr.Result())
+}
+
+func TestReachedEndOfTopicOfNonReader(t *testing.T) {
+	assert.False(t, v5bridge.ReachedEndOfTopic(42))
+	assert.False(t, v5bridge.ReachedEndOfTopic(nil))
+}
+
+func TestHasNextOrErrOfNonReader(t *testing.T) {
+	for _, rd := range []any{42, nil, (*reader)(nil), &reader{}, &reader{c: &consumer{}}} {
+		hasNext, err := v5bridge.HasNextOrErr(rd)
+		assert.False(t, hasNext, "%#v", rd)
+		require.Error(t, err, "%#v", rd)
+		assert.NotErrorIs(t, err, v5bridge.ErrReaderClosed, "%#v", rd)
+	}
+}
+
+func TestHasNextOrErrOfSegmentReader(t *testing.T) {
+	readerOf := func(pc *partitionConsumer) *reader {
+		c := &consumer{}
+		c.consumers.Store([]*partitionConsumer{pc})
+		return &reader{c: c}
+	}
+
+	t.Run("closed", func(t *testing.T) {
+		pc := &partitionConsumer{log: log.DefaultNopLogger()}
+		pc.setConsumerState(consumerClosed)
+		hasNext, err := v5bridge.HasNextOrErr(readerOf(pc))
+		assert.False(t, hasNext)
+		require.ErrorIs(t, err, v5bridge.ErrReaderClosed)
+		assert.False(t, pc.hasNext(), "hasNext reports the failure as false")
+	})
+
+	t.Run("message left", func(t *testing.T) {
+		// The last message in the broker, known already, is after the last one read: no lookup.
+		pc := &partitionConsumer{log: log.DefaultNopLogger()}
+		pc.setConsumerState(consumerReady)
+		pc.lastDequeuedMsg = newTrackingMessageID(5, 1, -1, 0, 0, nil)
+		pc.lastMessageInBroker = newTrackingMessageID(5, 2, -1, 0, 0, nil)
+		hasNext, err := v5bridge.HasNextOrErr(readerOf(pc))
+		require.NoError(t, err)
+		assert.True(t, hasNext)
+		assert.True(t, pc.hasNext())
+	})
+}

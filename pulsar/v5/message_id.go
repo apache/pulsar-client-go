@@ -136,18 +136,32 @@ func ParseMessageID(b []byte) (MessageID, error) {
 }
 
 func malformedID(msg string, cause error) error {
-	return newError(CategoryInvalidConfiguration, "invalid MessageID data: "+msg, cause)
+	return malformed("MessageID", msg, cause)
+}
+
+func malformed(label, msg string, cause error) error {
+	return newError(CategoryInvalidConfiguration, "invalid "+label+" data: "+msg, cause)
 }
 
 type idReader struct {
 	b []byte
+	// label names what is being read in errors; empty means MessageID.
+	label string
+}
+
+// fail returns the error for malformed data.
+func (r *idReader) fail(msg string, cause error) error {
+	if r.label == "" {
+		return malformedID(msg, cause)
+	}
+	return malformed(r.label, msg, cause)
 }
 
 func (r *idReader) remaining() int { return len(r.b) }
 
 func (r *idReader) i64() (int64, error) {
 	if len(r.b) < 8 {
-		return 0, malformedID("truncated", nil)
+		return 0, r.fail("truncated", nil)
 	}
 	v := int64(binary.BigEndian.Uint64(r.b))
 	r.b = r.b[8:]
@@ -156,7 +170,7 @@ func (r *idReader) i64() (int64, error) {
 
 func (r *idReader) i32() (int32, error) {
 	if len(r.b) < 4 {
-		return 0, malformedID("truncated", nil)
+		return 0, r.fail("truncated", nil)
 	}
 	v := int32(binary.BigEndian.Uint32(r.b))
 	r.b = r.b[4:]
@@ -174,7 +188,7 @@ func (r *idReader) block(what string) ([]byte, error) {
 
 func (r *idReader) take(n int32, what string) ([]byte, error) {
 	if n < 0 || int(n) > len(r.b) {
-		return nil, malformedID("bad "+what+" length", nil)
+		return nil, r.fail("bad "+what+" length", nil)
 	}
 	out := r.b[:n]
 	r.b = r.b[n:]
@@ -188,7 +202,7 @@ func (r *idReader) v4ID(what string) (pulsar.MessageID, error) {
 	}
 	mid, err := pulsar.DeserializeMessageID(raw)
 	if err != nil {
-		return nil, malformedID("bad "+what, err)
+		return nil, r.fail("bad "+what, err)
 	}
 	return mid, nil
 }
@@ -199,7 +213,7 @@ func (r *idReader) segmentVector() (map[int64]pulsar.MessageID, error) {
 		return nil, err
 	}
 	if count < 0 {
-		return nil, malformedID("bad segment count", nil)
+		return nil, r.fail("bad segment count", nil)
 	}
 	out := make(map[int64]pulsar.MessageID)
 	for i := int32(0); i < count; i++ {
@@ -223,7 +237,7 @@ func (r *idReader) parentTopic() (*string, error) {
 		return nil, err
 	}
 	if n < -1 {
-		return nil, malformedID("bad parent-topic length", nil)
+		return nil, r.fail("bad parent-topic length", nil)
 	}
 	if n == -1 {
 		return nil, nil
@@ -243,7 +257,7 @@ func (r *idReader) multiTopicVector() (map[string]map[int64]pulsar.MessageID, er
 		return nil, err
 	}
 	if n < -1 {
-		return nil, malformedID("bad topic count", nil)
+		return nil, r.fail("bad topic count", nil)
 	}
 	if n == -1 {
 		return nil, nil

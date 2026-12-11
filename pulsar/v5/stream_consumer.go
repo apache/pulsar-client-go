@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
@@ -231,7 +232,8 @@ func SubscribeStream[T any](ctx context.Context, c *Client, s *Schema[T],
 		return nil, newError(CategoryInvalidConfiguration, "a schema is required", nil)
 	}
 	consumer := newStreamConsumer(c, s, o, nil, nil)
-	session := newAssignmentSession(c, o.Topic, o.Subscription, consumer.Name(), consumer.onAssignment)
+	session := newAssignmentSession(c, o.Topic, o.Subscription, consumer.Name(),
+		pb.ScalableConsumerType_STREAM, consumer.onAssignment)
 	consumer.session = session
 	topic, initial, err := session.start(ctx)
 	if err == nil {
