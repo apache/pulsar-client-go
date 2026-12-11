@@ -18,9 +18,11 @@
 package pulsar
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/url"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -257,6 +259,78 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 				5*time.Second, 10*time.Millisecond)
 			assert.Zero(t, pc.incomingMessages.Load())
 		})
+	}
+}
+
+// TestCloseReturnsWhileReconnectWaitsForMissingDispatcher verifies that
+// partitionConsumer.Close() returns even while the consumer's events loop is
+// reconnecting and waiting for the dispatcher to serve clearQueueCh.
+//
+// internalTopicSubscribeToPartitions creates partition consumers with
+// startDispatcher=false and, when one partition fails to subscribe, closes the
+// consumers it already created without starting their dispatchers. A consumer
+// that is reconnecting at that point runs grabConn -> clearReceiverQueue ->
+// clearQueueAndGetNextMessage, which blocks sending on the unbuffered
+// clearQueueCh because only the dispatcher receives from it. Close() then
+// waits forever for the events loop to process its close request, so Subscribe
+// and CreateReader on a partitioned topic hang instead of returning an error.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1666
+func TestCloseReturnsWhileReconnectWaitsForMissingDispatcher(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	pool := &grabConnMockPool{cnx: cnx}
+
+	c := &client{
+		cnxPool:   pool,
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+		memLimit:  internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+	}
+
+	opts := &partitionConsumerOpts{
+		topic:        "persistent://public/default/test",
+		subscription: "sub",
+	}
+	// Create the consumer without a dispatcher, as
+	// internalTopicSubscribeToPartitions does before all partitions subscribed.
+	pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+		newTestMetrics(), false)
+	require.NoError(t, err)
+
+	// The broker closed the connection: the events loop reconnects, reaches
+	// grabConn -> clearReceiverQueue and blocks sending on clearQueueCh, which
+	// has no receiver because the dispatcher was never started.
+	pc.connectClosedCh <- &connectionClosed{}
+
+	// Wait until the events loop is parked on that send. Only the events loop
+	// goroutine can be inside clearQueueAndGetNextMessage: the initial grabConn
+	// of newPartitionConsumer already finished.
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		return bytes.Contains(buf[:n], []byte("clearQueueAndGetNextMessage"))
+	}, 30*time.Second, 10*time.Millisecond)
+
+	// Close() must return. It cancels the consumer context and queues a close
+	// request on eventsCh, but the events loop never serves it while it waits
+	// for the dispatcher to receive from clearQueueCh.
+	closed := make(chan struct{})
+	go func() {
+		pc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("pc.Close() did not return: the events loop is stuck sending on " +
+			"clearQueueCh with no dispatcher to receive it")
 	}
 }
 

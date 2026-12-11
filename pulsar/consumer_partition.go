@@ -2944,9 +2944,15 @@ func (pc *partitionConsumer) clearQueueAndGetNextMessage() *trackingMessageID {
 	wg.Add(1)
 	var msgID *trackingMessageID
 
-	pc.clearQueueCh <- func(id *trackingMessageID) {
+	select {
+	case pc.clearQueueCh <- func(id *trackingMessageID) {
 		msgID = id
 		wg.Done()
+	}:
+	// Close() cancels the context first. Without it, the events loop would wait
+	// forever for a dispatcher that may never have been started.
+	case <-pc.ctx.Done():
+		return nil
 	}
 
 	wg.Wait()
