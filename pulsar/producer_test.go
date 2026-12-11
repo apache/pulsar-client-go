@@ -3156,7 +3156,7 @@ func TestSelectConnectionForSameProducer(t *testing.T) {
 	conn := partitionProducerImp._getConn()
 
 	for i := 0; i < 5; i++ {
-		partitionProducerImp.grabCnx("")
+		partitionProducerImp.grabCnx(assignedBrokerTarget{})
 		currentConn := partitionProducerImp._getConn()
 		assert.Equal(t, conn.ID(), currentConn.ID(),
 			"The producer uses a different connection when reconnecting")
