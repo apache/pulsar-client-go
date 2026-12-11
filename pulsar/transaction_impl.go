@@ -191,17 +191,13 @@ func (txn *transaction) registerProducerTopic(topic string) error {
 	if err := txn.verifyOpen(); err != nil {
 		return err
 	}
-	_, ok := txn.registerPartitions[topic]
-	if !ok {
-		txn.mu.Lock()
-		defer txn.mu.Unlock()
-		if _, ok = txn.registerPartitions[topic]; !ok {
-			err := txn.tcClient.addPublishPartitionToTxn(&txn.txnID, []string{topic})
-			if err != nil {
-				return err
-			}
-			txn.registerPartitions[topic] = true
+	txn.mu.Lock()
+	defer txn.mu.Unlock()
+	if !txn.registerPartitions[topic] {
+		if err := txn.tcClient.addPublishPartitionToTxn(&txn.txnID, []string{topic}); err != nil {
+			return err
 		}
+		txn.registerPartitions[topic] = true
 	}
 	return nil
 }
@@ -214,17 +210,13 @@ func (txn *transaction) registerAckTopic(topic string, subName string) error {
 		topic:        topic,
 		subscription: subName,
 	}
-	_, ok := txn.registerAckSubscriptions[sub]
-	if !ok {
-		txn.mu.Lock()
-		defer txn.mu.Unlock()
-		if _, ok = txn.registerAckSubscriptions[sub]; !ok {
-			err := txn.tcClient.addSubscriptionToTxn(&txn.txnID, topic, subName)
-			if err != nil {
-				return err
-			}
-			txn.registerAckSubscriptions[sub] = true
+	txn.mu.Lock()
+	defer txn.mu.Unlock()
+	if !txn.registerAckSubscriptions[sub] {
+		if err := txn.tcClient.addSubscriptionToTxn(&txn.txnID, topic, subName); err != nil {
+			return err
 		}
+		txn.registerAckSubscriptions[sub] = true
 	}
 	return nil
 }

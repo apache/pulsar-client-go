@@ -19,6 +19,8 @@ package pulsar
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,5 +74,59 @@ func TestTransactionPassesContextToEndTxn(t *testing.T) {
 			assert.Equal(t, tc.action, fake.calls[0].action)
 			assert.Equal(t, tc.state, txn.GetState())
 		})
+	}
+}
+
+// registerCountingCoordinator counts the registrations that reach the coordinator.
+type registerCountingCoordinator struct {
+	recordingTxnCoordinator
+	mu     sync.Mutex
+	topics map[string]int
+	subs   map[subscription]int
+}
+
+func (r *registerCountingCoordinator) addPublishPartitionToTxn(_ *TxnID, partitions []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range partitions {
+		r.topics[p]++
+	}
+	return nil
+}
+
+func (r *registerCountingCoordinator) addSubscriptionToTxn(_ *TxnID, topic string, sub string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.subs[subscription{topic: topic, subscription: sub}]++
+	return nil
+}
+
+func TestTransactionRegisterTopicConcurrently(t *testing.T) {
+	fake := &registerCountingCoordinator{topics: map[string]int{}, subs: map[subscription]int{}}
+	txn := newTransactionWith(TxnID{MostSigBits: 1, LeastSigBits: 2}, fake, time.Second,
+		log.DefaultNopLogger(), time.Minute)
+
+	const goroutines, kinds = 32, 5
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range kinds {
+				topic := fmt.Sprintf("topic-%d", (g+k)%kinds)
+				assert.NoError(t, txn.registerProducerTopic(topic))
+				assert.NoError(t, txn.registerAckTopic(topic, fmt.Sprintf("sub-%d", (g+k)%kinds)))
+			}
+		}()
+	}
+	wg.Wait()
+
+	assert.Len(t, fake.topics, kinds)
+	assert.Len(t, fake.subs, kinds)
+	for topic, n := range fake.topics {
+		assert.Equal(t, 1, n, "topic %s is registered once", topic)
+	}
+	for sub, n := range fake.subs {
+		assert.Equal(t, 1, n, "subscription %v is registered once", sub)
 	}
 }
