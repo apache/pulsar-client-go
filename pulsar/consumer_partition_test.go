@@ -1451,12 +1451,12 @@ func TestDelayedConnectedNotificationDoesNotGrantSecondWindow(t *testing.T) {
 	pc.connectClosedCh = make(chan *connectionClosed, 1)
 
 	// First subscription succeeds, but its notification is delayed.
-	require.NoError(t, pc.grabConn(""))
+	require.NoError(t, pc.grabConn(assignedBrokerTarget{}))
 	firstGen := <-pc.connectedCh
 
 	// The consumer drops and a second subscription takes over on the same
 	// pooled connection.
-	require.NoError(t, pc.grabConn(""))
+	require.NoError(t, pc.grabConn(assignedBrokerTarget{}))
 	secondGen := <-pc.connectedCh
 	require.Greater(t, secondGen, firstGen)
 
