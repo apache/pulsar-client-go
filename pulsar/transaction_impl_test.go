@@ -39,7 +39,8 @@ type endTxnCall struct {
 }
 
 type recordingTxnCoordinator struct {
-	calls []endTxnCall
+	calls  []endTxnCall
+	endErr error // what endTxn returns
 }
 
 func (r *recordingTxnCoordinator) addPublishPartitionToTxn(*TxnID, []string) error { return nil }
@@ -48,7 +49,16 @@ func (r *recordingTxnCoordinator) addSubscriptionToTxn(*TxnID, string, string) e
 
 func (r *recordingTxnCoordinator) endTxn(ctx context.Context, id *TxnID, action pb.TxnAction) error {
 	r.calls = append(r.calls, endTxnCall{ctx: ctx, id: *id, action: action})
-	return nil
+	return r.endErr
+}
+
+// actions returns the actions of the recorded endTxn calls.
+func (r *recordingTxnCoordinator) actions() []pb.TxnAction {
+	actions := make([]pb.TxnAction, 0, len(r.calls))
+	for _, c := range r.calls {
+		actions = append(actions, c.action)
+	}
+	return actions
 }
 
 type txnCtxKey struct{}
@@ -132,39 +142,71 @@ func TestTransactionRegisterTopicConcurrently(t *testing.T) {
 	}
 }
 
+// newRecordedTxn returns a transaction on a recordingTxnCoordinator whose endTxn returns endErr.
+func newRecordedTxn(endErr error, opTimeout time.Duration) (*transaction, *recordingTxnCoordinator) {
+	fake := &recordingTxnCoordinator{endErr: endErr}
+	txn := newTransactionWith(TxnID{MostSigBits: 1, LeastSigBits: 2}, fake, opTimeout,
+		log.DefaultNopLogger(), time.Minute)
+	return txn, fake
+}
+
+// newFailedTxn is newRecordedTxn with ops operations registered, the first of which failed.
+func newFailedTxn(t *testing.T, endErr error, ops int, opTimeout time.Duration) (*transaction,
+	*recordingTxnCoordinator) {
+	t.Helper()
+	txn, fake := newRecordedTxn(endErr, opTimeout)
+	for range ops {
+		require.NoError(t, txn.registerSendOrAckOp())
+	}
+	txn.endSendOrAckOp(errors.New("send failed"))
+	require.Equal(t, TxnError, txn.GetState())
+	return txn, fake
+}
+
+// requireResult requires that err is an *Error with the result want.
+func requireResult(t *testing.T, err error, want Result) {
+	t.Helper()
+	var e *Error
+	require.ErrorAs(t, err, &e)
+	require.Equal(t, want, e.Result(), "%v", err)
+}
+
+// goCall runs call on a new goroutine, and returns the channel that gets its result.
+func goCall(call func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	return done
+}
+
+// awaitCall returns the result of a call that goCall started. It fails the test if the result does
+// not arrive within a second.
+func awaitCall(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(time.Second):
+		require.FailNow(t, "the call does not return within a second")
+		return nil
+	}
+}
+
 // TestTransactionAbortAfterFailedOp checks that a transaction whose send or acknowledgment failed
 // cannot be committed, but can be aborted, which ends it on the coordinator.
 func TestTransactionAbortAfterFailedOp(t *testing.T) {
-	// failedTxn returns a transaction with ops operations registered, the first of which failed.
-	failedTxn := func(t *testing.T, ops int, opTimeout time.Duration) (*transaction, *recordingTxnCoordinator) {
-		t.Helper()
-		fake := &recordingTxnCoordinator{}
-		txn := newTransactionWith(TxnID{MostSigBits: 1, LeastSigBits: 2}, fake, opTimeout,
-			log.DefaultNopLogger(), time.Minute)
-		for range ops {
-			require.NoError(t, txn.registerSendOrAckOp())
-		}
-		txn.endSendOrAckOp(errors.New("send failed"))
-		require.Equal(t, TxnError, txn.GetState())
-		return txn, fake
-	}
-
 	t.Run("abort ends it", func(t *testing.T) {
-		txn, fake := failedTxn(t, 1, time.Second)
-		var e *Error
-		require.ErrorAs(t, txn.Commit(context.Background()), &e)
-		assert.Equal(t, InvalidStatus, e.Result())
+		txn, fake := newFailedTxn(t, nil, 1, time.Second)
+		requireResult(t, txn.Commit(context.Background()), InvalidStatus)
 		assert.Empty(t, fake.calls, "Commit does not reach the coordinator")
 		assert.Equal(t, TxnError, txn.GetState())
 
 		require.NoError(t, txn.Abort(context.Background()))
-		require.Len(t, fake.calls, 1)
-		assert.Equal(t, pb.TxnAction_ABORT, fake.calls[0].action)
+		assert.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, fake.actions())
 		assert.Equal(t, TxnAborted, txn.GetState())
 	})
 
 	t.Run("ended ctx keeps the error", func(t *testing.T) {
-		txn, fake := failedTxn(t, 2, time.Second)
+		txn, fake := newFailedTxn(t, nil, 2, time.Second)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		assert.ErrorIs(t, txn.Abort(ctx), context.Canceled, "an operation is still registered")
@@ -173,17 +215,101 @@ func TestTransactionAbortAfterFailedOp(t *testing.T) {
 
 		txn.endSendOrAckOp(nil)
 		require.NoError(t, txn.Abort(context.Background()))
-		require.Len(t, fake.calls, 1)
-		assert.Equal(t, pb.TxnAction_ABORT, fake.calls[0].action)
+		assert.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, fake.actions())
 		assert.Equal(t, TxnAborted, txn.GetState())
 	})
 
 	t.Run("op timeout keeps the error", func(t *testing.T) {
-		txn, fake := failedTxn(t, 2, 50*time.Millisecond)
-		var e *Error
-		require.ErrorAs(t, txn.Abort(context.Background()), &e)
-		assert.Equal(t, TimeoutError, e.Result())
+		txn, fake := newFailedTxn(t, nil, 2, 50*time.Millisecond)
+		requireResult(t, txn.Abort(context.Background()), TimeoutError)
 		assert.Equal(t, TxnError, txn.GetState())
 		assert.Empty(t, fake.calls)
 	})
+}
+
+// TestTransactionAbortAfterEndRejected checks that a transaction that the coordinator refused to end,
+// as one it no longer knows, refuses Abort at once instead of waiting for operations.
+func TestTransactionAbortAfterEndRejected(t *testing.T) {
+	notFound := newError(TransactionNoFoundError, "not found")
+	t.Run("commit", func(t *testing.T) {
+		txn, fake := newRecordedTxn(notFound, 5*time.Second)
+		requireResult(t, txn.Commit(context.Background()), TransactionNoFoundError)
+		require.Equal(t, TxnError, txn.GetState())
+
+		abort := goCall(func() error { return txn.Abort(context.Background()) })
+		requireResult(t, awaitCall(t, abort), InvalidStatus)
+		assert.Equal(t, []pb.TxnAction{pb.TxnAction_COMMIT}, fake.actions())
+		assert.Equal(t, TxnError, txn.GetState())
+	})
+
+	t.Run("abort after a failed op", func(t *testing.T) {
+		txn, fake := newFailedTxn(t, notFound, 1, 5*time.Second)
+		requireResult(t, txn.Abort(context.Background()), TransactionNoFoundError)
+		require.Equal(t, TxnError, txn.GetState())
+
+		abort := goCall(func() error { return txn.Abort(context.Background()) })
+		requireResult(t, awaitCall(t, abort), InvalidStatus)
+		assert.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, fake.actions())
+		assert.Equal(t, TxnError, txn.GetState())
+	})
+}
+
+// TestTransactionCommitRefusesOpFailedWhileWaiting checks that Commit does not commit a transaction
+// whose operation fails while Commit waits for it: the transaction is left in TxnError, and Abort
+// ends it.
+func TestTransactionCommitRefusesOpFailedWhileWaiting(t *testing.T) {
+	txn, fake := newRecordedTxn(nil, 5*time.Second)
+	require.NoError(t, txn.registerSendOrAckOp())
+	commit := goCall(func() error { return txn.Commit(context.Background()) })
+	require.Eventually(t, func() bool { return txn.GetState() == TxnCommitting }, time.Second, time.Millisecond)
+
+	txn.endSendOrAckOp(errors.New("send failed"))
+	requireResult(t, awaitCall(t, commit), InvalidStatus)
+	assert.Empty(t, fake.calls, "Commit does not reach the coordinator")
+	assert.Equal(t, TxnError, txn.GetState())
+
+	require.NoError(t, txn.Abort(context.Background()))
+	assert.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, fake.actions())
+	assert.Equal(t, TxnAborted, txn.GetState())
+}
+
+// TestTransactionCommitCancelledAfterOpFailed checks that a Commit whose ctx ends after an operation
+// failed, while it waits for another, leaves the transaction in TxnError rather than open.
+func TestTransactionCommitCancelledAfterOpFailed(t *testing.T) {
+	txn, fake := newRecordedTxn(nil, 5*time.Second)
+	require.NoError(t, txn.registerSendOrAckOp())
+	require.NoError(t, txn.registerSendOrAckOp())
+	ctx, cancel := context.WithCancel(context.Background())
+	commit := goCall(func() error { return txn.Commit(ctx) })
+	require.Eventually(t, func() bool { return txn.GetState() == TxnCommitting }, time.Second, time.Millisecond)
+
+	txn.endSendOrAckOp(errors.New("send failed"))
+	cancel()
+	assert.ErrorIs(t, awaitCall(t, commit), context.Canceled)
+	assert.Equal(t, TxnError, txn.GetState())
+
+	txn.endSendOrAckOp(nil)
+	require.NoError(t, txn.Abort(context.Background()))
+	assert.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, fake.actions())
+	assert.Equal(t, TxnAborted, txn.GetState())
+}
+
+// TestTransactionConcurrentAbortAfterFailedOp checks that an Abort that waits for the operations of a
+// transaction keeps it, also once one of them fails: a second Abort is refused at once, and the
+// first ends the transaction.
+func TestTransactionConcurrentAbortAfterFailedOp(t *testing.T) {
+	txn, fake := newRecordedTxn(nil, 5*time.Second)
+	require.NoError(t, txn.registerSendOrAckOp())
+	require.NoError(t, txn.registerSendOrAckOp())
+	first := goCall(func() error { return txn.Abort(context.Background()) })
+	require.Eventually(t, func() bool { return txn.GetState() == TxnAborting }, time.Second, time.Millisecond)
+
+	txn.endSendOrAckOp(errors.New("send failed"))
+	second := goCall(func() error { return txn.Abort(context.Background()) })
+	requireResult(t, awaitCall(t, second), InvalidStatus)
+
+	txn.endSendOrAckOp(nil)
+	require.NoError(t, awaitCall(t, first))
+	assert.Equal(t, TxnAborted, txn.GetState())
+	assert.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, fake.actions())
 }

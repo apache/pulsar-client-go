@@ -42,7 +42,8 @@ const (
 	// This means that all the operations with the transaction are aborted.
 	TxnAborted
 	// TxnError The state of the transaction will be TxnError after the operation of transaction get a non-retryable error.
-	// The transaction in TxnError state cannot be committed, but can be aborted.
+	// The transaction in TxnError state cannot be committed. It can be aborted if the error came from
+	// a failed send or acknowledgment, rather than from the coordinator refusing to end it.
 	TxnError
 	// TxnTimeout The state of the transaction will be TxnTimeout after the transaction timeout.
 	TxnTimeout
