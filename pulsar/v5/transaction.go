@@ -40,7 +40,8 @@ const (
 	TransactionStateCommitted
 	// TransactionStateAborted means that the transaction has been aborted.
 	TransactionStateAborted
-	// TransactionStateError means that an operation of the transaction failed for good.
+	// TransactionStateError means that an operation of the transaction failed for good. A
+	// transaction whose send or acknowledgment failed cannot be committed, but can be aborted.
 	TransactionStateError
 	// TransactionStateTimedOut means that the timeout of the transaction has passed.
 	TransactionStateTimedOut
@@ -98,14 +99,18 @@ func (c *Client) NewTransaction(ctx context.Context, timeout time.Duration) (*Tr
 	return &Transaction{v4: v4.(pulsar.Transaction)}, nil
 }
 
-// Commit commits the transaction. It waits for the coordinator until ctx ends. Committing or
-// aborting a transaction that is not open fails with ErrTransactionConflict.
+// Commit commits the transaction. It waits for the coordinator until ctx ends. Committing a
+// transaction that is not open fails with ErrTransactionConflict, also one in TransactionStateError,
+// whose send or acknowledgment failed: abort it, and retry the work in a new transaction.
 func (t *Transaction) Commit(ctx context.Context) error {
 	return fromV4Error(t.v4.Commit(ctx))
 }
 
-// Abort aborts the transaction. It waits for the coordinator until ctx ends. Committing or
-// aborting a transaction that is not open fails with ErrTransactionConflict.
+// Abort aborts the transaction. It waits for the coordinator until ctx ends. It also aborts a
+// transaction in TransactionStateError, whose send or acknowledgment failed, so that the coordinator
+// ends it at once rather than when it times out. Aborting a transaction that has ended, as when it
+// committed, aborted or timed out, or that is committing or aborting, fails with
+// ErrTransactionConflict.
 func (t *Transaction) Abort(ctx context.Context) error {
 	return fromV4Error(t.v4.Abort(ctx))
 }

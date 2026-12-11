@@ -42,6 +42,7 @@ const (
 	// This means that all the operations with the transaction are aborted.
 	TxnAborted
 	// TxnError The state of the transaction will be TxnError after the operation of transaction get a non-retryable error.
+	// The transaction in TxnError state cannot be committed, but can be aborted.
 	TxnError
 	// TxnTimeout The state of the transaction will be TxnTimeout after the transaction timeout.
 	TxnTimeout
@@ -60,7 +61,7 @@ type Transaction interface {
 	//Commit You can commit the transaction after all the sending/acknowledging operations with the transaction success.
 	Commit(context.Context) error
 	//Abort You can abort the transaction when you want to abort all the sending/acknowledging operations
-	// with the transaction.
+	// with the transaction, also after one of them failed and left the transaction in TxnError.
 	Abort(context.Context) error
 	//GetState Get the state of the transaction.
 	GetState() TxnState

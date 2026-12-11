@@ -147,11 +147,12 @@ func TestTxn_RegisterOpAndEndOp(t *testing.T) {
 	res = registerOpAndEndOp(t, tc, 3, 3, nil, false)
 	assert.Nil(t, res)
 	//3. Register an operation and end the operation with an error,
-	// and then the state of the transaction should be replaced to errored.
+	// and then the state of the transaction should be replaced to errored:
+	// the transaction cannot be committed, but can be aborted.
 	res = registerOpAndEndOp(t, tc, 4, 4, errors.New(""), true)
 	assert.Equal(t, res.(*Error).Result(), InvalidStatus)
 	res = registerOpAndEndOp(t, tc, 4, 4, errors.New(""), false)
-	assert.Equal(t, res.(*Error).Result(), InvalidStatus)
+	assert.Nil(t, res)
 }
 
 // Test the internal API, registerAckTopic and registerProducerTopic

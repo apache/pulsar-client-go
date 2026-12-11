@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -129,4 +130,60 @@ func TestTransactionRegisterTopicConcurrently(t *testing.T) {
 	for sub, n := range fake.subs {
 		assert.Equal(t, 1, n, "subscription %v is registered once", sub)
 	}
+}
+
+// TestTransactionAbortAfterFailedOp checks that a transaction whose send or acknowledgment failed
+// cannot be committed, but can be aborted, which ends it on the coordinator.
+func TestTransactionAbortAfterFailedOp(t *testing.T) {
+	// failedTxn returns a transaction with ops operations registered, the first of which failed.
+	failedTxn := func(t *testing.T, ops int, opTimeout time.Duration) (*transaction, *recordingTxnCoordinator) {
+		t.Helper()
+		fake := &recordingTxnCoordinator{}
+		txn := newTransactionWith(TxnID{MostSigBits: 1, LeastSigBits: 2}, fake, opTimeout,
+			log.DefaultNopLogger(), time.Minute)
+		for range ops {
+			require.NoError(t, txn.registerSendOrAckOp())
+		}
+		txn.endSendOrAckOp(errors.New("send failed"))
+		require.Equal(t, TxnError, txn.GetState())
+		return txn, fake
+	}
+
+	t.Run("abort ends it", func(t *testing.T) {
+		txn, fake := failedTxn(t, 1, time.Second)
+		var e *Error
+		require.ErrorAs(t, txn.Commit(context.Background()), &e)
+		assert.Equal(t, InvalidStatus, e.Result())
+		assert.Empty(t, fake.calls, "Commit does not reach the coordinator")
+		assert.Equal(t, TxnError, txn.GetState())
+
+		require.NoError(t, txn.Abort(context.Background()))
+		require.Len(t, fake.calls, 1)
+		assert.Equal(t, pb.TxnAction_ABORT, fake.calls[0].action)
+		assert.Equal(t, TxnAborted, txn.GetState())
+	})
+
+	t.Run("ended ctx keeps the error", func(t *testing.T) {
+		txn, fake := failedTxn(t, 2, time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		assert.ErrorIs(t, txn.Abort(ctx), context.Canceled, "an operation is still registered")
+		assert.Equal(t, TxnError, txn.GetState())
+		assert.Empty(t, fake.calls)
+
+		txn.endSendOrAckOp(nil)
+		require.NoError(t, txn.Abort(context.Background()))
+		require.Len(t, fake.calls, 1)
+		assert.Equal(t, pb.TxnAction_ABORT, fake.calls[0].action)
+		assert.Equal(t, TxnAborted, txn.GetState())
+	})
+
+	t.Run("op timeout keeps the error", func(t *testing.T) {
+		txn, fake := failedTxn(t, 2, 50*time.Millisecond)
+		var e *Error
+		require.ErrorAs(t, txn.Abort(context.Background()), &e)
+		assert.Equal(t, TimeoutError, e.Result())
+		assert.Equal(t, TxnError, txn.GetState())
+		assert.Empty(t, fake.calls)
+	})
 }

@@ -130,20 +130,33 @@ func (txn *transaction) Commit(ctx context.Context) error {
 	return err
 }
 
+// Abort aborts the transaction. It also aborts a transaction in TxnError, one whose send or
+// acknowledgment failed, which Commit refuses: the coordinator then ends it at once rather than when
+// it times out. If ctx ends, or opTimeout passes, before the registered operations complete, Abort
+// fails and the state goes back to what it was, except that an open transaction becomes TxnTimeout
+// when opTimeout passes, as with Commit.
 func (txn *transaction) Abort(ctx context.Context) error {
-	if !(txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnAborting))) {
-		txnState := txn.state.Load()
-		return newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txnState)))
+	from := TxnOpen
+	if !txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnAborting)) {
+		from = TxnError
+		if !txn.state.CompareAndSwap(int32(TxnError), int32(TxnAborting)) {
+			txnState := txn.state.Load()
+			return newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txnState)))
+		}
 	}
 
 	// Wait for all operations to complete
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.state.Store(int32(TxnOpen))
+		txn.state.Store(int32(from))
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
-		txn.state.Store(int32(TxnTimeout))
+		if from == TxnOpen {
+			txn.state.Store(int32(TxnTimeout))
+		} else {
+			txn.state.Store(int32(TxnError))
+		}
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
 	// Send abort transaction command to transaction coordinator
