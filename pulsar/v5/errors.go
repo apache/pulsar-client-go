@@ -149,8 +149,15 @@ func fromV4Error(err error) error {
 		return nil
 	}
 	var v5err *Error
-	if errors.As(err, &v5err) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.As(err, &v5err) {
+		return err
+	}
+	// A transaction error comes before the ctx passthrough: when the coordinator's own timeout
+	// ends a registration, v4 joins the ctx error to ErrTransaction, though the caller's ctx is live.
+	if errors.Is(err, pulsar.ErrTransaction) {
+		return newError(CategoryTransactionConflict, "", err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	var txnErr *v5bridge.TxnServerError
@@ -162,8 +169,6 @@ func fromV4Error(err error) error {
 		return newError(categoryFromV4Result(v4err.Result()), "", err)
 	}
 	switch {
-	case errors.Is(err, pulsar.ErrTransaction):
-		return newError(CategoryTransactionConflict, "", err)
 	case errors.Is(err, internal.ErrRequestTimeOut):
 		return newError(CategoryTimeout, "", err)
 	case isConnectionClosed(err):

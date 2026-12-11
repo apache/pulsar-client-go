@@ -187,6 +187,11 @@ type ProducerMessage[T any] struct {
 	DeliverAfter time.Duration
 	// DeliverAt delays delivery until the given time.
 	DeliverAt time.Time
+	// Transaction, when set, makes the send part of the transaction: consumers receive the
+	// message only once the transaction commits, and never if it aborts. Wait for the send to
+	// complete (Send returns, the SendAsync callback runs, or Flush returns) before calling
+	// Commit. A send that fails makes Commit fail.
+	Transaction *Transaction
 	// ReplicationClusters, when set, restricts the clusters the message is replicated to.
 	ReplicationClusters []string
 }
@@ -534,6 +539,9 @@ func toV4Message[T any](s *Schema[T], m *ProducerMessage[T]) (*pulsar.ProducerMe
 		DeliverAfter:        m.DeliverAfter,
 		DeliverAt:           m.DeliverAt,
 		ReplicationClusters: slices.Clone(m.ReplicationClusters),
+	}
+	if m.Transaction != nil {
+		v.Transaction = m.Transaction.v4
 	}
 	if m.SequenceID != nil {
 		seq := *m.SequenceID

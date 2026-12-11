@@ -512,3 +512,35 @@ func TestStartWatchTimeout(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded, "the caller's deadline applies")
 	assert.NotErrorIs(t, err, ErrTimeout, "the caller's context error passes through")
 }
+
+// TestProducerPassesTransaction covers the transaction of a message reaching the segment producer
+// as the v4 transaction, and a message without one reaching it with none.
+func TestProducerPassesTransaction(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) { f.hold = true }
+	p := newFakeProducer(t, fs, time.Second)
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+
+	for _, m := range []*ProducerMessage[string]{
+		{Value: "in-txn", Transaction: txn},
+		{Value: "plain"},
+	} {
+		go func() { _, _ = p.Send(context.Background(), m) }()
+	}
+	require.Eventually(t, func() bool { return fs.get(1) != nil && fs.get(1).heldCount() == 2 },
+		5*time.Second, time.Millisecond, "the segment producer has both messages")
+
+	got := make(map[string]pulsar.Transaction)
+	f := fs.get(1)
+	f.mu.Lock()
+	for _, h := range f.held {
+		got[string(h.msg.Payload)] = h.msg.Transaction
+	}
+	f.mu.Unlock()
+	assert.Same(t, txn.v4, got["in-txn"])
+	assert.Nil(t, got["plain"])
+	f.completeHeld()
+}
+
+// fakeV4Transaction stands in for a v4 transaction: the producer only passes it on.
+type fakeV4Transaction struct{ pulsar.Transaction }

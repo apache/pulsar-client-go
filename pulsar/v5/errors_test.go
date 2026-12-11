@@ -109,6 +109,7 @@ func v4CommitError(t *testing.T, code pb.ServerError) error {
 func TestTransactionErrorsMapToConflict(t *testing.T) {
 	for name, err := range map[string]error{
 		"v4 transaction error":  errors.Join(pulsar.ErrTransaction, errors.New("x")),
+		"transaction timeout":   errors.Join(pulsar.ErrTransaction, context.DeadlineExceeded),
 		"invalid status":        v4CommitError(t, pb.ServerError_InvalidTxnStatus),
 		"transaction not found": v4CommitError(t, pb.ServerError_TransactionNotFound),
 		"server error":          &v5bridge.TxnServerError{Code: pb.ServerError_TransactionConflict},
