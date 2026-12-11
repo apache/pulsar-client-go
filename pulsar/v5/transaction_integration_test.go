@@ -19,8 +19,12 @@ package pulsarv5
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -54,18 +58,20 @@ func TestTransactionLifecycle(t *testing.T) {
 	assert.ErrorIs(t, txn.Commit(ctx), ErrTransactionConflict)
 }
 
-// txnSendFixture is a pinned 2-segment topic with a producer and a stream consumer at Earliest.
+// txnSendFixture is a pinned topic with a producer and a stream consumer at Earliest.
 type txnSendFixture struct {
 	c        *Client
+	topic    string
 	producer *Producer[string]
 	consumer *StreamConsumer[string]
 }
 
-func newTxnSendFixture(t *testing.T, po ProducerOptions) *txnSendFixture {
+// newTxnSendFixture makes a txnSendFixture on a new topic with the given number of segments.
+func newTxnSendFixture(t *testing.T, segments int, po ProducerOptions) *txnSendFixture {
 	t.Helper()
 	c := newTestClient(t)
 	topic := newTopicName(t, "txn-send")
-	createScalableTopic(t, topic, 2)
+	createScalableTopic(t, topic, segments)
 	pinSegments(t, c, topic)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -76,17 +82,20 @@ func newTxnSendFixture(t *testing.T, po ProducerOptions) *txnSendFixture {
 	p, err := NewProducer(ctx, c, StringSchema(), po)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = p.Close() })
-	return &txnSendFixture{c: c, producer: p, consumer: consumer}
+	return &txnSendFixture{c: c, topic: topic, producer: p, consumer: consumer}
 }
 
-// receive returns the values received within d, until a Receive times out.
-func (f *txnSendFixture) receive(t *testing.T, d time.Duration) []string {
+// quietPeriod is how long a consumer is given to receive the messages that must not arrive.
+const quietPeriod = 2 * time.Second
+
+// receiveFor returns the values that s receives within d, until a Receive times out.
+func receiveFor(t *testing.T, s *StreamConsumer[string], d time.Duration) []string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	var got []string
 	for {
-		m, err := f.consumer.Receive(ctx)
+		m, err := s.Receive(ctx)
 		if err != nil {
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			return got
@@ -95,6 +104,28 @@ func (f *txnSendFixture) receive(t *testing.T, d time.Duration) []string {
 		require.NoError(t, err)
 		got = append(got, v)
 	}
+}
+
+// receiveAll receives n values from s, each within 10 s, and returns them with the values that s
+// receives within quietPeriod after them, which delivering each message once leaves empty. It
+// acknowledges each message cumulatively: the controller gives the subscription the children of a
+// split segment only once the segment is acknowledged to its end.
+func receiveAll(t *testing.T, s *StreamConsumer[string], n int) []string {
+	t.Helper()
+	got := make([]string, 0, n)
+	for len(got) < n {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		m, err := s.Receive(ctx)
+		if err == nil {
+			err = s.AckCumulative(ctx, m.ID())
+		}
+		cancel()
+		require.NoError(t, err, "received and acknowledged %d of %d messages", len(got), n)
+		v, err := m.Value()
+		require.NoError(t, err)
+		got = append(got, v)
+	}
+	return append(got, receiveFor(t, s, quietPeriod)...)
 }
 
 func (f *txnSendFixture) begin(t *testing.T) *Transaction {
@@ -106,40 +137,44 @@ func (f *txnSendFixture) begin(t *testing.T) *Transaction {
 	return txn
 }
 
-func (f *txnSendFixture) sendKeyed(t *testing.T, txn *Transaction, n int) []string {
+// sendKeyed sends the values txn-<i> with the keys k-<i> in txn, for i from from to to-1, waiting for
+// each send. It returns the values, and the segment of each published message.
+func (f *txnSendFixture) sendKeyed(t *testing.T, txn *Transaction, from, to int) ([]string, []int64) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	want := make([]string, 0, n)
-	for i := range n {
+	want := make([]string, 0, to-from)
+	segs := make([]int64, 0, to-from)
+	for i := from; i < to; i++ {
 		v := fmt.Sprintf("txn-%d", i)
-		_, err := f.producer.Send(ctx, &ProducerMessage[string]{Key: fmt.Sprintf("k-%d", i), Value: v, Transaction: txn})
+		id, err := f.producer.Send(ctx, &ProducerMessage[string]{Key: fmt.Sprintf("k-%d", i), Value: v, Transaction: txn})
 		require.NoError(t, err)
 		want = append(want, v)
+		segs = append(segs, id.segment())
 	}
-	return want
+	return want, segs
 }
 
 func TestTransactionalSendCommit(t *testing.T) {
-	f := newTxnSendFixture(t, ProducerOptions{})
+	f := newTxnSendFixture(t, 2, ProducerOptions{})
 	txn := f.begin(t)
-	want := f.sendKeyed(t, txn, 10)
-	assert.Empty(t, f.receive(t, time.Second), "nothing is delivered before the commit")
+	want, _ := f.sendKeyed(t, txn, 0, 10)
+	assert.Empty(t, receiveFor(t, f.consumer, time.Second), "nothing is delivered before the commit")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	require.NoError(t, txn.Commit(ctx))
 
-	got := f.receive(t, 10*time.Second)
+	got := receiveFor(t, f.consumer, 10*time.Second)
 	sort.Strings(got)
 	sort.Strings(want)
 	assert.Equal(t, want, got, "every message arrives exactly once")
 }
 
 func TestTransactionalSendAbort(t *testing.T) {
-	f := newTxnSendFixture(t, ProducerOptions{})
+	f := newTxnSendFixture(t, 2, ProducerOptions{})
 	txn := f.begin(t)
-	f.sendKeyed(t, txn, 10)
+	f.sendKeyed(t, txn, 0, 10)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -147,11 +182,11 @@ func TestTransactionalSendAbort(t *testing.T) {
 	_, err := f.producer.Send(ctx, &ProducerMessage[string]{Key: "plain", Value: "plain"})
 	require.NoError(t, err)
 
-	assert.Equal(t, []string{"plain"}, f.receive(t, 5*time.Second), "only the plain message is delivered")
+	assert.Equal(t, []string{"plain"}, receiveFor(t, f.consumer, 5*time.Second), "only the plain message is delivered")
 }
 
 func TestTransactionalSendKeepsBatchesApart(t *testing.T) {
-	f := newTxnSendFixture(t, ProducerOptions{BatchingMaxPublishDelay: 100 * time.Millisecond})
+	f := newTxnSendFixture(t, 2, ProducerOptions{BatchingMaxPublishDelay: 100 * time.Millisecond})
 	txn := f.begin(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -182,7 +217,7 @@ func TestTransactionalSendKeepsBatchesApart(t *testing.T) {
 	mu.Unlock()
 	require.NoError(t, txn.Abort(ctx))
 
-	got := f.receive(t, 5*time.Second)
+	got := receiveFor(t, f.consumer, 5*time.Second)
 	sort.Strings(got)
 	sort.Strings(plain)
 	assert.Equal(t, plain, got, "exactly the plain messages are delivered")
@@ -288,7 +323,9 @@ func newStreamTxnFixture(t *testing.T, name string) *streamTxnFixture {
 	}
 	f.want = produceKeyed(t, newStringProducer(ctx, t, c, topic), 20, 1)
 	f.s = subscribeStringStream(ctx, t, c, f.opts)
-	f.msgs = receiveStream(ctx, t, f.s, len(f.want), false)
+	recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	f.msgs = receiveStream(recvCtx, t, f.s, len(f.want), false)
 	require.ElementsMatch(t, f.want, streamValues(t, f.msgs))
 	return f
 }
@@ -339,4 +376,238 @@ func TestStreamAckCumulativeWithTxnAbort(t *testing.T) {
 	defer cancel()
 	redelivered := receiveStream(ctx, t, again, len(f.want), false)
 	assert.ElementsMatch(t, f.want, streamValues(t, redelivered), "every message is redelivered")
+}
+
+// TestTransactionAtomicAcrossSplit splits the only segment of a topic halfway through the sends of a
+// transaction: either Commit succeeds and every message is delivered exactly once, or Commit fails
+// with ErrTransactionConflict and, after Abort, none is delivered (decision 8).
+func TestTransactionAtomicAcrossSplit(t *testing.T) {
+	f := newTxnSendFixture(t, 1, ProducerOptions{})
+	parent := scalableMetadata(t, f.topic).active()
+	require.Len(t, parent, 1)
+	txn := f.begin(t)
+
+	ctx := testContext(t)
+	const n = 200
+	var (
+		mu         sync.Mutex
+		errs       []error
+		perSegment = make(map[int64]int)
+	)
+	cb := func(id MessageID, _ *ProducerMessage[string], err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			perSegment[id.segment()]++
+		}
+	}
+	want := make([]string, 0, n)
+	for i := range n {
+		if i == n/2 {
+			splitSegment(t, f.topic, parent[0].SegmentID)
+		}
+		v := fmt.Sprintf("txn-%d", i)
+		f.producer.SendAsync(ctx, &ProducerMessage[string]{Key: fmt.Sprintf("k-%d", i), Value: v, Transaction: txn}, cb)
+		want = append(want, v)
+	}
+	require.NoError(t, f.producer.Flush(ctx))
+	mu.Lock()
+	failed := slices.Clone(errs)
+	counts := maps.Clone(perSegment)
+	mu.Unlock()
+
+	err := txn.Commit(ctx)
+	switch {
+	case err == nil:
+		t.Logf("branch: commit; messages per segment %v", counts)
+		assert.Empty(t, failed, "a send that fails makes Commit fail")
+		assert.ElementsMatch(t, want, receiveAll(t, f.consumer, n), "every message is delivered exactly once")
+	case errors.Is(err, ErrTransactionConflict):
+		t.Logf("branch: conflict (%v); messages per segment %v, %d sends failed, the first: %v",
+			err, counts, len(failed), failed[:min(1, len(failed))])
+		// A send that failed leaves the transaction in error, which Abort refuses as it refuses
+		// any transaction that is not open; the coordinator aborts it once it times out.
+		if abortErr := txn.Abort(ctx); abortErr != nil {
+			require.ErrorIs(t, abortErr, ErrTransactionConflict)
+			require.Equal(t, TransactionStateError, txn.State(), "Abort fails only for a transaction in error")
+		}
+		assert.Empty(t, receiveFor(t, f.consumer, quietPeriod), "no message is delivered")
+	default:
+		require.FailNow(t, "Commit either succeeds or fails with ErrTransactionConflict", "%v", err)
+	}
+}
+
+// TestTransactionSuccessorSegmentJoins sends in a transaction before and after a split that the
+// producer has followed: the children of the split segment join the transaction, and the commit
+// delivers the messages of both.
+func TestTransactionSuccessorSegmentJoins(t *testing.T) {
+	f := newTxnSendFixture(t, 1, ProducerOptions{})
+	parent := scalableMetadata(t, f.topic).active()
+	require.Len(t, parent, 1)
+	txn := f.begin(t)
+	want, segs := f.sendKeyed(t, txn, 0, 5)
+	for _, seg := range segs {
+		require.Equal(t, parent[0].SegmentID, seg, "a send before the split goes to the parent")
+	}
+
+	splitSegment(t, f.topic, parent[0].SegmentID)
+	children := scalableMetadata(t, f.topic).active()
+	require.Len(t, children, 2)
+	d := f.producer.dispatch
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.layout != nil && len(d.layout.active) == 2
+	}, 10*time.Second, 10*time.Millisecond, "the producer follows the split")
+
+	more, segs := f.sendKeyed(t, txn, 5, 10)
+	for _, seg := range segs {
+		require.Contains(t, []int64{children[0].SegmentID, children[1].SegmentID}, seg,
+			"a send after the split goes to a child")
+	}
+	want = append(want, more...)
+	assert.Empty(t, receiveFor(t, f.consumer, quietPeriod), "nothing is delivered before the commit")
+
+	require.NoError(t, txn.Commit(testContext(t)))
+	assert.ElementsMatch(t, want, receiveAll(t, f.consumer, len(want)), "every message is delivered exactly once")
+}
+
+// TestTransactionConsumeTransformProduce receives messages from one topic and, in a transaction,
+// sends a transformed message to another topic for each and acknowledges it: the commit publishes
+// the results and acknowledges the inputs, and the abort does neither.
+func TestTransactionConsumeTransformProduce(t *testing.T) {
+	c := newTestClient(t)
+	in, out := newTopicName(t, "txn-ctp-in"), newTopicName(t, "txn-ctp-out")
+	for _, topic := range []string{in, out} {
+		createScalableTopic(t, topic, 2)
+		pinSegments(t, c, topic)
+	}
+	ctx := testContext(t)
+	q := subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+		Topic: in, Subscription: "sub", InitialPosition: SubscriptionPositionEarliest,
+	})
+	results := subscribeStringStream(ctx, t, c, StreamConsumerOptions{
+		Topic: out, Subscription: "sub", InitialPosition: SubscriptionPositionEarliest,
+	})
+	inputs, p := newStringProducer(ctx, t, c, in), newStringProducer(ctx, t, c, out)
+
+	// consumeTransformProduce publishes the inputs to in, receives them, and in a new transaction
+	// sends each transformed to out and acknowledges it. It returns the transaction and the values
+	// sent to out.
+	consumeTransformProduce := func(inputValues []string) (*Transaction, []string) {
+		t.Helper()
+		sendValues(ctx, t, inputs, false, inputValues...)
+		txn, err := c.NewTransaction(ctx, time.Minute)
+		require.NoError(t, err)
+		recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		got := receiveValues(recvCtx, t, q, len(inputValues))
+		require.ElementsMatch(t, inputValues, slices.Collect(maps.Keys(got)), "every input is received once")
+		transformed := make([]string, 0, len(got))
+		for v, m := range got {
+			_, err := p.Send(ctx, &ProducerMessage[string]{Value: strings.ToUpper(v), Transaction: txn})
+			require.NoError(t, err)
+			require.NoError(t, q.AckWithTxn(ctx, m.ID(), txn))
+			transformed = append(transformed, strings.ToUpper(v))
+		}
+		return txn, transformed
+	}
+
+	txn, transformed := consumeTransformProduce(values("commit", 10))
+	require.NoError(t, txn.Commit(ctx))
+	assert.ElementsMatch(t, transformed, receiveAll(t, results, len(transformed)),
+		"each result is published exactly once")
+	require.Eventually(t, func() bool { return subscriptionBacklog(t, in, "sub") == 0 },
+		10*time.Second, 200*time.Millisecond, "the committed acknowledgments clear the backlog of the inputs")
+
+	aborted := values("abort", 10)
+	txn, _ = consumeTransformProduce(aborted)
+	require.NoError(t, txn.Abort(ctx))
+	assert.Empty(t, receiveFor(t, results, quietPeriod), "no result of the aborted transaction is published")
+	recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	again := receiveValues(recvCtx, t, q, len(aborted))
+	assert.ElementsMatch(t, aborted, slices.Collect(maps.Keys(again)),
+		"the inputs of the aborted transaction are redelivered")
+}
+
+// TestTransactionUseAfterEnd uses a transaction after it committed, after it aborted and after it
+// timed out: every send, acknowledgment and commit in it fails promptly with ErrTransactionConflict.
+func TestTransactionUseAfterEnd(t *testing.T) {
+	f := newStreamTxnFixture(t, "txn-use-after-end")
+	ctx := testContext(t)
+	q := subscribeStringQueue(ctx, t, f.c, QueueConsumerOptions{
+		Topic: f.opts.Topic, Subscription: "queue", InitialPosition: SubscriptionPositionEarliest,
+	})
+	recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	queued := receiveValues(recvCtx, t, q, len(f.want))
+	p := newStringProducer(ctx, t, f.c, f.opts.Topic)
+	// Received messages that no transaction has acknowledged, so that each acknowledgment fails
+	// for its transaction only.
+	queuedID := queued[f.want[0]].ID()
+	streamID := f.msgs[len(f.msgs)-1].ID()
+
+	newTxn := func(t *testing.T, timeout time.Duration) *Transaction {
+		t.Helper()
+		txn, err := f.c.NewTransaction(ctx, timeout)
+		require.NoError(t, err)
+		return txn
+	}
+	ends := []struct {
+		name string
+		end  func(t *testing.T) *Transaction
+	}{
+		{"Commit", func(t *testing.T) *Transaction {
+			txn := newTxn(t, time.Minute)
+			require.NoError(t, txn.Commit(ctx))
+			return txn
+		}},
+		{"Abort", func(t *testing.T) *Transaction {
+			txn := newTxn(t, time.Minute)
+			require.NoError(t, txn.Abort(ctx))
+			return txn
+		}},
+		{"Timeout", func(t *testing.T) *Transaction {
+			txn := newTxn(t, time.Second)
+			require.Eventually(t, func() bool { return txn.State() == TransactionStateTimedOut },
+				10*time.Second, 50*time.Millisecond, "the transaction times out")
+			return txn
+		}},
+	}
+	for _, e := range ends {
+		t.Run("After"+e.name, func(t *testing.T) {
+			txn := e.end(t)
+			requireConflictPromptly(t, "Send", func(ctx context.Context) error {
+				_, err := p.Send(ctx, &ProducerMessage[string]{Key: "k", Value: "after-" + e.name, Transaction: txn})
+				return err
+			})
+			requireConflictPromptly(t, "AckWithTxn", func(ctx context.Context) error {
+				return q.AckWithTxn(ctx, queuedID, txn)
+			})
+			requireConflictPromptly(t, "AckCumulativeWithTxn", func(ctx context.Context) error {
+				return f.s.AckCumulativeWithTxn(ctx, streamID, txn)
+			})
+			requireConflictPromptly(t, "Commit", txn.Commit)
+		})
+	}
+	requireNothingReceived(ctx, t, f.s, quietPeriod, "no send in an ended transaction is delivered")
+}
+
+// requireConflictPromptly requires that call returns ErrTransactionConflict within 5 s, which is when
+// the ctx it is given ends. name names the call in the failure.
+func requireConflictPromptly(t *testing.T, name string, call func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- call(ctx) }()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrTransactionConflict, "%s", name)
+	case <-ctx.Done():
+		assert.Fail(t, name+" does not return within 5 s")
+	}
 }
