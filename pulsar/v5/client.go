@@ -127,6 +127,8 @@ type child interface{ closeByClient() }
 type Client struct {
 	v4        pulsar.Client
 	internals *v5bridge.ClientInternals
+	// listenerName is ClientOptions.ListenerName.
+	listenerName string
 
 	mu       sync.Mutex
 	closed   bool
@@ -147,7 +149,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		v4.Close()
 		return nil, newError(CategoryUnknown, "cannot access client internals", nil)
 	}
-	return &Client{v4: v4, internals: internals, children: make(map[child]struct{})}, nil
+	return &Client{
+		v4: v4, internals: internals, listenerName: opts.ListenerName, children: make(map[child]struct{}),
+	}, nil
 }
 
 func validServiceURL(s string) bool {

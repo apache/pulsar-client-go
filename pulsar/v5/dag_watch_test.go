@@ -45,8 +45,9 @@ const (
 type fakeLookup struct {
 	internal.LookupService // only Lookup is implemented
 
-	mu     sync.Mutex
-	topics []string
+	mu        sync.Mutex
+	topics    []string
+	addrCalls []brokerAddrCall
 }
 
 func (f *fakeLookup) Lookup(topic string) (*internal.LookupResult, error) {
@@ -55,6 +56,33 @@ func (f *fakeLookup) Lookup(topic string) (*internal.LookupResult, error) {
 	f.topics = append(f.topics, topic)
 	addr := &url.URL{Scheme: "pulsar", Host: "broker:6650"}
 	return &internal.LookupResult{LogicalAddr: addr, PhysicalAddr: addr}, nil
+}
+
+// GetBrokerAddress records the call and, as a proxied lookup does, maps to the service host.
+func (f *fakeLookup) GetBrokerAddress(brokerServiceURL string, proxy bool) (*internal.LookupResult, error) {
+	f.mu.Lock()
+	f.addrCalls = append(f.addrCalls, brokerAddrCall{url: brokerServiceURL, proxy: proxy})
+	f.mu.Unlock()
+	logical, err := url.Parse(brokerServiceURL)
+	if err != nil {
+		return nil, err
+	}
+	physical := logical
+	if proxy {
+		physical = &url.URL{Scheme: "pulsar", Host: "service:6650"}
+	}
+	return &internal.LookupResult{LogicalAddr: logical, PhysicalAddr: physical}, nil
+}
+
+type brokerAddrCall struct {
+	url   string
+	proxy bool
+}
+
+func (f *fakeLookup) brokerAddrCalls() []brokerAddrCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.addrCalls)
 }
 
 func (f *fakeLookup) lookedUp() []string {
@@ -69,6 +97,9 @@ type fakePool struct {
 
 	scalable bool // whether new connections support scalable topics
 	proxied  bool // whether new connections run through a proxy
+	// features, when set, overrides scalable for each GetConnection call, and says whether the
+	// new connection supports TC metadata discovery.
+	features func(logical, physical *url.URL) (scalable, tcDiscovery bool)
 
 	mu    sync.Mutex
 	conns []*fakeConn
@@ -83,6 +114,9 @@ func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.
 		proxied:  p.proxied,
 		sessions: make(map[uint64]internal.ScalableSessionHandler),
 		handlers: make(map[uint64]internal.ScalableSessionHandler),
+	}
+	if p.features != nil {
+		c.scalable, c.tcDiscovery = p.features(logical, physical)
 	}
 	p.conns = append(p.conns, c)
 	p.addrs = append(p.addrs, [2]string{logical.String(), physical.String()})
@@ -122,8 +156,9 @@ type sentCommand struct {
 // fakeConn is an internal.Connection that records its scalable-session registrations and the
 // commands fakeRPC sends on it.
 type fakeConn struct {
-	scalable bool
-	proxied  bool
+	scalable    bool
+	tcDiscovery bool
+	proxied     bool
 
 	mu           sync.Mutex
 	closed       bool
@@ -142,7 +177,7 @@ func (c *fakeConn) RegisterScalableSession(kind internal.ScalableSessionKind, id
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case kind != internal.ScalableSessionDagWatch:
+	case kind != internal.ScalableSessionDagWatch && kind != internal.ScalableSessionTcWatch:
 		return errors.New("unexpected session kind")
 	case c.closed:
 		return errors.New("connection closed")
@@ -252,7 +287,7 @@ func (c *fakeConn) ID() string                                                 {
 func (c *fakeConn) GetMaxMessageSize() int32                                   { return 0 }
 func (c *fakeConn) WaitForClose() <-chan struct{}                              { return nil }
 func (c *fakeConn) IsProxied() bool                                            { return c.proxied }
-func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return false }
+func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return c.tcDiscovery }
 
 // fakeRPC records the commands sent with RequestOnCnxNoWait on the fakeConn they target, and
 // hands out consumer and request ids from counters, starting at 1.
