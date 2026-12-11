@@ -319,6 +319,137 @@ func TestQueueAckWithTxnCommit(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded, "nothing is redelivered, got %v", m)
 }
 
+// batchTail is the value of the message that sendOneBatch publishes after the batch.
+const batchTail = "tail"
+
+// sendOneBatch publishes values as one batch on a new producer of topic, then a message with value
+// batchTail in an entry of its own. The producer sends a batch once it holds len(values) messages
+// and the next one arrives, so the batch goes out whole, whatever the pace at which its messages reach
+// the producer of the segment. A Flush could send the messages that this producer holds before the
+// last ones reach it.
+func sendOneBatch(ctx context.Context, t *testing.T, c *Client, topic string, values ...string) {
+	t.Helper()
+	p, err := NewProducer(ctx, c, StringSchema(), ProducerOptions{
+		Topic: topic, BatchingMaxPublishDelay: time.Hour, BatchingMaxMessages: uint(len(values)),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+	sent := make(chan error, len(values)+1)
+	for _, v := range append(slices.Clone(values), batchTail) {
+		p.SendAsync(ctx, &ProducerMessage[string]{Value: v}, func(_ MessageID, _ *ProducerMessage[string], err error) {
+			sent <- err
+		})
+	}
+	for range values {
+		select {
+		case err := <-sent:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			require.FailNow(t, "the batch was not sent", ctx.Err())
+		}
+	}
+	require.NoError(t, p.Flush(ctx), "sending the tail")
+	require.NoError(t, <-sent)
+}
+
+// requireOneBatch requires that ids are the messages of one batch of n messages.
+func requireOneBatch(t *testing.T, ids []MessageID, n int) {
+	t.Helper()
+	require.Len(t, ids, n)
+	v4 := make([]string, len(ids))
+	for i, id := range ids {
+		v4[i] = fmt.Sprintf("%d:%d:%d/%d", id.v4.LedgerID(), id.v4.EntryID(), id.v4.BatchIdx(), id.v4.BatchSize())
+	}
+	for _, id := range ids {
+		require.EqualValues(t, n, id.v4.BatchSize(), "the messages are one batch: %v", v4)
+		require.Equal(t, ids[0].v4.LedgerID(), id.v4.LedgerID(), "the messages are one batch: %v", v4)
+		require.Equal(t, ids[0].v4.EntryID(), id.v4.EntryID(), "the messages are one batch: %v", v4)
+	}
+}
+
+// newQueueBatchFixture makes a queueTxnFixture whose topic has one segment, with n messages
+// published as one batch. The message that follows the batch is acknowledged, and not in f.got.
+func newQueueBatchFixture(t *testing.T, name string, n int) (*queueTxnFixture, []string) {
+	t.Helper()
+	c := newTestClient(t)
+	topic := newTopicName(t, name)
+	createScalableTopic(t, topic, 1)
+	pinSegments(t, c, topic)
+	ctx := testContext(t)
+	f := &queueTxnFixture{c: c, topic: topic, sub: "sub"}
+	f.q = subscribeStringQueue(ctx, t, c, QueueConsumerOptions{
+		Topic: topic, Subscription: f.sub, InitialPosition: SubscriptionPositionEarliest,
+	})
+	vs := values(name, n)
+	sendOneBatch(ctx, t, c, topic, vs...)
+	f.got = receiveValues(ctx, t, f.q, n+1)
+	require.NoError(t, f.q.Ack(ctx, f.got[batchTail].ID()))
+	delete(f.got, batchTail)
+	ids := make([]MessageID, 0, n)
+	for _, m := range f.got {
+		ids = append(ids, m.ID())
+	}
+	requireOneBatch(t, ids, n)
+	return f, vs
+}
+
+// TestQueueAckWithTxnBatch acknowledges every message of a batch in one transaction: each
+// acknowledgment covers its own message, so an abort redelivers the whole batch, and a commit
+// acknowledges it.
+func TestQueueAckWithTxnBatch(t *testing.T) {
+	f, _ := newQueueBatchFixture(t, "txn-ack-batch", 5)
+	txn := f.begin(t)
+	f.ackAllWithTxn(t, txn)
+	require.NoError(t, txn.Abort(testContext(t)))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f.got = receiveValues(ctx, t, f.q, 5) // every message of the batch is redelivered
+
+	txn = f.begin(t)
+	f.ackAllWithTxn(t, txn)
+	require.NoError(t, txn.Commit(testContext(t)))
+	require.Eventually(t, func() bool { return subscriptionBacklog(t, f.topic, f.sub) == 0 },
+		10*time.Second, 200*time.Millisecond, "the committed acknowledgments clear the backlog")
+	recvCtx, cancelRecv := context.WithTimeout(testContext(t), quietPeriod)
+	defer cancelRecv()
+	m, err := f.q.Receive(recvCtx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded, "nothing is redelivered, got %v", m)
+}
+
+// TestQueueAckWithTxnBatchSeparateTransactions acknowledges each message of a batch in a transaction
+// of its own, as the consume-transform-produce example of the package docs does: the commits of the
+// others do not acknowledge the message of the first transaction, which aborts. The abort redelivers
+// the batch's entry, with the messages that are not acknowledged yet, so the subscription is checked
+// by a new consumer, once every transaction has ended.
+func TestQueueAckWithTxnBatchSeparateTransactions(t *testing.T) {
+	f, vs := newQueueBatchFixture(t, "txn-ack-batch-each", 3)
+	ctx := testContext(t)
+	aborted := f.begin(t)
+	require.NoError(t, f.q.AckWithTxn(ctx, f.got[vs[0]].ID(), aborted))
+	require.NoError(t, aborted.Abort(ctx))
+	for _, v := range vs[1:] {
+		txn := f.begin(t)
+		require.NoError(t, f.q.AckWithTxn(ctx, f.got[v].ID(), txn), "acknowledging %s", v)
+		require.NoError(t, txn.Commit(ctx), "committing the acknowledgment of %s", v)
+	}
+	require.NoError(t, f.q.Close())
+
+	q := subscribeStringQueue(ctx, t, f.c, QueueConsumerOptions{Topic: f.topic, Subscription: f.sub})
+	recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	again := receiveValues(recvCtx, t, q, 1)
+	require.Contains(t, again, vs[0], "the message acknowledged in the aborted transaction is delivered again")
+	quiet, cancelQuiet := context.WithTimeout(ctx, quietPeriod)
+	defer cancelQuiet()
+	m, err := q.Receive(quiet)
+	assert.ErrorIs(t, err, context.DeadlineExceeded, "the committed messages are not delivered again, got %v", m)
+
+	require.NoError(t, q.Ack(ctx, again[vs[0]].ID()))
+	require.Eventually(t, func() bool { return subscriptionBacklog(t, f.topic, f.sub) == 0 },
+		10*time.Second, 200*time.Millisecond, "every message of the batch is acknowledged")
+}
+
 // streamTxnFixture is a pinned 2-segment topic with 20 keyed messages published, and a stream
 // consumer at Earliest that owns both segments and has received every message.
 type streamTxnFixture struct {
@@ -397,6 +528,53 @@ func TestStreamAckCumulativeWithTxnAbort(t *testing.T) {
 	defer cancel()
 	redelivered := receiveStream(ctx, t, again, len(f.want), false)
 	assert.ElementsMatch(t, f.want, streamValues(t, redelivered), "every message is redelivered")
+}
+
+// TestStreamAckCumulativeWithTxnBatch acknowledges cumulatively, in a transaction, a message in the
+// middle of a batch on a segment owned alone: a commit acknowledges the batch up to that message, and
+// an abort none of it. The message after the batch is never acknowledged.
+func TestStreamAckCumulativeWithTxnBatch(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("commit=%v", commit), func(t *testing.T) {
+			c := newTestClient(t)
+			topic := newTopicName(t, "stream-txn-ack-batch")
+			createScalableTopic(t, topic, 1)
+			pinSegments(t, c, topic)
+			ctx := testContext(t)
+			opts := StreamConsumerOptions{Topic: topic, Subscription: "sub", InitialPosition: SubscriptionPositionEarliest}
+			s := subscribeStringStream(ctx, t, c, opts)
+			want := values("stream-txn-ack-batch", 5)
+			sendOneBatch(ctx, t, c, topic, want...)
+			recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			msgs := receiveStream(recvCtx, t, s, len(want)+1, false)
+			require.Equal(t, append(slices.Clone(want), batchTail), streamValues(t, msgs))
+			ids := make([]MessageID, len(want))
+			for i, m := range msgs[:len(want)] {
+				ids[i] = m.ID()
+			}
+			requireOneBatch(t, ids, len(want))
+
+			txn, err := c.NewTransaction(ctx, time.Minute)
+			require.NoError(t, err)
+			require.NoError(t, s.AckCumulativeWithTxn(ctx, msgs[2].ID(), txn))
+			rest := append(slices.Clone(want), batchTail)
+			if commit {
+				require.NoError(t, txn.Commit(ctx))
+				rest = rest[3:]
+			} else {
+				require.NoError(t, txn.Abort(ctx))
+			}
+
+			segs := activeSegmentIDs(t, topic)
+			require.NoError(t, s.Close())
+			again := subscribeStringStream(ctx, t, c, opts)
+			awaitStreamModes(t, again, owned(segs...))
+			got := receiveStream(recvCtx, t, again, len(rest), false)
+			assert.Equal(t, rest, streamValues(t, got))
+			requireNothingReceived(ctx, t, again, quietPeriod, "no other message of the batch is redelivered")
+		})
+	}
 }
 
 // TestTransactionAtomicAcrossSplit splits the only segment of a topic halfway through the sends of a

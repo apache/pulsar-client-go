@@ -199,9 +199,6 @@ func init() {
 		if len(pcs) != 1 {
 			return errors.New("AckIDWithTxn needs a consumer of a single partition")
 		}
-		if cumulative {
-			return pcs[0].ackIDCumulativeWithTxn(mid, tx)
-		}
-		return pcs[0].AckIDWithTxn(mid, tx)
+		return pcs[0].ackIDWithTxnExact(mid, tx, cumulative)
 	}
 }

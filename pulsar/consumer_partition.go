@@ -800,7 +800,10 @@ func (pc *partitionConsumer) internalAckWithTxn(req *ackWithTxnRequest) {
 		LedgerId: proto.Uint64(uint64(msgID.ledgerID)),
 		EntryId:  proto.Uint64(uint64(msgID.entryID)),
 	}
-	if pc.options.enableBatchIndexAck && msgID.tracker != nil {
+	if req.exact {
+		messageIDs[0].AckSet = req.ackSet
+		messageIDs[0].BatchSize = proto.Int32(req.batchSize)
+	} else if pc.options.enableBatchIndexAck && msgID.tracker != nil {
 		ackSet := msgID.tracker.toAckSet()
 		if ackSet != nil {
 			messageIDs[0].AckSet = ackSet
@@ -1130,6 +1133,65 @@ func (pc *partitionConsumer) cumulativeAckTarget(id *trackingMessageID) (*tracki
 // ackIDCumulativeWithTxn acknowledges every message up to msgID in txn and waits for the broker.
 func (pc *partitionConsumer) ackIDCumulativeWithTxn(msgID MessageID, txn *transaction) error {
 	return pc.internalAckIDCumulative(msgID, true, txn)
+}
+
+// ackIDWithTxnExact acknowledges msgID in txn, or with cumulative every message up to it, and waits
+// for the broker. The consumer of a V5 segment acknowledges in a transaction this way.
+//
+// For a message of a batch, it builds the acknowledgment from msgID alone, as the Java client does:
+// an ack set of the batch's size with only msgID's index cleared, or the indexes up to it when
+// cumulative, and the batch size. It neither reads nor updates the ack tracker that the messages of
+// the batch share. AckIDWithTxn sends that tracker's ack set, which also clears the indexes that
+// other transactions, or none, acknowledged, and covers the whole entry once every index is cleared,
+// and it sends no batch size: the broker then cannot tell the acknowledgments of different
+// transactions apart, nor undo those of a transaction that aborts.
+func (pc *partitionConsumer) ackIDWithTxnExact(msgID MessageID, txn *transaction, cumulative bool) error {
+	if _, chunk := msgID.(*chunkMessageID); !chunk {
+		if id := toTrackingMessageID(msgID); id.batchIdx >= 0 && id.batchIdx < id.batchSize {
+			return pc.ackBatchIndexWithTxn(msgID, id, txn, cumulative)
+		}
+	}
+	// Not a message of a batch, as a chunked message: the acknowledgment covers its entries.
+	if cumulative {
+		return pc.ackIDCumulativeWithTxn(msgID, txn)
+	}
+	return pc.AckIDWithTxn(msgID, txn)
+}
+
+// ackBatchIndexWithTxn sends the acknowledgment of ackIDWithTxnExact for id, a message of a batch.
+func (pc *partitionConsumer) ackBatchIndexWithTxn(msgID MessageID, id *trackingMessageID, txn *transaction,
+	cumulative bool) error {
+	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
+		pc.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
+		return errors.New("consumer state is closed")
+	}
+	ackType := individualAck
+	indexes := newAckTracker(uint(id.batchSize), nil)
+	if cumulative {
+		if !pc.isAllowAckCumulative() {
+			return errors.Wrap(ErrInvalidAck, "cumulative ack is not allowed for the Shared/KeyShared subscription type")
+		}
+		ackType = cumulativeAck
+		indexes.ackCumulative(int(id.batchIdx))
+	} else {
+		indexes.ack(int(id.batchIdx))
+	}
+	pc.metrics.AcksCounter.Inc()
+	pc.observeProcessingTime(msgID)
+
+	req := &ackWithTxnRequest{
+		Transaction: txn,
+		doneCh:      make(chan struct{}),
+		ackType:     ackType,
+		msgID:       *id,
+		exact:       true,
+		ackSet:      indexes.toAckSet(), // nil when it covers the whole batch
+		batchSize:   id.batchSize,
+	}
+	pc.eventsCh <- req
+	<-req.doneCh
+	pc.options.interceptors.OnAcknowledge(pc.parentConsumer, msgID)
+	return req.err
 }
 
 func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withResponse bool, txn *transaction) error {
@@ -2461,6 +2523,11 @@ type ackWithTxnRequest struct {
 	Transaction *transaction
 	ackType     int
 	err         error
+	// exact, set by ackBatchIndexWithTxn, sends ackSet and batchSize instead of the ack set of
+	// msgID's shared ack tracker.
+	exact     bool
+	ackSet    []int64
+	batchSize int32
 }
 
 type unsubscribeRequest struct {

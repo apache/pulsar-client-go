@@ -2138,3 +2138,51 @@ func TestAckIDCumulativeWithTxnRejectsSharedSubscriptions(t *testing.T) {
 		close(pc.eventsCh)
 	}
 }
+
+// TestAckIDWithTxnExactAcksOwnIndexes covers the transactional acknowledgments of a V5 segment
+// consumer on a batch: each carries the batch size and an ack set with only its own index cleared,
+// or the indexes up to it when cumulative, and the ack tracker that the batch shares is left alone.
+func TestAckIDWithTxnExactAcksOwnIndexes(t *testing.T) {
+	pc, rpc, txn := newCumulativeTxnAckHarness(Failover)
+	defer close(pc.eventsCh)
+	pc.options.enableBatchIndexAck = true
+	lastAck := func() *pb.MessageIdData {
+		require.NotEmpty(t, rpc.acks)
+		ack := rpc.acks[len(rpc.acks)-1]
+		require.Len(t, ack.GetMessageId(), 1)
+		return ack.GetMessageId()[0]
+	}
+
+	const all = int64(0b11111) // the ack set of a batch of 5 with nothing acknowledged
+	tracker := newAckTracker(5, nil)
+	for i := int32(0); i < 5; i++ {
+		require.NoError(t, pc.ackIDWithTxnExact(newTrackingMessageID(5, 6, i, 0, 5, tracker), txn, false))
+		assert.Equal(t, pb.CommandAck_Individual, rpc.acks[len(rpc.acks)-1].GetAckType())
+		id := lastAck()
+		assert.Equal(t, []int64{all &^ (1 << i)}, id.GetAckSet(), "only index %d is acknowledged", i)
+		assert.EqualValues(t, 5, id.GetBatchSize())
+	}
+	assert.Equal(t, []int64{all}, tracker.toAckSet(), "the shared ack tracker is left alone")
+
+	require.NoError(t, pc.ackIDWithTxnExact(newTrackingMessageID(5, 6, 2, 0, 5, tracker), txn, true))
+	assert.Equal(t, pb.CommandAck_Cumulative, rpc.acks[len(rpc.acks)-1].GetAckType())
+	assert.Equal(t, []int64{0b11000}, lastAck().GetAckSet(), "a cumulative ack covers the indexes up to its own")
+	assert.EqualValues(t, 5, lastAck().GetBatchSize())
+
+	require.NoError(t, pc.ackIDWithTxnExact(newTrackingMessageID(5, 6, 4, 0, 5, tracker), txn, true))
+	assert.Empty(t, lastAck().GetAckSet(), "a cumulative ack of the last index covers the whole entry")
+	assert.EqualValues(t, 5, lastAck().GetBatchSize())
+
+	require.NoError(t, pc.ackIDWithTxnExact(newTrackingMessageID(7, 8, 0, 0, 1, newAckTracker(1, nil)), txn, false))
+	assert.Empty(t, lastAck().GetAckSet(), "the ack of a batch of one covers the whole entry")
+	assert.EqualValues(t, 1, lastAck().GetBatchSize())
+
+	require.NoError(t, pc.ackIDWithTxnExact(newTrackingMessageID(9, 10, -1, 0, 0, nil), txn, false))
+	assert.Empty(t, lastAck().GetAckSet(), "a message outside any batch is acknowledged by its entry")
+	assert.Nil(t, lastAck().BatchSize)
+	assert.Zero(t, txn.opsCount.Load())
+
+	pc.options.subscriptionType = Shared
+	err := pc.ackIDWithTxnExact(newTrackingMessageID(5, 6, 1, 0, 5, tracker), txn, true)
+	assert.ErrorIs(t, err, ErrInvalidAck, "a shared subscription refuses a cumulative ack")
+}

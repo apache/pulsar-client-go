@@ -135,6 +135,8 @@ var (
 	NewTransaction func(client any, coordinator TxnCoordinator, mostSigBits, leastSigBits uint64,
 		timeout time.Duration) (any, error)
 	// AckIDWithTxn acknowledges id in txn, a transaction made by NewTransaction, on consumer, a consumer
-	// made by SubscribeSegment. With cumulative, the ack covers every message up to id.
+	// made by SubscribeSegment. With cumulative, the ack covers every message up to id. The ack of a
+	// message of a batch covers that message alone, or the batch up to it, and carries the batch size,
+	// whatever the other messages of the batch were acknowledged in.
 	AckIDWithTxn func(consumer any, id any, txn any, cumulative bool) error
 )
