@@ -1669,28 +1669,31 @@ func TestGetLastMessageIDReturnsErrorWhenEventsLoopExited(t *testing.T) {
 }
 
 // TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest verifies that a request the
-// events loop completed is not reported as closed when closeCh is closed right after it.
+// events loop completed is not reported as closed when closeCh is closed right after it. The
+// caller's wait races with the two closes, so a single run may miss a regression: repeat it.
 func TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest(t *testing.T) {
-	pc := partitionConsumer{
-		eventsCh:          make(chan interface{}), // unbuffered: the loop completes the request before the caller runs on
-		closeCh:           make(chan struct{}),
-		options:           &partitionConsumerOpts{},
-		log:               log.DefaultNopLogger(),
-		client:            &client{operationTimeout: 30 * time.Second},
-		backoffPolicyFunc: backoff.NewDefaultBackoff,
-	}
-	pc.setConsumerState(consumerReady)
+	for i := 0; i < 1000; i++ {
+		pc := partitionConsumer{
+			eventsCh:          make(chan interface{}),
+			closeCh:           make(chan struct{}),
+			options:           &partitionConsumerOpts{},
+			log:               log.DefaultNopLogger(),
+			client:            &client{operationTimeout: 30 * time.Second},
+			backoffPolicyFunc: backoff.NewDefaultBackoff,
+		}
+		pc.setConsumerState(consumerReady)
 
-	go func() {
-		req := (<-pc.eventsCh).(*getLastMsgIDRequest)
-		req.msgID = &trackingMessageID{messageID: &messageID{ledgerID: 1, entryID: 2}}
-		close(req.doneCh)
-		close(pc.closeCh)
-	}()
+		go func() {
+			req := (<-pc.eventsCh).(*getLastMsgIDRequest)
+			req.msgID = &trackingMessageID{messageID: &messageID{ledgerID: 1, entryID: 2}}
+			close(req.doneCh)
+			close(pc.closeCh)
+		}()
 
-	res, err := pc.getLastMessageIDAndMarkDeletePosition()
-	assert.NoError(t, err)
-	if assert.NotNil(t, res) {
+		res, err := pc.getLastMessageIDAndMarkDeletePosition()
+		if !assert.NoError(t, err, "iteration %d", i) || !assert.NotNil(t, res, "iteration %d", i) {
+			return
+		}
 		assert.Equal(t, int64(2), res.msgID.entryID)
 	}
 }
