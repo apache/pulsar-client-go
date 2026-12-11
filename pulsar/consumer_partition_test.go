@@ -710,6 +710,16 @@ func TestPrefetchGaugesBalancedAfterDispatchOrClose(t *testing.T) {
 			pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, metrics, tc.startDispatcher)
 			require.NoError(t, err)
 
+			if tc.startDispatcher {
+				// The dispatcher drops its local batch when it handles the connection event, so let it
+				// handle that event before the batch arrives.
+				require.Eventually(t, func() bool {
+					pc.permitMu.Lock()
+					defer pc.permitMu.Unlock()
+					return pc.permitsInitialized
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+
 			require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
 			if !tc.consume {
 				// Whatever the dispatcher has not delivered yet is counted while it waits.
