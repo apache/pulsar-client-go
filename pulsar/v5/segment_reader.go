@@ -25,15 +25,24 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
-// segmentReader reads one segment. pulsar.Reader, with ReachedEndOfTopic added, implements it.
+// segmentReader reads one segment. A v4 reader, through v4SegmentReader, implements it.
 type segmentReader interface {
 	Next(ctx context.Context) (pulsar.Message, error)
-	HasNext() bool
+	// HasNextOrErr reports whether the reader has a message left to read, as v4's HasNext does,
+	// except that it fails when it cannot tell, where HasNext reports false: when the lookup of the
+	// last message id of the segment fails, as when the broker cannot be reached within the client's
+	// operation timeout, and, wrapping errSegmentReaderClosed, once the reader is closed, as when v4
+	// closed it on its own after it gave up reconnecting.
+	HasNextOrErr() (bool, error)
 	// ReachedEndOfTopic reports whether the broker told the reader that it has read every message
 	// of its segment, which is sealed.
 	ReachedEndOfTopic() bool
 	Close()
 }
+
+// errSegmentReaderClosed is wrapped by the failure of HasNextOrErr on a segment reader that is
+// closed.
+var errSegmentReaderClosed = v5bridge.ErrReaderClosed
 
 // readerSegment is the segment that a reader reads.
 type readerSegment struct {
@@ -68,9 +77,14 @@ func segmentReaderOptions(cfg readerConfig, seg readerSegment, start pulsar.Mess
 	return o
 }
 
-// v4SegmentReader adds ReachedEndOfTopic to a v4 reader.
+// v4SegmentReader adds HasNextOrErr and ReachedEndOfTopic to a v4 reader.
 type v4SegmentReader struct {
 	pulsar.Reader
+}
+
+func (r v4SegmentReader) HasNextOrErr() (bool, error) {
+	hasNext, err := v5bridge.HasNextOrErr(r.Reader)
+	return hasNext, fromV4Error(err)
 }
 
 func (r v4SegmentReader) ReachedEndOfTopic() bool {

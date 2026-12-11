@@ -140,10 +140,12 @@ func (c *CheckpointConsumer[T]) openReader(sc *checkpointSegment) (segmentReader
 //
 // While the segment is not sealed, r reads with readCtx, which apply cancels once it seals the
 // segment. Once the segment is sealed, as it may already be when r opens, each read first checks
-// whether the broker has told r that r reached the end of the segment, then whether r has a
-// message left. The segment has been read to its end once r reached the end and has no message
-// left. Without the end, a message may still come, as from a transaction that commits: r, with no
-// message left, waits for one for at most the probe interval, then checks again.
+// whether the broker has told r that r reached the end of the segment, then probes whether r has a
+// message left. The segment has been read to its end once r reached the end and the probe succeeds
+// and reports no message left. Without the end, a message may still come, as from a transaction
+// that commits: r, with no message left, waits for one for at most the probe interval, then checks
+// again. A probe that fails cannot tell, so r waits in the same way, unless r closed, as v4 closes
+// a reader that gives up reconnecting: that is a reader that closed on its own.
 func (c *CheckpointConsumer[T]) read(readCtx context.Context, sc *checkpointSegment, r segmentReader) readOutcome {
 	sealed := false
 	for {
@@ -153,10 +155,15 @@ func (c *CheckpointConsumer[T]) read(readCtx context.Context, sc *checkpointSegm
 		}
 		ctx, cancel := readCtx, context.CancelFunc(func() {})
 		if sealed {
-			// The end first: once r has it, a HasNext that reports no message left is final.
+			// The end first: once r has it, a probe that reports no message left is final.
 			end := r.ReachedEndOfTopic()
-			has := r.HasNext()
+			has, err := r.HasNextOrErr()
 			switch {
+			case errors.Is(err, errSegmentReaderClosed):
+				return c.readerFailed(sc, err)
+			case err != nil:
+				c.probeFailed(sc, err)
+				ctx, cancel = context.WithTimeout(sc.ctx, c.probeInterval)
 			case has:
 				ctx = sc.ctx
 			case end:
@@ -169,20 +176,40 @@ func (c *CheckpointConsumer[T]) read(readCtx context.Context, sc *checkpointSegm
 		ended := ctx.Err() != nil // before cancel, which ends ctx
 		cancel()
 		if err != nil {
-			switch {
-			case sc.ctx.Err() != nil:
-				return readStopped
-			case ended:
+			if ended && sc.ctx.Err() == nil {
 				continue // apply sealed the segment, or the probe interval elapsed
 			}
-			c.log.WithError(err).WithField("segmentID", sc.seg.id).Warn("The reader of a segment closed, opening it again")
-			return readLost
+			return c.readerFailed(sc, err)
 		}
 		ok, err := c.queue.pushWith(sc.ctx, func() *Message[T] { return c.build(sc, m) })
 		if err != nil || !ok {
 			return readStopped
 		}
 	}
+}
+
+// readerFailed returns why the reads of sc stop, now that its reader failed with err: sc.ctx ended,
+// or else the reader closed on its own, which it logs.
+func (c *CheckpointConsumer[T]) readerFailed(sc *checkpointSegment, err error) readOutcome {
+	if sc.ctx.Err() != nil {
+		return readStopped
+	}
+	c.log.WithError(err).WithField("segmentID", sc.seg.id).Warn("The reader of a segment closed, opening it again")
+	return readLost
+}
+
+// probeFailed records err, the failure of a probe of the reader of sc, whose segment is sealed,
+// for a message left: the segment is not read to its end yet, and the reader is probed again. A
+// failure once sc.ctx has ended is ignored.
+func (c *CheckpointConsumer[T]) probeFailed(sc *checkpointSegment, err error) {
+	if sc.ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	sc.lastErr = err
+	c.mu.Unlock()
+	c.log.WithError(err).WithField("segmentID", sc.seg.id).
+		Warn("Failed to probe a sealed segment for a message left, probing it again")
 }
 
 // isSealed reports whether the segment of sc is sealed.

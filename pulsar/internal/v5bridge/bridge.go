@@ -22,6 +22,7 @@ package v5bridge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
@@ -84,6 +85,9 @@ type SegmentConsumerOptions struct {
 	EntryBucketDispatch bool
 }
 
+// ErrReaderClosed is wrapped by the failure of HasNextOrErr on a reader that is closed.
+var ErrReaderClosed = errors.New("the reader is closed")
+
 // Hooks registered by package pulsar.
 var (
 	ClientInternalsOf func(client any) (*ClientInternals, bool)
@@ -95,6 +99,13 @@ var (
 	// ReachedEndOfTopic reports whether the broker told the reader, made by CreateSegmentReader, that
 	// it has read every message of its terminated topic; false for anything else.
 	ReachedEndOfTopic func(reader any) bool
+	// HasNextOrErr is the HasNext of a reader made by CreateSegmentReader, except that it fails
+	// when it cannot tell, instead of reporting false: when the lookup of the last message id of
+	// the segment fails, as when the broker cannot be reached within the client's operation
+	// timeout, and, wrapping ErrReaderClosed, once the reader is closed, as when v4 closed it on
+	// its own after it gave up reconnecting. It fails for anything else, which has no single
+	// partition consumer to probe.
+	HasNextOrErr      func(reader any) (bool, error)
 	MessageSequenceID func(msg any) (int64, bool)
 	// BatchIndexAckID takes a pulsar.MessageID that names one message of a batch, with a batch
 	// index of 0 or more in a batch of more than one message, and that has no batch tracker, as an

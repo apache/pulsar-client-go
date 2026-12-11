@@ -602,13 +602,13 @@ func TestCheckpointSealedDrainNeedsEndOfTopic(t *testing.T) {
 		fr := newFakeSegmentReaders()
 		cc := startLineageConsumer(t, fr, target(), probe)
 		parent := fr.reader(1)
-		// The end of topic has arrived, and HasNext reports a message that has not.
+		// The end of topic has arrived, and HasNextOrErr reports a message that has not.
 		parent.setHasNext(true)
 		parent.setEnd(true)
 		probes := parent.probes()
 		assert.Never(t, func() bool { return parent.isClosed() || fr.attempts(2) > 0 }, 5*probe, probe/4,
-			"a sealed segment is not drained while HasNext reports more")
-		// Once HasNext has reported more, the reader waits for that message.
+			"a sealed segment is not drained while HasNextOrErr reports more")
+		// Once HasNextOrErr has reported more, the reader waits for that message.
 		require.Eventually(t, func() bool { return parent.probes() > probes }, queueTestWait, time.Millisecond)
 
 		last := pulsar.NewMessageID(5, 9, -1, 0)
@@ -620,6 +620,62 @@ func TestCheckpointSealedDrainNeedsEndOfTopic(t *testing.T) {
 		m, err := cc.Receive(testContext(t))
 		require.NoError(t, err)
 		assert.Equal(t, last, m.ID().v4ID())
+	})
+}
+
+func TestCheckpointSealedDrainNeedsSuccessfulProbe(t *testing.T) {
+	const probe = 20 * time.Millisecond
+	target := func() *checkpointTarget {
+		return lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1)
+	}
+
+	t.Run("probe fails", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		cc := startLineageConsumer(t, fr, target(), probe)
+		parent := fr.reader(1)
+		// The end of topic has arrived, but the probe cannot tell whether a message is left, as when
+		// the broker cannot be reached.
+		probeErr := newError(CategoryTimeout, "the last message id lookup timed out", nil)
+		parent.setProbeErr(probeErr)
+		parent.setEnd(true)
+		probes := parent.probes()
+		assert.Never(t, func() bool { return parent.isClosed() || fr.attempts(2) > 0 }, 10*probe, probe/4,
+			"a sealed segment is not drained while its probe fails")
+		assert.Greater(t, parent.probes(), probes+1, "the probe is tried again")
+		assert.Equal(t, 1, fr.attempts(1), "a reader whose probe fails is not opened again")
+		cc.mu.Lock()
+		lastErr := cc.segs[1].lastErr
+		cc.mu.Unlock()
+		assert.ErrorIs(t, lastErr, probeErr)
+
+		parent.setProbeErr(nil)
+		require.Eventually(t, func() bool { return parent.isClosed() && fr.attempts(2) == 1 },
+			queueTestWait, time.Millisecond, "the segment drains once the probe reports no message left")
+		assert.Equal(t, 1, fr.attempts(1))
+	})
+
+	t.Run("reader closed", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		cc := startLineageConsumer(t, fr, target(), probe)
+		first := fr.reader(1)
+		m1 := pulsar.NewMessageID(5, 1, -1, 0)
+		first.deliver(m1, "a")
+		require.Eventually(t, func() bool { return queuedCount(cc.queue) == 1 }, queueTestWait, time.Millisecond)
+		// The end of topic has arrived, and the reader has closed on its own: the probe fails, while
+		// a Next may still wait, as v4 closes the consumer of a reader before Next fails.
+		first.setProbeErr(fmt.Errorf("probe: %w", errSegmentReaderClosed))
+		first.setEnd(true)
+		require.Eventually(t, func() bool { return fr.attempts(1) == 2 }, queueTestWait, time.Millisecond,
+			"a sealed segment whose reader closed is opened again, not drained")
+		assert.Equal(t, []pulsar.MessageID{pulsar.EarliestMessageID(), m1}, fr.startsOf(1),
+			"the reader opens again after the last message queued")
+		assert.Equal(t, 1, first.closeCount(), "the closed reader is closed")
+		assert.Zero(t, fr.attempts(2), "the child is still held")
+
+		require.Eventually(t, func() bool { return fr.reader(1) != first }, queueTestWait, time.Millisecond)
+		fr.reader(1).setEnd(true)
+		require.Eventually(t, func() bool { return fr.attempts(2) == 1 }, queueTestWait, time.Millisecond,
+			"the new reader reads the sealed segment to its end")
 	})
 }
 
@@ -929,10 +985,11 @@ type fakeSegmentReader struct {
 	mu       sync.Mutex
 	msgs     []pulsar.Message
 	changed  chan struct{} // closed and replaced when a message is delivered
-	hasNext  bool          // HasNext reports true even with no message delivered
+	hasNext  bool          // HasNextOrErr reports true even with no message delivered
+	probeErr error         // what HasNextOrErr fails with, if set
 	end      bool
 	closes   int
-	hasNexts int // the calls of HasNext
+	hasNexts int // the calls of HasNextOrErr
 	waiters  int // the calls of Next waiting for a message
 
 	lostOnce  sync.Once
@@ -963,12 +1020,20 @@ func (f *fakeSegmentReader) setEnd(end bool) {
 	f.end = end
 }
 
-// setHasNext sets what HasNext reports while no delivered message waits to be read: true stands
-// for a message that the broker has and the reader has not received yet.
+// setHasNext sets what HasNextOrErr reports while no delivered message waits to be read: true
+// stands for a message that the broker has and the reader has not received yet.
 func (f *fakeSegmentReader) setHasNext(hasNext bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hasNext = hasNext
+}
+
+// setProbeErr makes HasNextOrErr fail with err, as when the lookup of the last message id fails,
+// until it is set to nil. A Next in flight is not affected.
+func (f *fakeSegmentReader) setProbeErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeErr = err
 }
 
 // Next returns the next message delivered, and fails once the reader is closed or lost, or ctx
@@ -1006,15 +1071,23 @@ func (f *fakeSegmentReader) Next(ctx context.Context) (pulsar.Message, error) {
 	}
 }
 
-// HasNext reports whether a delivered message waits to be read, or what setHasNext set.
-func (f *fakeSegmentReader) HasNext() bool {
+// HasNextOrErr reports whether a delivered message waits to be read, or what setHasNext set. It
+// fails with errSegmentReaderClosed once the reader is closed or lost, and otherwise with what
+// setProbeErr set, if anything.
+func (f *fakeSegmentReader) HasNextOrErr() (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hasNexts++
-	return f.hasNext || len(f.msgs) > 0
+	switch {
+	case isDone(f.closed) || isDone(f.lost):
+		return false, fmt.Errorf("probe: %w", errSegmentReaderClosed)
+	case f.probeErr != nil:
+		return false, f.probeErr
+	}
+	return f.hasNext || len(f.msgs) > 0, nil
 }
 
-// probes returns the number of HasNext calls.
+// probes returns the number of HasNextOrErr calls.
 func (f *fakeSegmentReader) probes() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

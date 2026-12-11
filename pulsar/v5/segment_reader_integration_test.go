@@ -59,6 +59,14 @@ func nextString(t *testing.T, r segmentReader) pulsar.Message {
 	return m
 }
 
+// hasNext returns what the probe of r reports, and fails the test if the probe fails.
+func hasNext(t *testing.T, r segmentReader) bool {
+	t.Helper()
+	has, err := r.HasNextOrErr()
+	require.NoError(t, err)
+	return has
+}
+
 func TestSegmentReaderReachesEndOfSealedSegment(t *testing.T) {
 	c := newTestClient(t)
 	topic, parent, values := sealedParent(t, c)
@@ -70,7 +78,7 @@ func TestSegmentReaderReachesEndOfSealedSegment(t *testing.T) {
 	for _, want := range values {
 		assert.Equal(t, want, string(nextString(t, r).Payload()))
 	}
-	require.Eventually(t, func() bool { return r.ReachedEndOfTopic() && !r.HasNext() },
+	require.Eventually(t, func() bool { return r.ReachedEndOfTopic() && !hasNext(t, r) },
 		10*time.Second, 100*time.Millisecond)
 
 	children := scalableMetadata(t, topic).active()
@@ -79,9 +87,12 @@ func TestSegmentReaderReachesEndOfSealedSegment(t *testing.T) {
 	cr, err := openSegmentReader(c, cfg, readerSegment{id: child.SegmentID, attachTopic: child.topicName(t, topic)},
 		pulsar.EarliestMessageID())
 	require.NoError(t, err)
-	defer cr.Close()
 	assert.False(t, cr.ReachedEndOfTopic())
-	assert.False(t, cr.HasNext())
+	assert.False(t, hasNext(t, cr))
+
+	cr.Close()
+	_, err = cr.HasNextOrErr()
+	assert.ErrorIs(t, err, errSegmentReaderClosed, "the probe of a closed reader fails")
 }
 
 func TestLastMessageIDOf(t *testing.T) {

@@ -140,7 +140,9 @@ type checkpointSegment struct {
 	position pulsar.MessageID // the position of the checkpoint; nil until the start is resolved
 	gone     bool             // the segment does not exist
 	reader   segmentReader    // the open reader of the segment, nil if none
-	lastErr  error            // the latest failure to open the segment or to resolve its start
+	// lastErr is the latest failure to open the segment, to resolve its start, or to probe its
+	// reader for a message left once the segment is sealed.
+	lastErr error
 	// held is set while a parent of the segment has not been read to its end: the reader of the
 	// segment does not open until release is closed, which clears held.
 	held    bool
