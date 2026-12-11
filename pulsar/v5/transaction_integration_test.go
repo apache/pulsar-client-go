@@ -475,8 +475,10 @@ func TestTransactionAbortAfterFailedSend(t *testing.T) {
 	results := slices.Clone(errs)
 	mu.Unlock()
 	require.Len(t, results, 5)
+	// The seal fails the sends in the segment, which leaves the transaction in error; the producer
+	// then retries them on the children, where they fail because the transaction is not open.
 	for _, err := range results {
-		require.Error(t, err, "a send sealed in its batch fails")
+		require.ErrorIs(t, err, ErrTransactionConflict, "a send sealed in its batch fails")
 	}
 
 	require.ErrorIs(t, txn.Commit(ctx), ErrTransactionConflict)
