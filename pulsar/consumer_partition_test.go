@@ -1667,3 +1667,30 @@ func TestGetLastMessageIDReturnsErrorWhenEventsLoopExited(t *testing.T) {
 			"exited; HasNext and GetLastMessageID hang the same way")
 	}
 }
+
+// TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest verifies that a request the
+// events loop completed is not reported as closed when closeCh is closed right after it.
+func TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest(t *testing.T) {
+	pc := partitionConsumer{
+		eventsCh:          make(chan interface{}), // unbuffered: the loop completes the request before the caller runs on
+		closeCh:           make(chan struct{}),
+		options:           &partitionConsumerOpts{},
+		log:               log.DefaultNopLogger(),
+		client:            &client{operationTimeout: 30 * time.Second},
+		backoffPolicyFunc: backoff.NewDefaultBackoff,
+	}
+	pc.setConsumerState(consumerReady)
+
+	go func() {
+		req := (<-pc.eventsCh).(*getLastMsgIDRequest)
+		req.msgID = &trackingMessageID{messageID: &messageID{ledgerID: 1, entryID: 2}}
+		close(req.doneCh)
+		close(pc.closeCh)
+	}()
+
+	res, err := pc.getLastMessageIDAndMarkDeletePosition()
+	assert.NoError(t, err)
+	if assert.NotNil(t, res) {
+		assert.Equal(t, int64(2), res.msgID.entryID)
+	}
+}

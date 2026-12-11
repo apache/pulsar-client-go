@@ -882,8 +882,13 @@ func (pc *partitionConsumer) getLastMessageIDAndMarkDeletePosition() (*getLastMs
 		select {
 		case <-req.doneCh:
 		case <-pc.closeCh:
-			cancel()
-			return nil, errClosed
+			// prefer the result when the loop completed the request before it exited
+			select {
+			case <-req.doneCh:
+			default:
+				cancel()
+				return nil, errClosed
+			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
