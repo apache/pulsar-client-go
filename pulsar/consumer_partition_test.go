@@ -764,6 +764,101 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 	pc.Close()
 }
 
+// TestRequestsFailFastWhenEventsLoopHasExited verifies that requests sent to
+// the events loop do not block forever when they race with the loop exiting.
+// The state check at the top of each request is not atomic with the send to
+// eventsCh: the consumer can close itself (internalClose closes closeCh and the
+// events loop returns) in between, e.g. when reconnectToBroker gives up. The
+// request then sits in the buffered eventsCh with no loop left to complete it.
+// See https://github.com/apache/pulsar-client-go/issues/1652.
+func TestRequestsFailFastWhenEventsLoopHasExited(t *testing.T) {
+	id := &messageID{ledgerID: 1, entryID: 2}
+	tests := map[string]func(pc *partitionConsumer) error{
+		"Seek":        func(pc *partitionConsumer) error { return pc.Seek(id) },
+		"SeekByTime":  func(pc *partitionConsumer) error { return pc.SeekByTime(time.Now()) },
+		"Unsubscribe": func(pc *partitionConsumer) error { return pc.unsubscribe(false) },
+		"AckIDWithResponse": func(pc *partitionConsumer) error {
+			return pc.AckIDWithResponse(id)
+		},
+		"AckIDWithResponseCumulative": func(pc *partitionConsumer) error {
+			return pc.AckIDWithResponseCumulative(id)
+		},
+		"AckIDList": func(pc *partitionConsumer) error {
+			return pc.AckIDList([]MessageID{id})
+		},
+		"AckIDWithResponseFullBuffer": func(pc *partitionConsumer) error {
+			for i := 0; i < cap(pc.eventsCh); i++ {
+				pc.eventsCh <- &redeliveryRequest{}
+			}
+			return pc.AckIDWithResponse(id)
+		},
+	}
+	for name, call := range tests {
+		t.Run(name, func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			pc := newGrabConnTestConsumer(cnx, rpc)
+			pc.eventsCh = make(chan interface{}, 10)
+			pc.closeCh = make(chan struct{})
+			pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+			pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+			pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+			pc.options.enableBatchIndexAck = true
+			pc.options.ackWithResponse = true
+			pc.setConsumerState(consumerReady)
+
+			loopExited := make(chan struct{})
+			go func() {
+				pc.runEventsLoop()
+				close(loopExited)
+			}()
+
+			// Terminate the events loop the way a self-closing consumer does.
+			pc.Close()
+			select {
+			case <-loopExited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("events loop did not exit after Close()")
+			}
+
+			// Simulate the racing caller: its state check ran before internalClose
+			// flipped the state, so it still sees the consumer as ready.
+			pc.setConsumerState(consumerReady)
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- call(pc) }()
+			select {
+			case err := <-errCh:
+				assert.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("request blocked forever: the events loop exited but the request was never completed")
+			}
+		})
+	}
+
+	t.Run("Redeliver", func(t *testing.T) {
+		cnx := newSpyConnection()
+		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
+		pc.eventsCh = make(chan interface{}, 1)
+		pc.closeCh = make(chan struct{})
+		pc.options.interceptors = defaultConsumerInterceptors
+		pc.setConsumerState(consumerReady)
+		pc.eventsCh <- &redeliveryRequest{} // the buffer is full and nobody reads it
+		close(pc.closeCh)
+
+		done := make(chan struct{})
+		go func() {
+			pc.Redeliver([]messageID{*id})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Redeliver blocked forever on a full eventsCh without an events loop")
+		}
+	})
+}
+
 // --- Helpers
 
 // newGrabConnTestConsumer builds a minimal partitionConsumer wired to the

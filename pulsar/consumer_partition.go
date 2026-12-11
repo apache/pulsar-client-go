@@ -196,6 +196,9 @@ type inflightAckRequest struct {
 
 var errAckConsumerClosed = errors.New("consumer closed before ack response was received")
 
+// errEventsLoopExited is returned when a request cannot be served because the events loop has exited.
+var errEventsLoopExited = errors.New("failed to send the request to a closing or closed consumer")
+
 type partitionConsumer struct {
 	client *client
 
@@ -571,10 +574,10 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 			func(id MessageID) { pc.sendIndividualAck(id) },
 			func(id MessageID) { pc.sendCumulativeAck(id) },
 			func(ids []*pb.MessageIdData) {
-				pc.eventsCh <- &ackListRequest{
+				_ = pc.sendEvent(&ackListRequest{
 					errCh:  nil, // ignore the error
 					msgIDs: ids,
-				}
+				})
 			})
 	}
 	pc.setConsumerState(consumerInit)
@@ -652,10 +655,9 @@ func (pc *partitionConsumer) unsubscribe(force bool) error {
 	}
 
 	req := &unsubscribeRequest{doneCh: make(chan struct{}), force: force}
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	if req.unsubscribed {
 		// Close() skips a consumer that is no longer ready, so release its resources here.
 		pc.closeAndWait(true)
@@ -701,12 +703,14 @@ func (pc *partitionConsumer) ackIDCommon(msgID MessageID, withResponse bool, txn
 	if withResponse {
 		if txn != nil {
 			ackReq := pc.sendIndividualAckWithTxn(trackingID, txn.(*transaction))
-			<-ackReq.doneCh
-			err = ackReq.err
+			if err = pc.waitEvent(ackReq.doneCh); err == nil {
+				err = ackReq.err
+			}
 		} else {
 			ackReq := pc.sendIndividualAck(trackingID)
-			<-ackReq.doneCh
-			err = ackReq.err
+			if err = pc.waitEvent(ackReq.doneCh); err == nil {
+				err = ackReq.err
+			}
 		}
 	} else {
 		pc.ackGroupingTracker.add(trackingID)
@@ -918,7 +922,10 @@ func (pc *partitionConsumer) sendIndividualAck(msgID MessageID) *ackRequest {
 		ackType: individualAck,
 		msgID:   *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -929,7 +936,10 @@ func (pc *partitionConsumer) sendIndividualAckWithTxn(msgID MessageID, txn *tran
 		ackType:     individualAck,
 		msgID:       *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -1026,8 +1036,15 @@ func (pc *partitionConsumer) AckIDList(msgIDs []MessageID) error {
 		errCh:  make(chan error),
 		msgIDs: toMsgIDDataList(pendingAcks),
 	}
-	pc.eventsCh <- req
-	if err := <-req.errCh; err != nil {
+	err := pc.sendEvent(req)
+	if err == nil {
+		select {
+		case err = <-req.errCh:
+		case <-pc.closeCh:
+			err = errEventsLoopExited
+		}
+	}
+	if err != nil {
 		return toAckError(map[error][]MessageID{err: validMsgIDs})
 	}
 	for _, id := range chunkedMsgIDs {
@@ -1103,7 +1120,9 @@ func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withRespon
 	var ackReq *ackRequest
 	if withResponse {
 		ackReq = pc.sendCumulativeAck(msgIDToAck)
-		<-ackReq.doneCh
+		if err := pc.waitEvent(ackReq.doneCh); err != nil {
+			return err
+		}
 	} else {
 		pc.ackGroupingTracker.addCumulative(msgIDToAck)
 	}
@@ -1126,7 +1145,10 @@ func (pc *partitionConsumer) sendCumulativeAck(msgID MessageID) *ackRequest {
 		ackType: cumulativeAck,
 		msgID:   *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -1157,7 +1179,10 @@ func (pc *partitionConsumer) Redeliver(msgIDs []messageID) {
 		pc.log.WithField("state", state).Error("Failed to redeliver closing or closed consumer")
 		return
 	}
-	pc.eventsCh <- &redeliveryRequest{msgIDs}
+	if err := pc.sendEvent(&redeliveryRequest{msgIDs}); err != nil {
+		pc.log.WithError(err).Error("Failed to redeliver")
+		return
+	}
 
 	iMsgIDs := make([]MessageID, len(msgIDs))
 	for i := range iMsgIDs {
@@ -1221,10 +1246,42 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.chunkedMsgCtxMap.Close()
 
 	req := &closeRequest{doneCh: make(chan struct{}), unsubscribed: unsubscribed}
-	pc.eventsCh <- req
+	// the error only says that the events loop has already exited, so there is nothing left to wait for
+	_ = pc.sendAndWait(req, req.doneCh)
+}
 
-	// wait for request to finish
-	<-req.doneCh
+// sendEvent hands req to the events loop. It fails when the events loop has exited (closeCh is closed),
+// because nobody is left to read eventsCh.
+func (pc *partitionConsumer) sendEvent(req interface{}) error {
+	select {
+	case pc.eventsCh <- req:
+		return nil
+	case <-pc.closeCh:
+		return errEventsLoopExited
+	}
+}
+
+// waitEvent waits for doneCh to be closed by the events loop. It fails when the events loop exits first.
+func (pc *partitionConsumer) waitEvent(doneCh <-chan struct{}) error {
+	select {
+	case <-doneCh:
+		return nil
+	case <-pc.closeCh:
+		// prefer the result when the request was completed before the loop exited
+		select {
+		case <-doneCh:
+			return nil
+		default:
+			return errEventsLoopExited
+		}
+	}
+}
+
+func (pc *partitionConsumer) sendAndWait(req interface{}, doneCh <-chan struct{}) error {
+	if err := pc.sendEvent(req); err != nil {
+		return err
+	}
+	return pc.waitEvent(doneCh)
 }
 
 func (pc *partitionConsumer) Seek(msgID MessageID) error {
@@ -1249,10 +1306,9 @@ func (pc *partitionConsumer) Seek(msgID MessageID) error {
 	}
 
 	pc.ackGroupingTracker.flushAndClean()
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	return req.err
 }
 
@@ -1315,10 +1371,9 @@ func (pc *partitionConsumer) SeekByTime(time time.Time) error {
 		publishTime: time,
 	}
 	pc.ackGroupingTracker.flushAndClean()
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	return req.err
 }
 
