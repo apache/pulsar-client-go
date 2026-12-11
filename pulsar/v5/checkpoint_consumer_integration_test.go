@@ -424,6 +424,51 @@ func TestCheckpointConsumerGroupShares(t *testing.T) {
 	requireNoCheckpointMessage(t, member2, "member 2 receives nothing else")
 }
 
+// TestCheckpointConsumerGroupLatestReadsNewSegments covers a member of a consumer group that starts
+// at the latest position: it skips the messages published before it was created, and reads the
+// segments that a split creates afterwards from their first message, even once the producer has
+// published to them before the member attaches them.
+func TestCheckpointConsumerGroupLatestReadsNewSegments(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "checkpoint-group-latest")
+	createScalableTopic(t, topic, 1)
+	pinSegments(t, c, topic)
+	segs := activeSegmentIDs(t, topic)
+	require.Len(t, segs, 1)
+	parent := segs[0]
+	p := newStringProducer(ctx, t, c, topic)
+	produceCheckpointValues(t, p, 5, 0, 1)
+
+	member := newStringCheckpointConsumer(ctx, t, c, CheckpointConsumerOptions{Topic: topic, ConsumerGroup: "g"})
+	require.Eventually(t, func() bool { return member.Checkpoint().positions[parent] != nil },
+		10*time.Second, 10*time.Millisecond, "the member starts reading segment %d", parent)
+	onParent, _ := produceCheckpointValues(t, p, 5, 1, 2)
+	// The member attaches the children of the split as soon as the controller assigns them, which
+	// is usually before the producer publishes to them. Holding its lock, which applying an
+	// assignment takes, until the messages are in the children has the assignment reach the member
+	// late, as it may when the member is slow.
+	var after []string
+	var bySeg map[int64][]string
+	func() {
+		member.mu.Lock()
+		defer member.mu.Unlock()
+		splitSegment(t, topic, parent)
+		after, bySeg = produceCheckpointValues(t, p, 10, 2, 7)
+		require.Equal(t, []int64{parent}, slices.Sorted(maps.Keys(member.segs)),
+			"the member has not attached the children while its lock is held")
+	}()
+	children := slices.DeleteFunc(activeSegmentIDs(t, topic), func(id int64) bool { return id == parent })
+	require.Len(t, children, 2, "the split created two segments")
+	require.Positive(t, len(bySeg[children[0]])+len(bySeg[children[1]]),
+		"messages are published to the children of the split segment: %v", bySeg)
+
+	want := append(slices.Clone(onParent), after...)
+	got := streamValues(t, receiveCheckpoint(t, member, len(want)))
+	assert.ElementsMatch(t, want, got, "the member receives every message published after it was created once")
+	requireNoCheckpointMessage(t, member, "the member receives nothing else")
+}
+
 func TestCheckpointConsumerDecrypts(t *testing.T) {
 	ctx := testContext(t)
 	c := newTestClient(t)

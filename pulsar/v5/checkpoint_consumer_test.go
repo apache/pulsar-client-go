@@ -31,6 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
+	"github.com/apache/pulsar-client-go/pulsar/log"
 )
 
 const checkpointTestTopic = "topic://public/default/t"
@@ -964,6 +966,7 @@ type fakeSegmentReaders struct {
 	held     map[int64]chan struct{}        // the segments whose opens wait until released
 	waiting  map[int64]chan struct{}        // closed once an open of a held segment waits
 	lastIDs  map[int64]pulsar.MessageID     // what lastID returns for each segment
+	asked    map[int64]int                  // the number of lastID calls for each segment
 }
 
 func newFakeSegmentReaders() *fakeSegmentReaders {
@@ -974,6 +977,7 @@ func newFakeSegmentReaders() *fakeSegmentReaders {
 		held:     make(map[int64]chan struct{}),
 		waiting:  make(map[int64]chan struct{}),
 		lastIDs:  make(map[int64]pulsar.MessageID),
+		asked:    make(map[int64]int),
 	}
 }
 
@@ -1029,10 +1033,18 @@ func (fr *fakeSegmentReaders) open(seg readerSegment, start pulsar.MessageID) (s
 func (fr *fakeSegmentReaders) lastID(seg readerSegment) (pulsar.MessageID, error) {
 	fr.mu.Lock()
 	defer fr.mu.Unlock()
+	fr.asked[seg.id]++
 	if id, ok := fr.lastIDs[seg.id]; ok {
 		return id, nil
 	}
 	return nil, newError(CategoryUnknown, fmt.Sprintf("no last id for segment %d", seg.id), nil)
+}
+
+// lastIDCalls returns the number of lastID calls for segment id.
+func (fr *fakeSegmentReaders) lastIDCalls(id int64) int {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	return fr.asked[id]
 }
 
 // startsOf returns the start of each open attempt of segment id.
@@ -1246,14 +1258,79 @@ func groupedAssignment(epoch uint64, ids ...int64) *assignment {
 	return a
 }
 
-// startGroupedConsumer starts a checkpoint consumer that starts at from and is assigned the segments
-// ids at epoch 1, as a consumer of a group is. It is closed when the test ends.
+// groupedStart is what a checkpoint consumer of a consumer group starts on: the layout of the topic
+// and the session with the controller, whose start subscribes the consumer to its group and returns
+// the initial assignment. It records, in order, the calls that the start makes: "layout" for the
+// lookup of the layout, "subscribe" for the start of the session, and "close" for its close.
+type groupedStart struct {
+	layout    []int64 // the active segments of the topic
+	layoutErr error   // when set, the lookup of the layout fails with it
+	assigned  []int64 // the segments of the initial assignment, at epoch 1
+
+	mu    sync.Mutex
+	calls []string
+}
+
+func (g *groupedStart) record(call string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls = append(g.calls, call)
+}
+
+// made returns the calls made so far, in order.
+func (g *groupedStart) made() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.calls)
+}
+
+// layoutOf looks up the layout of the topic.
+func (g *groupedStart) layoutOf(context.Context) (*segmentLayout, error) {
+	g.record("layout")
+	if g.layoutErr != nil {
+		return nil, g.layoutErr
+	}
+	l := &segmentLayout{topic: checkpointTestTopic, epoch: 1}
+	for _, id := range g.layout {
+		l.active = append(l.active, segment{id: id})
+	}
+	return l, nil
+}
+
+func (g *groupedStart) start(context.Context) (string, *assignment, error) {
+	g.record("subscribe")
+	return checkpointTestTopic, groupedAssignment(1, g.assigned...), nil
+}
+
+func (g *groupedStart) close() { g.record("close") }
+
+// run starts, as NewCheckpointConsumer does with a ConsumerGroup, a checkpoint consumer of string
+// values on a new fake client, whose readers come from fr and which starts at from. It returns the
+// consumer, which is closed if the start failed, and the failure. A consumer that starts is closed
+// when the test ends.
+func (g *groupedStart) run(t *testing.T, fr *fakeSegmentReaders, from Checkpoint) (*CheckpointConsumer[string],
+	error) {
+	t.Helper()
+	cc := newTestCheckpointConsumer(newFakeQueueClient(), fr,
+		CheckpointConsumerOptions{StartPosition: from, ConsumerGroup: "g"})
+	started, err := startGroupedCheckpointConsumer(testContext(t), cc, g, g.layoutOf)
+	if err != nil {
+		require.Nil(t, started)
+		return cc, err
+	}
+	require.Same(t, cc, started)
+	t.Cleanup(func() { _ = cc.Close() })
+	return cc, nil
+}
+
+// startGroupedConsumer starts, as NewCheckpointConsumer does with a ConsumerGroup, a checkpoint
+// consumer that starts at from, on a topic of the segments ids, which its session assigns to it at
+// epoch 1. It is closed when the test ends.
 func startGroupedConsumer(t *testing.T, fr *fakeSegmentReaders, from Checkpoint,
 	ids ...int64) *CheckpointConsumer[string] {
 	t.Helper()
-	cc := newTestCheckpointConsumer(newFakeQueueClient(), fr, CheckpointConsumerOptions{StartPosition: from})
-	require.NoError(t, cc.start(testContext(t), checkpointTestTopic, targetOfAssignment(groupedAssignment(1, ids...))))
-	t.Cleanup(func() { _ = cc.Close() })
+	cc, err := (&groupedStart{layout: ids, assigned: ids}).run(t, fr, from)
+	require.NoError(t, err)
 	return cc
 }
 
@@ -1287,14 +1364,128 @@ func TestCheckpointGroupedLatestResolvesPerSegment(t *testing.T) {
 	last1 := pulsar.NewMessageID(7, 3, -1, 0)
 	fr.setLastID(1, last1)
 	cc := startGroupedConsumer(t, fr, Checkpoint{}, 1)
-	assert.Equal(t, map[int64]pulsar.MessageID{1: last1}, positionsIn(t, cc.Checkpoint()))
+	assert.Equal(t, map[int64]pulsar.MessageID{1: last1}, positionsIn(t, cc.Checkpoint()),
+		"a segment of the topic when the consumer is created resolves when it attaches")
 
-	last3 := pulsar.NewMessageID(9, 4, -1, 0)
-	fr.setLastID(3, last3)
+	// Segment 3 is created after the consumer, as by a split of segment 1.
 	cc.onAssignment(groupedAssignment(2, 1, 3))
 	require.Eventually(t, func() bool { return fr.attempts(3) == 1 }, queueTestWait, time.Millisecond)
-	assert.Equal(t, []pulsar.MessageID{last3}, fr.startsOf(3), "a segment added later resolves when it attaches")
-	assert.Equal(t, map[int64]pulsar.MessageID{1: last1, 3: last3}, positionsIn(t, cc.Checkpoint()))
+	assert.Equal(t, []pulsar.MessageID{pulsar.EarliestMessageID()}, fr.startsOf(3),
+		"a segment created after the consumer is read from its first message")
+	assert.Zero(t, fr.lastIDCalls(3), "the latest position of a segment created later is not resolved")
+	assert.Equal(t, map[int64]pulsar.MessageID{1: last1, 3: pulsar.EarliestMessageID()},
+		positionsIn(t, cc.Checkpoint()))
+}
+
+func TestCheckpointGroupedLatestCoversTheLayoutAtCreation(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	last1, last2 := pulsar.NewMessageID(7, 3, -1, 0), pulsar.NewMessageID(8, 5, -1, 0)
+	fr.setLastID(1, last1)
+	fr.setLastID(2, last2)
+	g := &groupedStart{layout: []int64{1, 2}, assigned: []int64{1}}
+	cc, err := g.run(t, fr, LatestCheckpoint())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"layout", "subscribe"}, g.made(), "the layout is looked up once, before the subscribe")
+	assert.Equal(t, []pulsar.MessageID{last1}, fr.startsOf(1))
+	assert.Equal(t, 1, fr.lastIDCalls(1))
+	assert.Zero(t, fr.lastIDCalls(2), "a segment is resolved only once it is assigned")
+
+	// A rebalance moves segment 2, which existed when the consumer was created, to the consumer, and
+	// a split has created segment 3 since.
+	cc.onAssignment(groupedAssignment(2, 1, 2, 3))
+	require.Eventually(t, func() bool { return fr.attempts(2) == 1 && fr.attempts(3) == 1 },
+		queueTestWait, time.Millisecond)
+	assert.Equal(t, []pulsar.MessageID{last2}, fr.startsOf(2),
+		"a segment of the layout at creation starts after its last message when it attaches")
+	assert.Equal(t, []pulsar.MessageID{pulsar.EarliestMessageID()}, fr.startsOf(3),
+		"a segment created after the consumer is read from its first message")
+	assert.Equal(t, 1, fr.lastIDCalls(1))
+	assert.Equal(t, 1, fr.lastIDCalls(2))
+	assert.Zero(t, fr.lastIDCalls(3), "the latest position of a segment created later is not resolved")
+	assert.Equal(t, map[int64]pulsar.MessageID{1: last1, 2: last2, 3: pulsar.EarliestMessageID()},
+		positionsIn(t, cc.Checkpoint()))
+	assert.Equal(t, []string{"layout", "subscribe"}, g.made(), "the layout is not looked up again")
+}
+
+func TestCheckpointGroupedStartLooksUpLayoutForLatestOnly(t *testing.T) {
+	stored := newCheckpoint(map[int64]pulsar.MessageID{1: pulsar.NewMessageID(5, 5, -1, 0)})
+	for _, tc := range []struct {
+		name string
+		from Checkpoint
+	}{
+		{name: "earliest", from: EarliestCheckpoint()},
+		{name: "stored checkpoint", from: stored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeSegmentReaders()
+			g := &groupedStart{layout: []int64{1, 2}, assigned: []int64{1, 2}}
+			cc, err := g.run(t, fr, tc.from)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"subscribe"}, g.made(), "no layout lookup")
+			assert.Equal(t, tc.from, cc.from, "the start position is kept")
+			for _, id := range []int64{1, 2} {
+				assert.Equal(t, []pulsar.MessageID{tc.from.startFor(id)}, fr.startsOf(id))
+				assert.Zero(t, fr.lastIDCalls(id))
+			}
+		})
+	}
+}
+
+func TestCheckpointGroupedStartFailsOnLayoutLookup(t *testing.T) {
+	fr := newFakeSegmentReaders()
+	lookupErr := newError(CategoryTimeout, "timed out resolving topic", nil)
+	g := &groupedStart{layoutErr: lookupErr, assigned: []int64{1}}
+	cc, err := g.run(t, fr, Checkpoint{})
+
+	require.ErrorIs(t, err, lookupErr)
+	assert.Equal(t, []string{"layout", "close"}, g.made(), "the session is closed without subscribing")
+	assert.True(t, cc.isClosed())
+	assert.False(t, isChild(cc.client, cc), "the client does not own the consumer")
+	assert.Zero(t, fr.attempts(1), "no reader opens")
+	_, err = cc.Receive(testContext(t))
+	assert.ErrorIs(t, err, ErrAlreadyClosed)
+}
+
+func TestCheckpointCurrentLayoutClosesItsWatch(t *testing.T) {
+	f := newDagWatchFakes(true)
+	c := &Client{
+		internals: &v5bridge.ClientInternals{
+			LookupService:    f.lookup,
+			CnxPool:          f.pool,
+			RPCClient:        &fakeRPC{},
+			Logger:           log.DefaultNopLogger(),
+			OperationTimeout: dagWatchWait,
+		},
+		children: make(map[child]struct{}),
+	}
+	type result struct {
+		layout *segmentLayout
+		err    error
+	}
+	res := make(chan result, 1)
+	go func() {
+		l, err := currentLayout(context.Background(), c, "orders")
+		res <- result{layout: l, err: err}
+	}()
+
+	cnx, lookup := f.awaitLookup(t, 0)
+	assert.Equal(t, "orders", lookup.GetTopic())
+	assert.True(t, lookup.GetCreateIfMissing(), "the topic is created if it does not exist")
+	id := lookup.GetSessionId()
+	cnx.handler(id).HandleScalableCommand(layoutUpdate(id, 4))
+	var r result
+	select {
+	case r = <-res:
+	case <-time.After(dagWatchWait):
+		require.FailNow(t, "currentLayout did not return")
+	}
+	require.NoError(t, r.err)
+	assert.Equal(t, dagWatchTestTopic, r.layout.topic)
+	assert.Equal(t, uint64(4), r.layout.epoch)
+	closes := cnx.closes()
+	require.Len(t, closes, 1, "the DAG watch is closed")
+	assert.Equal(t, id, closes[0].GetSessionId())
+	assert.False(t, cnx.registered(id))
 }
 
 func TestCheckpointCloseClosesSession(t *testing.T) {

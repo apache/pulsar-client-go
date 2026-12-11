@@ -128,15 +128,16 @@
 // of Java V5's CheckpointV5, and ParseCheckpoint reads it back. Passing it as
 // CheckpointConsumerOptions.StartPosition resumes after the messages that it covers. A segment that
 // the checkpoint holds no position for is read from its first message. EarliestCheckpoint starts
-// every segment at its first message. The zero Checkpoint is LatestCheckpoint, which starts a
-// segment after its last message. Without a ConsumerGroup, a consumer without a StartPosition starts
-// every segment that exists when it is created after its last message, and reads each segment
-// created later, by a split or a merge, from its first message. In a consumer group, a Latest start
-// applies to each segment when the member attaches it, once the controller has assigned it to the
-// member, including a segment that a split or a merge creates later, or that a rebalance moves to
-// the member: the messages written to a segment before the member attaches it are skipped. Use
-// EarliestCheckpoint to read the assigned segments in full. Checkpoint still answers after Close, so
-// an application can close the consumer and then store the final checkpoint.
+// every segment at its first message. The zero Checkpoint is LatestCheckpoint, which covers the
+// segments that exist when the consumer is created: each of them starts after its last message when
+// the consumer attaches it, and a segment that a split or a merge creates afterwards is read from
+// its first message, with or without a ConsumerGroup. A member of a consumer group attaches a
+// segment once the controller assigns it to the member. A segment that existed when the member was
+// created and that a rebalance moves to it later starts after its last message at that moment,
+// which skips the messages written to it before: a stored checkpoint is the way to resume without a
+// gap. A segment created afterwards is read from its first message even when a rebalance moves it,
+// so its messages can be delivered again. Checkpoint still answers after Close, so an application
+// can close the consumer and then store the final checkpoint.
 //
 // In the example, process, store and load stand for the application's own functions:
 //

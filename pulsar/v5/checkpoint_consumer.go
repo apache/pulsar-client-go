@@ -50,14 +50,16 @@ type CheckpointConsumerOptions struct {
 	// and ParseCheckpoint, resumes after the messages it covers. EarliestCheckpoint starts every
 	// segment at its first message.
 	//
-	// The zero value is LatestCheckpoint. Without a consumer group, it starts every segment that
-	// exists when the consumer is created after its last message, and the consumer reads each
-	// segment created later, by a split or a merge, from its first message. With a ConsumerGroup,
-	// it starts each segment after its last message when the consumer attaches the segment, once
-	// the controller has assigned it, including a segment that a split or a merge creates later
-	// and a segment that a rebalance moves to the consumer: the messages written to a segment
-	// before the consumer attaches it are skipped. Use EarliestCheckpoint to read the assigned
-	// segments in full.
+	// The zero value is LatestCheckpoint. It covers the segments that exist when the consumer is
+	// created: each of them starts after its last message when the consumer attaches it, and the
+	// consumer reads each segment that a split or a merge creates afterwards from its first message,
+	// with or without a ConsumerGroup. Without a consumer group, the consumer attaches every segment
+	// when it is created. With a ConsumerGroup, it attaches a segment once the controller assigns it
+	// to the consumer. A segment that existed when the consumer was created and that a rebalance
+	// moves to it later starts after its last message at that moment, which skips the messages
+	// written to it before: a stored checkpoint is the way to resume without a gap. A segment created
+	// afterwards is read from its first message even when a rebalance moves it, so its messages can
+	// be delivered again.
 	StartPosition Checkpoint
 	// ConsumerGroup, when set, makes the consumers of the topic that share it, in any process,
 	// share the segments of the topic. "" reads every segment.
@@ -189,7 +191,11 @@ func NewCheckpointConsumer[T any](ctx context.Context, c *Client, s *Schema[T],
 	}
 	cc := newCheckpointConsumer(c, s, o, nil, nil)
 	if o.ConsumerGroup != "" {
-		return startGroupedCheckpointConsumer(ctx, cc)
+		session := newAssignmentSession(c, cc.opts.Topic, cc.opts.ConsumerGroup, cc.Name(),
+			pb.ScalableConsumerType_CHECKPOINT, cc.onAssignment)
+		return startGroupedCheckpointConsumer(ctx, cc, session, func(ctx context.Context) (*segmentLayout, error) {
+			return currentLayout(ctx, c, cc.opts.Topic)
+		})
 	}
 	watch := newDagWatch(depsFrom(c), o.Topic, true, cc.onLayout)
 	cc.feed = watch
@@ -205,15 +211,34 @@ func NewCheckpointConsumer[T any](ctx context.Context, c *Client, s *Schema[T],
 	return cc, nil
 }
 
-// startGroupedCheckpointConsumer starts cc as a CHECKPOINT consumer of its consumer group: the
-// controller assigns it segments, which it reads independently. A Latest start resolves on each
-// segment when that segment is attached, so cc.from stays as given. On failure it closes cc,
-// which closes the session and so unsubscribes.
-func startGroupedCheckpointConsumer[T any](ctx context.Context,
-	cc *CheckpointConsumer[T]) (*CheckpointConsumer[T], error) {
-	session := newAssignmentSession(cc.client, cc.opts.Topic, cc.opts.ConsumerGroup, cc.Name(),
-		pb.ScalableConsumerType_CHECKPOINT, cc.onAssignment)
+// groupSession is the session of a checkpoint consumer with the controller of its consumer group.
+// *assignmentSession implements it.
+type groupSession interface {
+	streamSession
+	start(ctx context.Context) (topic string, initial *assignment, err error)
+}
+
+var _ groupSession = (*assignmentSession)(nil)
+
+// startGroupedCheckpointConsumer starts cc as a CHECKPOINT consumer of its consumer group through
+// session: the controller assigns it segments, which it reads independently. A Latest start covers
+// the segments of the layout that layoutOf returns, which it calls before session subscribes, so
+// that a segment created afterwards, by a split or a merge, is read from its first message, as
+// without a consumer group; each segment of that layout starts after its last message once it is
+// attached. Any other start needs no layout. On failure it closes cc, which closes the session and
+// so unsubscribes.
+func startGroupedCheckpointConsumer[T any](ctx context.Context, cc *CheckpointConsumer[T], session groupSession,
+	layoutOf func(context.Context) (*segmentLayout, error)) (*CheckpointConsumer[T], error) {
 	cc.feed = session
+	if cc.from.kind == checkpointLatest {
+		// Before the subscribe: a segment created in between is one that the consumer reads in full.
+		l, err := layoutOf(ctx)
+		if err != nil {
+			_ = cc.Close()
+			return nil, err
+		}
+		cc.from = startOf(cc.from, l)
+	}
 	topic, initial, err := session.start(ctx)
 	if err == nil {
 		err = cc.start(ctx, topic, targetOfAssignment(initial))
@@ -223,6 +248,15 @@ func startGroupedCheckpointConsumer[T any](ctx context.Context,
 		return nil, err
 	}
 	return cc, nil
+}
+
+// currentLayout returns the layout of topic, which it creates if it does not exist, through a DAG
+// watch that it closes before it returns. ctx bounds it and, when ctx has no deadline, so does the
+// client's operation timeout.
+func currentLayout(ctx context.Context, c *Client, topic string) (*segmentLayout, error) {
+	w := newDagWatch(depsFrom(c), topic, true, nil)
+	defer w.close()
+	return startWatch(ctx, w, c.internals.OperationTimeout)
 }
 
 // validateCheckpointOptions checks the settings that a checkpoint consumer requires.
@@ -319,9 +353,9 @@ func targetOfLayout(l *segmentLayout) *checkpointTarget {
 	return t
 }
 
-// startOf returns where a consumer without a consumer group that starts at p on the layout l starts
-// each segment: the latest position becomes the end of each segment of l, so that a segment created
-// after the consumer started is read from its first message. Any other p stays as it is.
+// startOf returns where a consumer that starts at p on the layout l starts each segment: the latest
+// position becomes the end of each segment of l, so that a segment created after the consumer
+// started is read from its first message. Any other p stays as it is.
 func startOf(p Checkpoint, l *segmentLayout) Checkpoint {
 	if p.kind != checkpointLatest {
 		return p
