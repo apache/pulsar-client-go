@@ -53,9 +53,7 @@ type tcWatch struct {
 	onTargets func(tcTargets)
 	onFailure func(error)
 
-	mu     sync.Mutex
-	events []tcWatchEvent // guarded by mu
-	wake   chan struct{}  // capacity 1: events are queued
+	events *sessionEvents[tcWatchEvent]
 
 	dialed chan tcDialResult // capacity 1: the result of the dial in flight
 
@@ -95,11 +93,11 @@ type tcWatchSession struct {
 var _ internal.ScalableSessionHandler = (*tcWatchSession)(nil)
 
 func (s *tcWatchSession) HandleScalableCommand(cmd *pb.BaseCommand) {
-	s.w.post(tcWatchEvent{gen: s.gen, cmd: cmd})
+	s.w.events.post(tcWatchEvent{gen: s.gen, cmd: cmd})
 }
 
 func (s *tcWatchSession) ScalableSessionClosed() {
-	s.w.post(tcWatchEvent{gen: s.gen})
+	s.w.events.post(tcWatchEvent{gen: s.gen})
 }
 
 // newTCWatch starts the watch: it dials at once. onTargets receives each snapshot and onFailure
@@ -112,7 +110,7 @@ func newTCWatch(d txnDeps, onTargets func(tcTargets), onFailure func(error)) *tc
 		watchID:   nextTCWatchID.Add(1),
 		onTargets: onTargets,
 		onFailure: onFailure,
-		wake:      make(chan struct{}, 1),
+		events:    newSessionEvents[tcWatchEvent](),
 		dialed:    make(chan tcDialResult, 1),
 		closing:   make(chan struct{}),
 		done:      make(chan struct{}),
@@ -130,34 +128,7 @@ func (w *tcWatch) close() {
 	<-w.done
 }
 
-// post queues an event for the event goroutine. It runs on a connection's goroutines, so it
-// never blocks.
-func (w *tcWatch) post(ev tcWatchEvent) {
-	w.mu.Lock()
-	w.events = append(w.events, ev)
-	w.mu.Unlock()
-	select {
-	case w.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (w *tcWatch) takeEvents() []tcWatchEvent {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	evs := w.events
-	w.events = nil
-	return evs
-}
-
-func (w *tcWatch) isClosing() bool {
-	select {
-	case <-w.closing:
-		return true
-	default:
-		return false
-	}
-}
+func (w *tcWatch) isClosing() bool { return isClosed(w.closing) }
 
 func (w *tcWatch) run() {
 	defer close(w.done)
@@ -175,8 +146,8 @@ func (w *tcWatch) run() {
 		case <-retry:
 			w.retry = nil
 			w.dial()
-		case <-w.wake:
-			for _, ev := range w.takeEvents() {
+		case <-w.events.wake:
+			for _, ev := range w.events.take() {
 				if w.isClosing() {
 					break
 				}
