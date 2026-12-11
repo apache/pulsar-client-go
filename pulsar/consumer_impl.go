@@ -790,10 +790,7 @@ func (c *consumer) Seek(msgID MessageID) error {
 		}
 	}
 	consumer.pauseDispatchMessage()
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drainMessageCh(c.messageCh)
 
 	return consumer.Seek(msgID)
 }
@@ -805,10 +802,7 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drainMessageCh(c.messageCh)
 
 	// run SeekByTime on every partition of topic
 	for _, cons := range consumers {
@@ -819,6 +813,18 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	}
 
 	return errs
+}
+
+// drainMessageCh discards the buffered messages without blocking, so it cannot hang when another
+// goroutine receives from the channel at the same time.
+func drainMessageCh(ch <-chan ConsumerMessage) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
 }
 
 func findPartitionConsumer(consumers []*partitionConsumer, msgID MessageID) (*partitionConsumer, error) {
