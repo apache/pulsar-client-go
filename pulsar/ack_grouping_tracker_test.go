@@ -263,6 +263,43 @@ func TestCloseFlushWithTimer(t *testing.T) {
 	assert.Equal(t, []int64{1, 2}, acker.getLedgerIDs())
 }
 
+// TestConcurrentCloseDoesNotPanic verifies that closing a timed ack grouping
+// tracker from two concurrent callers does not panic. partitionConsumer.Close()
+// and unsubscribe() can both reach closeAndWait() for the same consumer, and
+// both call ackGroupingTracker.close(); with the default ack grouping options
+// the timed tracker closed its exitCh on every call, so the second caller
+// panicked with "close of closed channel".
+func TestConcurrentCloseDoesNotPanic(t *testing.T) {
+	// Default options: MaxSize 1000, MaxTime 100ms, so the tracker has a
+	// ticker and an exitCh.
+	tracker := newAckGroupingTracker(nil, nil, nil, nil)
+
+	const callers = 2
+	start := make(chan struct{})
+	panicked := make(chan interface{}, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					panicked <- r
+				}
+			}()
+			<-start
+			tracker.close()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(panicked)
+
+	for r := range panicked {
+		t.Fatalf("ackGroupingTracker.close() panicked: %v", r)
+	}
+}
+
 func TestTrackerPendingAcks(t *testing.T) {
 	m := make(map[uint64][]int64)
 	tracker := newAckGroupingTracker(&AckGroupingOptions{MaxSize: 3, MaxTime: 0}, nil, nil,
