@@ -1817,11 +1817,12 @@ func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
 	require.NoError(t, pc.MessageReceived(&pb.CommandMessage{RedeliveryCount: proto.Uint32(1)},
 		internal.NewBufferWrapper(rawCompatSingleMessage)))
 
-	// Wait until the dispatcher took the message and is blocked handing it to
-	// the DLQ router. PrefetchedMessages drops to 0 once the dispatcher takes
-	// the message, which happens after it decided where the message goes.
+	// Wait until the dispatcher took the batch off the queue. It then routes the
+	// message to the DLQ and blocks on the router's channel, which nothing reads
+	// yet. The prefetched gauge is not used here because when it is decremented
+	// depends on where the dispatcher releases it.
 	require.Eventually(t, func() bool {
-		return getMetricValue(t, registry, "pulsar_client_consumer_prefetched_messages") == 0
+		return len(pc.queueCh) == 0
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// The message has not been handed to the DLQ router yet, so it must not be
