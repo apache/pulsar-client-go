@@ -790,10 +790,7 @@ func (c *consumer) Seek(msgID MessageID) error {
 		}
 	}
 	consumer.pauseDispatchMessage()
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drainMessageCh(c.messageCh, c)
 
 	return consumer.Seek(msgID)
 }
@@ -805,10 +802,7 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drainMessageCh(c.messageCh, c)
 
 	// run SeekByTime on every partition of topic
 	for _, cons := range consumers {
@@ -819,6 +813,24 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	}
 
 	return errs
+}
+
+// drainMessageCh discards the buffered messages of owner. The channel may be shared with other consumers
+// (ConsumerOptions.MessageChannel): their messages are negatively acknowledged so that they are redelivered
+// instead of being silently lost. The length at entry bounds the loop, so it also ends on a channel that the
+// application has closed (a receive on it is always ready) and it leaves alone what other consumers send
+// while it runs.
+func drainMessageCh(ch chan ConsumerMessage, owner Consumer) {
+	for n := len(ch); n > 0; n-- {
+		select {
+		case cm := <-ch:
+			if cm.Consumer != owner && cm.Consumer != nil {
+				cm.Consumer.Nack(cm.Message)
+			}
+		default:
+			return
+		}
+	}
 }
 
 func findPartitionConsumer(consumers []*partitionConsumer, msgID MessageID) (*partitionConsumer, error) {
