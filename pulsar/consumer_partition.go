@@ -2278,6 +2278,8 @@ func (pc *partitionConsumer) dispatcher() {
 			}
 			pc.log.Debug("dispatcher received connection event")
 
+			// the local batch is dropped, so release what was reserved for it in MessageReceived
+			pc.releaseMessages(messages)
 			messages = nil
 			pc.initializeAvailablePermits(gen)
 
