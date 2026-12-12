@@ -41,8 +41,9 @@ type streamNamespace[T any] struct {
 	mu     sync.Mutex
 	closed bool
 	// latest is the id of the latest message that each topic put into the queue, as the topic's
-	// child built it. forget removes the entry of a topic once its child has closed.
-	latest map[string]MessageID
+	// child built it. An id never changes once in latest: the ids of the messages share it. forget
+	// removes the entry of a topic once its child has closed.
+	latest map[string]*MessageID
 }
 
 // startNamespaceStream is SubscribeStream's namespace path: it returns the parent once the watch
@@ -60,7 +61,7 @@ func startNamespaceStream[T any](ctx context.Context, c *Client, s *Schema[T], o
 	parent.log = c.internals.Logger.SubLogger(log.Fields{
 		"namespace": ns.Name, "subscription": parent.opts.Subscription, "consumerName": parent.Name(),
 	})
-	n := &streamNamespace[T]{parent: parent, latest: make(map[string]MessageID)}
+	n := &streamNamespace[T]{parent: parent, latest: make(map[string]*MessageID)}
 	parent.ns = n
 	n.nsMembers = newNSMembers(d, &ns, newNamespaceTopics(
 		func(ctx context.Context, topic string) (*StreamConsumer[T], error) {
@@ -85,20 +86,18 @@ func streamChildOptions(o StreamConsumerOptions, topic string) StreamConsumerOpt
 }
 
 // stamp gives m, which the child of topic is putting into the queue, the cross-topic vector: the
-// position vector of the latest message that each topic has put into the queue, m for topic. m
-// also keeps the ids of those messages, as their children built them, in topicIDs. It runs with
-// the queue's lock held, so the vectors follow the queue's order.
+// ids of the latest message that each topic has put into the queue, m for topic, as their children
+// built them, in topicIDs, whose position vectors are the cross-topic vector of m. It runs with the
+// queue's lock held, so the vectors follow the queue's order. It copies only the pointers to the
+// ids: the vector is derived from them when it is needed.
 func (n *streamNamespace[T]) stamp(topic string, m *Message[T]) *Message[T] {
+	// A copy of the id as the child built it, which never changes: it never carries the fields set
+	// below, so the ids do not nest.
+	own := m.id
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	// The id as the child built it: the entries of latest never carry the fields set below, so the
-	// ids do not nest.
-	n.latest[topic] = m.id
+	n.latest[topic] = &own
 	m.id.parentTopic = &topic
-	m.id.multiTopic = make(map[string]map[int64]pulsar.MessageID, len(n.latest))
-	for t, id := range n.latest {
-		m.id.multiTopic[t] = id.positionVector()
-	}
 	m.id.topicIDs = maps.Clone(n.latest)
 	return m
 }
@@ -128,12 +127,14 @@ type nsStreamAck[T any] struct {
 // because its topic left the set meanwhile counts as skipped, unless txn is set and the topic is in
 // the set again, which fails the call with ErrNotConnected.
 func (n *streamNamespace[T]) ackCumulative(ctx context.Context, id MessageID, txn pulsar.Transaction) error {
-	if id.multiTopic == nil {
+	if !id.hasCrossTopicVector() {
 		return newError(CategoryInvalidConfiguration, "the message id does not come from a namespace consumer", nil)
 	}
-	acks := make([]nsStreamAck[T], 0, len(id.multiTopic))
+	acks := make([]nsStreamAck[T], 0, len(id.topicIDs)+len(id.multiTopic))
 	skipped := false
-	for topic, vector := range id.multiTopic {
+	// The part of a topic that the topic's child did not deliver, as when the child was replaced
+	// since, acknowledges as a restored id on the child.
+	for topic, part := range id.topicParts() {
 		child, ok := n.topics.attached(topic)
 		if !ok {
 			if txn != nil && n.topics.inSet(topic) {
@@ -143,13 +144,7 @@ func (n *streamNamespace[T]) ackCumulative(ctx context.Context, id MessageID, tx
 			skipped = true
 			continue
 		}
-		// An id that the child did not deliver, as when the topic's child was replaced since,
-		// acknowledges as a restored one.
-		tid, ok := id.topicIDs[topic]
-		if !ok {
-			tid = newStreamMessageID(noSegment, nil, vector)
-		}
-		acks = append(acks, nsStreamAck[T]{topic: topic, child: child, id: tid})
+		acks = append(acks, nsStreamAck[T]{topic: topic, child: child, id: part})
 	}
 	// close marks the parent closed before it empties the set: a topic skipped because close emptied
 	// it shows here.

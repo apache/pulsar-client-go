@@ -201,7 +201,7 @@ func TestNamespaceStreamAckCumulativeCoversEveryTopic(t *testing.T) {
 			require.Equal(t, want, messageTopics(t, msgs))
 
 			id := tc.id(t, msgs[len(msgs)-1].ID())
-			require.ElementsMatch(t, f.topics, slices.Collect(maps.Keys(id.multiTopic)),
+			require.ElementsMatch(t, f.topics, slices.Collect(maps.Keys(id.crossTopicVector())),
 				"the id of the last message covers both topics")
 			require.NoError(t, s.AckCumulative(ctx, id))
 			awaitNoBacklog(t, f.topics...)
@@ -295,7 +295,7 @@ func TestNamespaceStreamAckCumulativeWithTxn(t *testing.T) {
 	require.Equal(t, want, messageTopics(t, msgs))
 
 	last := msgs[len(msgs)-1].ID()
-	require.ElementsMatch(t, f.topics, slices.Collect(maps.Keys(last.multiTopic)),
+	require.ElementsMatch(t, f.topics, slices.Collect(maps.Keys(last.crossTopicVector())),
 		"the id of the last message covers both topics")
 	txn, err := f.c.NewTransaction(ctx, time.Minute)
 	require.NoError(t, err)

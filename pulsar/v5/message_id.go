@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"fmt"
+	"iter"
 
 	"github.com/apache/pulsar-client-go/pulsar"
 )
@@ -54,14 +55,17 @@ type MessageID struct {
 	consumer uint64
 	// parentTopic is set only by multi-topic consumers; nil otherwise.
 	parentTopic *string
-	// multiTopic is the cross-topic position vector; nil when absent.
+	// multiTopic is the cross-topic position vector of an id restored from its bytes; nil when
+	// absent. The id of a message of a namespace stream consumer has topicIDs instead, from which
+	// crossTopicVector derives the vector.
 	multiTopic map[string]map[int64]pulsar.MessageID
 	// topicIDs holds, on the id of a message of a namespace stream consumer, the id of the latest
-	// message that each topic of multiTopic had put into the consumer's queue, as the consumer of
-	// the topic built it, so that a cumulative acknowledgment acknowledges on each topic as that
-	// consumer's own id does. Like incarnations, it is never serialized: an id restored from its
-	// bytes has none.
-	topicIDs map[string]MessageID
+	// message that each topic had put into the consumer's queue, as the consumer of the topic built
+	// it, so that a cumulative acknowledgment acknowledges on each topic as that consumer's own id
+	// does. The ids it points to are shared among the ids of the consumer's messages and never
+	// change. It is never serialized: Bytes writes their position vectors as the cross-topic vector,
+	// and an id restored from its bytes has multiTopic instead.
+	topicIDs map[string]*MessageID
 }
 
 // EarliestMessageID returns the sentinel that positions at the start of a topic.
@@ -100,6 +104,46 @@ func (id MessageID) positionVector() map[int64]pulsar.MessageID {
 	return id.positions
 }
 
+// hasCrossTopicVector reports whether the id has a cross-topic vector, as the id of a message of a
+// namespace stream consumer has, also once restored from its bytes.
+func (id MessageID) hasCrossTopicVector() bool { return id.topicIDs != nil || id.multiTopic != nil }
+
+// crossTopicVector returns the cross-topic vector of the id: for each topic, the positions that a
+// cumulative acknowledgment covers on the topic. It is derived from topicIDs, if the id has them,
+// and is multiTopic otherwise; nil when absent.
+func (id MessageID) crossTopicVector() map[string]map[int64]pulsar.MessageID {
+	if id.topicIDs == nil {
+		return id.multiTopic
+	}
+	out := make(map[string]map[int64]pulsar.MessageID, len(id.topicIDs))
+	for topic, tid := range id.topicIDs {
+		out[topic] = tid.positionVector()
+	}
+	return out
+}
+
+// topicParts yields, for each topic of the cross-topic vector of the id, the id that acknowledges
+// the part of the topic on the consumer of the topic: the id of the topic's latest message, as that
+// consumer built it, or, for an id restored from its bytes, a restored id that holds the topic's
+// position vector.
+func (id MessageID) topicParts() iter.Seq2[string, MessageID] {
+	return func(yield func(string, MessageID) bool) {
+		if id.topicIDs != nil {
+			for topic, tid := range id.topicIDs {
+				if !yield(topic, *tid) {
+					return
+				}
+			}
+			return
+		}
+		for topic, vec := range id.multiTopic {
+			if !yield(topic, newStreamMessageID(noSegment, nil, vec)) {
+				return
+			}
+		}
+	}
+}
+
 // Bytes serializes the id. Sections 4 and 5 are always written, as -1 when absent.
 func (id MessageID) Bytes() []byte {
 	v4 := id.v4
@@ -115,11 +159,11 @@ func (id MessageID) Bytes() []byte {
 	} else {
 		buf = appendBlock(buf, []byte(*id.parentTopic))
 	}
-	if id.multiTopic == nil {
+	if multiTopic := id.crossTopicVector(); multiTopic == nil {
 		buf = binary.BigEndian.AppendUint32(buf, ^uint32(0))
 	} else {
-		buf = binary.BigEndian.AppendUint32(buf, uint32(len(id.multiTopic)))
-		for topic, vec := range id.multiTopic {
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(multiTopic)))
+		for topic, vec := range multiTopic {
 			buf = appendBlock(buf, []byte(topic))
 			buf = appendSegmentVector(buf, vec)
 		}

@@ -20,6 +20,7 @@ package pulsarv5
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"sync"
 	"testing"
@@ -346,7 +347,7 @@ func TestNamespaceStreamChildOptions(t *testing.T) {
 }
 
 func TestNamespaceStreamStampsCrossTopicVector(t *testing.T) {
-	n := &streamNamespace[string]{latest: make(map[string]MessageID)}
+	n := &streamNamespace[string]{latest: make(map[string]*MessageID)}
 	a1 := pulsar.NewMessageID(11, 1, -1, 0)
 	b1 := pulsar.NewMessageID(21, 1, -1, 0)
 	b2 := pulsar.NewMessageID(22, 4, -1, 0)
@@ -359,8 +360,9 @@ func TestNamespaceStreamStampsCrossTopicVector(t *testing.T) {
 	m1 := n.stamp(nsStreamTopicA, &Message[string]{id: id1, topic: nsStreamTopicA})
 	require.NotNil(t, m1.ID().parentTopic)
 	assert.Equal(t, nsStreamTopicA, *m1.ID().parentTopic)
-	assert.Equal(t, map[string]map[int64]pulsar.MessageID{nsStreamTopicA: {1: a1}}, m1.ID().multiTopic)
-	assert.Equal(t, map[string]MessageID{nsStreamTopicA: id1}, m1.ID().topicIDs)
+	assert.Equal(t, map[string]map[int64]pulsar.MessageID{nsStreamTopicA: {1: a1}}, m1.ID().crossTopicVector())
+	assert.Equal(t, map[string]*MessageID{nsStreamTopicA: &id1}, m1.ID().topicIDs)
+	assert.Nil(t, m1.ID().multiTopic, "the vector of an id in the process is derived from topicIDs")
 
 	m2 := n.stamp(nsStreamTopicB, &Message[string]{id: id2, topic: nsStreamTopicB})
 	require.NotNil(t, m2.ID().parentTopic)
@@ -368,18 +370,28 @@ func TestNamespaceStreamStampsCrossTopicVector(t *testing.T) {
 	assert.Equal(t, map[string]map[int64]pulsar.MessageID{
 		nsStreamTopicA: {1: a1},
 		nsStreamTopicB: {1: b1, 2: b2},
-	}, m2.ID().multiTopic)
-	assert.Equal(t, map[string]MessageID{nsStreamTopicA: id1, nsStreamTopicB: id2}, m2.ID().topicIDs,
+	}, m2.ID().crossTopicVector())
+	assert.Equal(t, map[string]*MessageID{nsStreamTopicA: &id1, nsStreamTopicB: &id2}, m2.ID().topicIDs,
 		"the ids as the children built them, which do not nest")
-	assert.Len(t, m1.ID().multiTopic, 1, "a later stamp leaves the earlier ids alone")
+	assert.Same(t, m1.ID().topicIDs[nsStreamTopicA], m2.ID().topicIDs[nsStreamTopicA],
+		"the ids of the messages share the id of a topic's message")
+	assert.Equal(t, id1, *m2.ID().topicIDs[nsStreamTopicA], "a stamp leaves the shared ids alone")
+	assert.Len(t, m1.ID().crossTopicVector(), 1, "a later stamp leaves the earlier ids alone")
 	assert.Len(t, m1.ID().topicIDs, 1, "a later stamp leaves the earlier ids alone")
+
+	// The bytes of an id in the process are those of the same id restored from its bytes, which
+	// holds multiTopic instead of topicIDs. Their topic and segment count of 1 fixes the order.
+	restored := newStreamMessageID(1, a1, map[int64]pulsar.MessageID{1: a1})
+	restored.parentTopic = m1.ID().parentTopic
+	restored.multiTopic = map[string]map[int64]pulsar.MessageID{nsStreamTopicA: {1: a1}}
+	assert.Equal(t, restored.Bytes(), m1.ID().Bytes())
 
 	got, err := ParseMessageID(m2.ID().Bytes())
 	require.NoError(t, err)
 	require.NotNil(t, got.parentTopic)
 	assert.Equal(t, nsStreamTopicB, *got.parentTopic)
 	require.Len(t, got.multiTopic, 2)
-	for topic, want := range m2.ID().multiTopic {
+	for topic, want := range m2.ID().crossTopicVector() {
 		vec := got.multiTopic[topic]
 		require.Len(t, vec, len(want), topic)
 		for seg, pos := range want {
@@ -389,6 +401,10 @@ func TestNamespaceStreamStampsCrossTopicVector(t *testing.T) {
 	}
 	assert.Nil(t, got.topicIDs, "topicIDs are not serialized")
 	assert.Zero(t, got.consumer)
+	assert.Equal(t, got.multiTopic, got.crossTopicVector())
+	again, err := ParseMessageID(got.Bytes())
+	require.NoError(t, err)
+	assert.Equal(t, got, again, "a restored id serializes its vector as it was read")
 }
 
 func TestNamespaceStreamReceivesFromChildren(t *testing.T) {
@@ -428,7 +444,7 @@ func TestNamespaceStreamAckCumulativeFansOut(t *testing.T) {
 		require.Equal(t, map[string]map[int64]pulsar.MessageID{
 			nsStreamTopicA: {1: a2},
 			nsStreamTopicB: {1: b1},
-		}, last.multiTopic)
+		}, last.crossTopicVector())
 		return last
 	}
 
@@ -458,7 +474,7 @@ func TestNamespaceStreamAckCumulativeFansOut(t *testing.T) {
 		assert.Empty(t, h.receiver(nsStreamTopicB).cumulativeAcked(), "a topic that left the set is skipped")
 
 		next := h.deliver(t, nsStreamTopicA, pulsar.NewMessageID(11, 3, -1, 0)).ID()
-		assert.NotContains(t, next.multiTopic, nsStreamTopicB, "a topic that left the set leaves the vector")
+		assert.NotContains(t, next.crossTopicVector(), nsStreamTopicB, "a topic that left the set leaves the vector")
 	})
 
 	t.Run("topic removed during the ack", func(t *testing.T) {
@@ -635,7 +651,7 @@ func TestNamespaceStreamAckAfterTopicReattached(t *testing.T) {
 }
 
 func TestNamespaceStreamForgetKeepsNewerChild(t *testing.T) {
-	n := &streamNamespace[string]{latest: make(map[string]MessageID)}
+	n := &streamNamespace[string]{latest: make(map[string]*MessageID)}
 	oldChild := &StreamConsumer[string]{uid: 201}
 	newChild := &StreamConsumer[string]{uid: 202}
 	a1 := pulsar.NewMessageID(11, 1, -1, 0)
@@ -708,4 +724,33 @@ func TestNamespaceStreamStartFailure(t *testing.T) {
 		assert.Len(t, tcCommands(h.cnx, pb.BaseCommand_WATCH_SCALABLE_TOPICS_CLOSE), 1, "the watch is closed")
 		assert.Zero(t, childCount(h.client))
 	})
+}
+
+// BenchmarkNamespaceStreamStamp stamps the messages of a namespace stream consumer whose queue has
+// a message of every topic of the namespace, for namespaces of 1, 100 and 1000 topics of one
+// segment each.
+func BenchmarkNamespaceStreamStamp(b *testing.B) {
+	for _, topics := range []int{1, 100, 1000} {
+		b.Run(fmt.Sprintf("topics=%d", topics), func(b *testing.B) {
+			n := &streamNamespace[string]{latest: make(map[string]*MessageID)}
+			// The ids as the children built them, and a message of each topic, whose id stamp
+			// sets anew each time.
+			ids := make([]MessageID, topics)
+			msgs := make([]*Message[string], topics)
+			for i := range topics {
+				v4 := pulsar.NewMessageID(int64(i+1), 1, -1, 0)
+				ids[i] = newStreamMessageID(1, v4, map[int64]pulsar.MessageID{1: v4})
+				ids[i].incarnations, ids[i].sequence, ids[i].consumer = map[int64]uint64{1: 1}, 1, uint64(i+1)
+				msgs[i] = &Message[string]{id: ids[i], topic: fmt.Sprintf("topic://public/ns/t-%d", i)}
+				n.stamp(msgs[i].topic, msgs[i])
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				m := msgs[i%topics]
+				m.id = ids[i%topics]
+				n.stamp(m.topic, m)
+			}
+		})
+	}
 }
