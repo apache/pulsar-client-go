@@ -2650,6 +2650,10 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			}
 			return struct{}{}, nil
 		}
+		if pc.ctx.Err() != nil {
+			// Close() cancelled this attempt; don't count it as a failed reconnect or give up.
+			return struct{}{}, nil
+		}
 		redirectedAfterAttempt := pc.getRedirectedClusterURI()
 		redirectedThisAttempt := redirectedAfterAttempt != "" && redirectedAfterAttempt != redirectedBeforeAttempt
 		_, redirectAlreadySeen := seenRedirects[redirectedAfterAttempt]
@@ -2946,9 +2950,15 @@ func (pc *partitionConsumer) clearQueueAndGetNextMessage() *trackingMessageID {
 	wg.Add(1)
 	var msgID *trackingMessageID
 
-	pc.clearQueueCh <- func(id *trackingMessageID) {
+	select {
+	case pc.clearQueueCh <- func(id *trackingMessageID) {
 		msgID = id
 		wg.Done()
+	}:
+	// Close() cancels the context first. Without it, the events loop would wait
+	// forever for a dispatcher that may never have been started.
+	case <-pc.ctx.Done():
+		return nil
 	}
 
 	wg.Wait()
