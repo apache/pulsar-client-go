@@ -190,10 +190,23 @@ func (h *nsTopicsHarness) awaitAttached(t *testing.T, topic string, child *fakeN
 
 // retryPending reports whether a retry of topic's attach is scheduled.
 func (h *nsTopicsHarness) retryPending(topic string) bool {
+	return h.retryTimer(topic) != nil
+}
+
+// retryTimer returns the timer of the scheduled retry of topic's attach, or nil if there is none.
+func (h *nsTopicsHarness) retryTimer(topic string) *time.Timer {
 	h.n.mu.Lock()
 	defer h.n.mu.Unlock()
-	e := h.n.topics[topic]
-	return e != nil && e.retry != nil
+	if e := h.n.topics[topic]; e != nil {
+		return e.retry
+	}
+	return nil
+}
+
+// delayRetries makes a failed attach retry only after an hour, so that the test finds the retry
+// still pending however slowly it runs. It is called before start.
+func (h *nsTopicsHarness) delayRetries() {
+	h.n.newRetryBackoff = func() *backoff { return newBackoff(time.Hour, time.Hour) }
 }
 
 func TestNamespaceTopicsAttachesInitialTopics(t *testing.T) {
@@ -232,6 +245,8 @@ func TestNamespaceTopicsRetriesFailedAttach(t *testing.T) {
 	require.NoError(t, call.ctx.Err())
 	childB := call.succeed()
 	h.awaitAttached(t, nsTopicB, childB)
+	assert.Equal(t, newBackoff(100*time.Millisecond, 30*time.Minute), h.n.newRetryBackoff(),
+		"the backoff of the retries, as Java's")
 }
 
 func TestNamespaceTopicsAppliesOffers(t *testing.T) {
@@ -290,29 +305,37 @@ func TestNamespaceTopicsDropsTopicRemovedWhileAttaching(t *testing.T) {
 }
 
 func TestNamespaceTopicsStopsRetryingRemovedTopic(t *testing.T) {
-	h := newNSTopicsHarness(t)
-	started := h.startAsync(context.Background(), []string{nsTopicA})
-	h.await(t, nsTopicA, dagWatchWait).fail(errNSAttach)
-	require.NoError(t, awaitNSStart(t, started))
-	require.True(t, h.retryPending(nsTopicA))
+	t.Run("waiting to retry", func(t *testing.T) {
+		h := newNSTopicsHarness(t)
+		h.delayRetries()
+		started := h.startAsync(context.Background(), []string{nsTopicA})
+		h.await(t, nsTopicA, dagWatchWait).fail(errNSAttach)
+		require.NoError(t, awaitNSStart(t, started))
+		retry := h.retryTimer(nsTopicA)
+		require.NotNil(t, retry)
 
-	// Removed while waiting to retry.
-	h.n.offer(nil)
-	require.Eventually(t, func() bool { return !h.n.inSet(nsTopicA) }, dagWatchWait, time.Millisecond)
-	h.assertNoCall(t, nsTopicA, 500*time.Millisecond)
+		h.n.offer(nil)
+		require.Eventually(t, func() bool { return !h.n.inSet(nsTopicA) }, dagWatchWait, time.Millisecond)
+		assert.False(t, retry.Stop(), "the retry is stopped")
+		h.assertNoCall(t, nsTopicA, 100*time.Millisecond)
+	})
 
-	// Removed while attaching, then the attach fails.
-	h.n.offer([]string{nsTopicA})
-	call := h.await(t, nsTopicA, dagWatchWait)
-	h.n.offer(nil)
-	select {
-	case <-call.ctx.Done():
-	case <-time.After(dagWatchWait):
-		require.FailNow(t, "the attach of a removed topic was not cancelled")
-	}
-	call.fail(errNSAttach)
-	h.assertNoCall(t, nsTopicA, 500*time.Millisecond)
-	assert.False(t, h.n.inSet(nsTopicA))
+	// With the production backoff, under which a retry would come within 500 ms.
+	t.Run("attaching, then the attach fails", func(t *testing.T) {
+		h := newNSTopicsHarness(t)
+		require.NoError(t, h.n.start(context.Background(), nil))
+		h.n.offer([]string{nsTopicA})
+		call := h.await(t, nsTopicA, dagWatchWait)
+		h.n.offer(nil)
+		select {
+		case <-call.ctx.Done():
+		case <-time.After(dagWatchWait):
+			require.FailNow(t, "the attach of a removed topic was not cancelled")
+		}
+		call.fail(errNSAttach)
+		h.assertNoCall(t, nsTopicA, 500*time.Millisecond)
+		assert.False(t, h.n.inSet(nsTopicA))
+	})
 }
 
 func TestNamespaceTopicsOfferDuringStart(t *testing.T) {
@@ -370,6 +393,7 @@ func TestNamespaceTopicsStartFailsWithContext(t *testing.T) {
 
 func TestNamespaceTopicsClose(t *testing.T) {
 	h := newNSTopicsHarness(t)
+	h.delayRetries()
 	started := h.startAsync(context.Background(), []string{nsTopicA})
 	childA := h.await(t, nsTopicA, dagWatchWait).succeed()
 	require.NoError(t, awaitNSStart(t, started))
@@ -378,6 +402,7 @@ func TestNamespaceTopicsClose(t *testing.T) {
 	callB := h.await(t, nsTopicB, dagWatchWait)
 	h.await(t, nsTopicC, dagWatchWait).fail(errNSAttach)
 	require.Eventually(t, func() bool { return h.retryPending(nsTopicC) }, dagWatchWait, time.Millisecond)
+	retryC := h.retryTimer(nsTopicC)
 
 	closed := make(chan struct{})
 	go func() {
@@ -407,7 +432,8 @@ func TestNamespaceTopicsClose(t *testing.T) {
 		assert.False(t, ok, topic)
 		assert.False(t, h.n.inSet(topic), topic)
 	}
-	h.assertNoCall(t, nsTopicC, 300*time.Millisecond)
+	assert.False(t, retryC.Stop(), "the retry of c is stopped")
+	h.assertNoCall(t, nsTopicC, 100*time.Millisecond)
 
 	h.n.offer([]string{nsTopicD})
 	h.assertNoCall(t, nsTopicD, 100*time.Millisecond)

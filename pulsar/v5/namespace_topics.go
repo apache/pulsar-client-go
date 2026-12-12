@@ -41,6 +41,9 @@ type namespaceTopics[C nsChild] struct {
 	attach   func(ctx context.Context, topic string) (C, error)
 	onClosed func(topic string, child C)
 	log      log.Logger
+	// newRetryBackoff returns the backoff of the retries of the attach of a topic that joins the
+	// set. Tests set it before start.
+	newRetryBackoff func() *backoff
 
 	ctx     context.Context // the parent of the attach contexts, cancelled by close
 	cancel  context.CancelFunc
@@ -75,14 +78,15 @@ func newNamespaceTopics[C nsChild](attach func(ctx context.Context, topic string
 	onClosed func(topic string, child C), log log.Logger) *namespaceTopics[C] {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &namespaceTopics[C]{
-		attach:   attach,
-		onClosed: onClosed,
-		log:      log,
-		ctx:      ctx,
-		cancel:   cancel,
-		wake:     make(chan struct{}, 1),
-		topics:   map[string]*namespaceTopic[C]{},
-		closing:  make(chan struct{}),
+		attach:          attach,
+		onClosed:        onClosed,
+		log:             log,
+		newRetryBackoff: func() *backoff { return newBackoff(100*time.Millisecond, 30*time.Minute) },
+		ctx:             ctx,
+		cancel:          cancel,
+		wake:            make(chan struct{}, 1),
+		topics:          map[string]*namespaceTopic[C]{},
+		closing:         make(chan struct{}),
 	}
 }
 
@@ -205,7 +209,7 @@ func (n *namespaceTopics[C]) reconcile(set []string) []*namespaceTopic[C] {
 		e := &namespaceTopic[C]{
 			ctx:     ctx,
 			cancel:  cancel,
-			backoff: newBackoff(100*time.Millisecond, 30*time.Minute),
+			backoff: n.newRetryBackoff(),
 			tried:   make(chan struct{}),
 		}
 		n.topics[topic] = e
