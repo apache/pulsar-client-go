@@ -351,7 +351,14 @@ func (p *producer) FlushWithCtx(ctx context.Context) error {
 }
 
 func (p *producer) Close() {
-	var waits []func()
+	// A send error callback may call Close while another callback waits for it, for example for a lock the caller
+	// holds: a send error callback of another partition, or the callback of a message that the close fails. Then
+	// Close must not wait for the callbacks of any partition. It still returns only once every partition is closed.
+	// This holds wherever the callback runs: on the send error callback queue, on the send timeout goroutine, on the
+	// event loop or in SendAsync. Check before closing: the caller's partition keeps reporting it until its callback
+	// returns.
+	fromSendErrorCallback := p.calledFromSendErrorCallback()
+	var waits []func(bool)
 	p.closeOnce.Do(func() {
 		p.stopDiscovery()
 
@@ -367,15 +374,27 @@ func (p *producer) Close() {
 	// Wait for the callbacks of the failed messages only after leaving closeOnce. A callback that calls Close
 	// waits for closeOnce, so it would otherwise wait for itself.
 	for _, wait := range waits {
-		wait()
+		wait(fromSendErrorCallback)
 	}
 }
 
+// calledFromSendErrorCallback reports whether the calling goroutine runs a send error callback of one of the
+// partitions of p.
+func (p *producer) calledFromSendErrorCallback() bool {
+	id := goroutineID()
+	for _, pp := range p.getProducers() {
+		if partition, ok := pp.(*partitionProducer); ok && partition.runsSendErrorCallbackOn(id) {
+			return true
+		}
+	}
+	return false
+}
+
 // startClose closes pp and returns a function that waits for the callbacks of the messages failed by the close.
-func startClose(pp Producer) func() {
+func startClose(pp Producer) func(fromSendErrorCallback bool) {
 	if partition, ok := pp.(*partitionProducer); ok {
 		return partition.startClose()
 	}
 	pp.Close()
-	return func() {}
+	return func(bool) {}
 }

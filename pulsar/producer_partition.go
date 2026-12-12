@@ -131,6 +131,9 @@ type partitionProducer struct {
 	sendMu sync.RWMutex
 	// sendErrorCallbacks runs the callbacks of the sends that the event loop failed, off the loop.
 	sendErrorCallbacks callbackQueue
+	// errorCallbackGoroutines records the goroutines that run a send error callback of this partition, wherever it
+	// runs: on sendErrorCallbacks, on the send timeout goroutine, on the event loop or in SendAsync.
+	errorCallbackGoroutines callbackGoroutines
 	// flushFailure is the first error with which the event loop failed sends since the last internalFlush started, so
 	// that the flush reports it. Only the event loop touches it.
 	flushFailure error
@@ -1756,7 +1759,11 @@ func (p *partitionProducer) internalSendAsync(
 ) {
 	if err := p.validateMsg(msg); err != nil {
 		p.log.Error(err)
-		runCallback(callback, nil, msg, err)
+		// This is a send error callback too, so a Close called from it must not wait for the others.
+		func() {
+			defer p.errorCallbackGoroutines.enter()()
+			runCallback(callback, nil, msg, err)
+		}()
 		return
 	}
 
@@ -2281,6 +2288,39 @@ func (c *callbackQueue) wait() {
 	}
 }
 
+// callbackGoroutines counts, by goroutine id, the callbacks that run now. A goroutine that runs a callback is counted
+// until that callback returns, so its own check of runsOn cannot change while the callback runs.
+type callbackGoroutines struct {
+	mu  sync.Mutex
+	ids map[uint64]int
+}
+
+// enter records that the calling goroutine starts a callback. The callback must call the returned function when it
+// returns.
+func (c *callbackGoroutines) enter() (exit func()) {
+	id := goroutineID()
+	c.mu.Lock()
+	if c.ids == nil {
+		c.ids = make(map[uint64]int)
+	}
+	c.ids[id]++
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.ids[id]--; c.ids[id] == 0 {
+			delete(c.ids, id)
+		}
+	}
+}
+
+// runsOn reports whether the goroutine with the given id runs a callback.
+func (c *callbackGoroutines) runsOn(id uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ids[id] > 0
+}
+
 // goroutineID returns the id of the calling goroutine, read from the first line of its stack trace,
 // "goroutine 18 [running]:". It returns 0 if that line cannot be parsed. Then every goroutine gets the same id, so
 // callbackQueue.wait returns right away while a callback runs, and never waits for its own caller.
@@ -2394,19 +2434,23 @@ func (p *partitionProducer) casProducerState(oldState, newState producerState) b
 }
 
 func (p *partitionProducer) Close() {
-	p.startClose()()
+	p.startClose()(false)
 }
 
 // startClose closes the producer and returns once its internal cleanup is done, that is, once closedCh is closed.
 // It returns a function that waits until the close it requested has finished, including the callbacks of the
 // messages it failed, and the callbacks of the sends that the event loop failed before. producer.Close calls that
 // function after it leaves closeOnce, so a callback that calls the public Close does not wait for itself.
-func (p *partitionProducer) startClose() (wait func()) {
+// fromSendErrorCallback tells the function that Close was called from a send error callback of a partition of the
+// same producer. Then it waits for no callback of this partition, neither the send error callbacks nor those of the
+// messages the close fails: one of them may wait for that caller, which cannot return before Close does. The
+// partition is closed by then, because startClose returns after closedCh.
+func (p *partitionProducer) startClose() (wait func(fromSendErrorCallback bool)) {
 	if p.isClosingOrClosed() {
 		// Another close has started, and this may be a callback of its teardown. Do not wait for the send error
 		// callbacks: one of them may be in a Close that waits for that teardown.
 		<-p.closedCh
-		return func() {}
+		return func(bool) {}
 	}
 	p.cancelFunc()
 
@@ -2416,13 +2460,18 @@ func (p *partitionProducer) startClose() (wait func()) {
 	select {
 	case p.cmdChan <- cp:
 	case <-p.closedCh:
-		return p.sendErrorCallbacks.wait
+		return p.waitSendErrorCallbacks
 	}
 
 	// The event loop runs no callbacks before it takes the request, and the self-close does not wait for them
 	// either, so closedCh is closed in both cases.
 	<-p.closedCh
-	return func() {
+	return func(fromSendErrorCallback bool) {
+		// After closedCh, the close only runs the callbacks of the messages it failed. Called from a send error
+		// callback, do not wait for them: one of them may wait for that caller, for example for a lock it holds.
+		if fromSendErrorCallback {
+			return
+		}
 		// When the loop takes the request, wait for it to finish. When the producer closed itself instead, the loop
 		// exits without it, and the callbacks of that teardown run after closedCh, as they did before.
 		select {
@@ -2431,8 +2480,21 @@ func (p *partitionProducer) startClose() (wait func()) {
 		}
 		// The event loop ran the callbacks of the sends it failed on other goroutines, so that they can call Close.
 		// Wait for them as well, as when they ran on the loop before it took the request.
+		p.waitSendErrorCallbacks(fromSendErrorCallback)
+	}
+}
+
+// waitSendErrorCallbacks waits for the send error callbacks, unless Close was called from a send error callback of a
+// partition of the same producer.
+func (p *partitionProducer) waitSendErrorCallbacks(fromSendErrorCallback bool) {
+	if !fromSendErrorCallback {
 		p.sendErrorCallbacks.wait()
 	}
+}
+
+// runsSendErrorCallbackOn reports whether the goroutine with the given id is running a send error callback of p.
+func (p *partitionProducer) runsSendErrorCallbackOn(id uint64) bool {
+	return p.errorCallbackGoroutines.runsOn(id)
 }
 
 type sendRequest struct {
@@ -2504,6 +2566,11 @@ func (sr *sendRequest) done(msgID MessageID, err error) {
 	// sr.chunkID == -1 means a chunked message is not yet prepared, so that we should fail it immediately
 	if sr.totalChunks <= 1 || sr.chunkID == -1 || sr.chunkID == sr.totalChunks-1 {
 		sr.callbackOnce.Do(func() {
+			if err != nil {
+				// A send error callback may call the public Close, which must then not wait for the send error
+				// callbacks of the other partitions. Only failed sends pay for the goroutine id.
+				defer sr.producer.errorCallbackGoroutines.enter()()
+			}
 			runCallback(sr.callback, msgID, sr.msg, err)
 		})
 
