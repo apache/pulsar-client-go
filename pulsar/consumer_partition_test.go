@@ -1817,3 +1817,58 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
 }
+
+func TestReceivedMessageGetSchemaValueWithoutSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "single", data: rawCompatSingleMessage},
+		{name: "batch", data: rawBatchMessage10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A schemaless producer need not include a schema version on the wire.
+			original := internal.NewBufferWrapper(tc.data)
+			metadata, err := internal.NewMessageReader(original).ReadMessageMetadata()
+			require.NoError(t, err)
+			metadata.SchemaVersion = nil
+			metadataBytes, err := proto.Marshal(metadata)
+			require.NoError(t, err)
+			body := internal.NewBuffer(4 + len(metadataBytes) + int(original.ReadableBytes()))
+			body.WriteUint32(uint32(len(metadataBytes)))
+			body.Write(metadataBytes)
+			body.Write(original.ReadableSlice())
+			frame := internal.NewBuffer(6 + int(body.ReadableBytes()))
+			frame.WriteUint16(0x0e01) // Pulsar CRC32C magic number.
+			frame.WriteUint32(internal.Crc32cCheckSum(body.ReadableSlice()))
+			frame.Write(body.ReadableSlice())
+
+			pc := partitionConsumer{
+				queueCh:              make(chan []*message, 1),
+				eventsCh:             make(chan interface{}, 1),
+				compressionProviders: sync.Map{},
+				options:              &partitionConsumerOpts{},
+				metrics:              newTestMetrics(),
+				decryptor:            crypto.NewNoopDecryptor(),
+				schemaInfoCache:      newSchemaInfoCache(&client{}, "test-topic"),
+			}
+			pc._setConn(dummyConnection{})
+			pc.availablePermits = &availablePermits{pc: &pc}
+			pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+				func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+			require.NoError(t, pc.MessageReceived(nil, frame))
+			messages := <-pc.queueCh
+			require.NotEmpty(t, messages)
+			for _, msg := range messages {
+				var value []byte
+				var err error
+				require.NotPanics(t, func() { err = msg.GetSchemaValue(&value) })
+				var schemaErr *Error
+				require.ErrorAs(t, err, &schemaErr)
+				assert.Equal(t, SchemaFailure, schemaErr.Result())
+				assert.Nil(t, value)
+			}
+		})
+	}
+}
