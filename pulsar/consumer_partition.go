@@ -274,6 +274,9 @@ type partitionConsumer struct {
 	queueMu      sync.RWMutex
 	queueClosed  bool
 	clearQueueCh chan func(id *trackingMessageID)
+	// beforeEventsLoop is true while newPartitionConsumer has not started the
+	// events loop yet. closeAndWait then closes the consumer inline.
+	beforeEventsLoop bool
 
 	nackTracker *negativeAcksTracker
 	dlq         *dlqRouter
@@ -549,6 +552,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		connectClosedCh:            make(chan *connectionClosed, 1),
 		closeCh:                    make(chan struct{}),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
+		beforeEventsLoop:           true,
 		compressionProviders:       sync.Map{},
 		dlq:                        dlq,
 		metrics:                    metrics,
@@ -642,6 +646,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		}
 	}
 
+	pc.beforeEventsLoop = false
 	go pc.runEventsLoop()
 	go pc.flowSender()
 	if startDispatcher {
@@ -1231,6 +1236,12 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.chunkedMsgCtxMap.Close()
 
 	req := &closeRequest{doneCh: make(chan struct{}), unsubscribed: unsubscribed}
+	if pc.beforeEventsLoop {
+		// newPartitionConsumer failed after subscribing and has not started
+		// the events loop, so nothing would take the request. Close here.
+		pc.internalClose(req)
+		return
+	}
 	pc.eventsCh <- req
 
 	// wait for request to finish
