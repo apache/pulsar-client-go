@@ -56,6 +56,12 @@ type MessageID struct {
 	parentTopic *string
 	// multiTopic is the cross-topic position vector; nil when absent.
 	multiTopic map[string]map[int64]pulsar.MessageID
+	// topicIDs holds, on the id of a message of a namespace stream consumer, the id of the latest
+	// message that each topic of multiTopic had put into the consumer's queue, as the consumer of
+	// the topic built it, so that a cumulative acknowledgment acknowledges on each topic as that
+	// consumer's own id does. Like incarnations, it is never serialized: an id restored from its
+	// bytes has none.
+	topicIDs map[string]MessageID
 }
 
 // EarliestMessageID returns the sentinel that positions at the start of a topic.
@@ -83,6 +89,16 @@ func (id MessageID) segment() int64 { return id.segmentID }
 
 // v4ID returns the id of the message in its segment, nil for the zero MessageID.
 func (id MessageID) v4ID() pulsar.MessageID { return id.v4 }
+
+// positionVector returns the positions that a cumulative acknowledgment of the id covers: the
+// position vector, or, for an id that has none, the position of its own message in its segment.
+// It is empty for the zero MessageID and the sentinels.
+func (id MessageID) positionVector() map[int64]pulsar.MessageID {
+	if len(id.positions) == 0 && id.v4 != nil && id.segmentID != noSegment {
+		return map[int64]pulsar.MessageID{id.segmentID: id.v4}
+	}
+	return id.positions
+}
 
 // Bytes serializes the id. Sections 4 and 5 are always written, as -1 when absent.
 func (id MessageID) Bytes() []byte {
