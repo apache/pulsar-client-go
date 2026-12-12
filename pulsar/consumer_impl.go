@@ -70,10 +70,11 @@ type consumer struct {
 	errorCh       chan error
 	stopDiscovery func() // nil until newInternalConsumer has subscribed to all partitions
 
-	// discoveryMu guards stopDiscovery and closing, because a partition consumer
-	// that gives up reconnecting can close this consumer while it is being built.
+	// discoveryMu guards stopDiscovery, closing and closeCause, because a partition
+	// consumer that gives up reconnecting can close this consumer while it is being built.
 	discoveryMu sync.Mutex
 	closing     bool
+	closeCause  error
 
 	log     log.Logger
 	metrics *internal.LeveledMetrics
@@ -324,22 +325,50 @@ func newInternalConsumer(client *client, options ConsumerOptions, topic string,
 	if duration <= 0 {
 		duration = defaultAutoDiscoveryDuration
 	}
-	consumer.discoveryMu.Lock()
-	if consumer.closing {
-		// A partition consumer gave up reconnecting and closed this consumer
-		// while it was being built. That close may have missed the partition
-		// consumers that were just subscribed, so close them here.
-		consumer.discoveryMu.Unlock()
-		for _, pc := range consumer.partitionConsumers() {
-			pc.Close()
-		}
-		return nil, newError(ConsumerClosed, "consumer was closed while subscribing to the partitions")
+	if err = consumer.startPartitionDiscovery(duration); err != nil {
+		return nil, err
 	}
-	consumer.stopDiscovery = consumer.runBackgroundPartitionDiscovery(duration)
-	consumer.discoveryMu.Unlock()
 
 	consumer.metrics.ConsumersOpened.Inc()
 	return consumer, nil
+}
+
+// startPartitionDiscovery starts the background partition discovery of a consumer that has just
+// subscribed to its partitions. It fails with ConsumerClosed if a partition consumer gave up
+// reconnecting and closed this consumer while it was subscribing.
+func (c *consumer) startPartitionDiscovery(period time.Duration) error {
+	c.discoveryMu.Lock()
+	if !c.closing {
+		c.stopDiscovery = c.runBackgroundPartitionDiscovery(period)
+		c.discoveryMu.Unlock()
+		return nil
+	}
+	cause := c.closeCause
+	c.discoveryMu.Unlock()
+
+	// Wait for the concurrent close to finish first, so that no partition consumer is closed by
+	// two callers at once. The partition consumers it closed are no longer ready; the ones still
+	// ready were stored after it took its snapshot, so close them, and drop them from the
+	// partitions gauge, here.
+	<-c.closeCh
+	closed := 0
+	for _, pc := range c.partitionConsumers() {
+		if pc.getConsumerState() == consumerReady {
+			pc.Close()
+			closed++
+		}
+	}
+	c.metrics.ConsumersPartitions.Sub(float64(closed))
+
+	msg := "consumer was closed while subscribing to the partitions"
+	if cause != nil {
+		msg += ": " + cause.Error()
+	}
+	return &Error{
+		msg:    fmt.Sprintf("%s: %s", msg, getResultStr(ConsumerClosed)),
+		result: ConsumerClosed,
+		cause:  cause,
+	}
 }
 
 // Name returns the name of consumer.
@@ -768,6 +797,7 @@ func (c *consumer) closeWithCause(err error) {
 	c.closeOnce.Do(func() {
 		c.discoveryMu.Lock()
 		c.closing = true
+		c.closeCause = err
 		stopDiscovery := c.stopDiscovery
 		c.discoveryMu.Unlock()
 		if stopDiscovery != nil {
