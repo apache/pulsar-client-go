@@ -1817,3 +1817,106 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
 }
+
+// getMetricValue sums all samples of the named counter or gauge metric in the
+// registry. It returns 0 when the metric has no samples.
+func getMetricValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	assert.NoError(t, err)
+	var value float64
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			if counter := m.GetCounter(); counter != nil {
+				value += counter.GetValue()
+			} else if gauge := m.GetGauge(); gauge != nil {
+				value += gauge.GetValue()
+			}
+		}
+	}
+	return value
+}
+
+// TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter verifies that
+// pulsar_client_consumer_dlq_messages goes up only when a message is actually
+// handed to the DLQ router, not when the dispatcher merely decides that it
+// should. The dispatcher counts the message before it blocks sending it on the
+// router's channel; if that hand-over is dropped first (a connection event, a
+// queue clear, or a close), the broker redelivers the message and it is counted
+// again, so the counter over-reports exactly when the DLQ topic is slow.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1670
+func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	// A DLQ router with a policy whose channel nobody reads yet, like a router
+	// that is still creating its producer: the dispatcher blocks when it tries
+	// to hand a message to the DLQ.
+	dlq := &dlqRouter{
+		policy:    &DLQPolicy{MaxDeliveries: 1, DeadLetterTopic: "persistent://public/default/dlq"},
+		messageCh: make(chan ConsumerMessage),
+		log:       log.DefaultNopLogger(),
+	}
+	pc := &partitionConsumer{
+		client: &client{
+			memLimit: internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+			log:      log.DefaultNopLogger(),
+		},
+		options: &partitionConsumerOpts{
+			topic:        "persistent://public/default/test",
+			subscription: "sub",
+		},
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		compressionProviders:       sync.Map{},
+		messageCh:                  make(chan ConsumerMessage, 1),
+		closeCh:                    make(chan struct{}),
+		connectedCh:                make(chan uint64, 1),
+		dispatcherSeekingControlCh: make(chan struct{}),
+		clearQueueCh:               make(chan func(id *trackingMessageID)),
+		dlq:                        dlq,
+		metrics: internal.NewMetricsProvider(4, map[string]string{}, registry).
+			GetLeveledMetrics("persistent://public/default/test"),
+		decryptor: crypto.NewNoopDecryptor(),
+		log:       log.DefaultNopLogger(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	pc.startDispatcher()
+	defer close(pc.closeCh)
+
+	// Deliver a message that already reached the DLQ policy's max deliveries.
+	require.NoError(t, pc.MessageReceived(&pb.CommandMessage{RedeliveryCount: proto.Uint32(1)},
+		internal.NewBufferWrapper(rawCompatSingleMessage)))
+
+	// Wait until the dispatcher took the batch off the queue. It then routes the
+	// message to the DLQ and blocks on the router's channel, which nothing reads
+	// yet. The prefetched gauge is not used here because when it is decremented
+	// depends on where the dispatcher releases it.
+	require.Eventually(t, func() bool {
+		return len(pc.queueCh) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// The message has not been handed to the DLQ router yet, so it must not be
+	// counted yet. Counting it here over-reports it if the hand-over is dropped
+	// and the message is redelivered.
+	require.Equal(t, float64(0),
+		getMetricValue(t, registry, "pulsar_client_consumer_dlq_messages"),
+		"dlq_messages must not be incremented before the message is handed to the DLQ router")
+
+	// Hand the message to the DLQ router.
+	select {
+	case <-dlq.messageCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("message was not handed to the DLQ router")
+	}
+
+	// Now that it was handed over, it must be counted exactly once.
+	assert.Eventually(t, func() bool {
+		return getMetricValue(t, registry, "pulsar_client_consumer_dlq_messages") == 1
+	}, 5*time.Second, 10*time.Millisecond)
+}

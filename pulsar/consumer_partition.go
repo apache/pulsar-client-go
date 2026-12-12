@@ -2219,6 +2219,7 @@ func (pc *partitionConsumer) dispatcher() {
 		var messageCh chan ConsumerMessage
 		var nextMessage ConsumerMessage
 		var nextMessageSize int
+		var sendToDlq bool
 
 		// are there more messages to send?
 		if len(messages) > 0 {
@@ -2252,7 +2253,7 @@ func (pc *partitionConsumer) dispatcher() {
 							msgID:       messages[0].msgID,
 						},
 					}
-					pc.metrics.DlqCounter.Inc()
+					sendToDlq = true
 					messageCh = pc.dlq.Chan()
 				} else {
 					// pass the message to application channel
@@ -2299,6 +2300,12 @@ func (pc *partitionConsumer) dispatcher() {
 
 		// if the messageCh is nil or the messageCh is full this will not be selected
 		case messageCh <- nextMessage:
+			// count the message only once it is handed to the DLQ router,
+			// a message dropped before that is redelivered and counted again
+			if sendToDlq {
+				pc.metrics.DlqCounter.Inc()
+			}
+
 			// allow this message to be garbage collected
 			messages[0] = nil
 			messages = messages[1:]
