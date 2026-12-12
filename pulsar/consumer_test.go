@@ -7306,6 +7306,29 @@ func TestConsumerSeekKeepsMessagesOfOtherConsumersSharingChannel(t *testing.T) {
 	assert.False(t, aOwnKept, "Seek must discard the seeking consumer's own buffered messages")
 }
 
+func TestDrainMessageChClosedChannel(t *testing.T) {
+	owner := &sharedChannelStubConsumer{}
+	other := &sharedChannelStubConsumer{}
+	ch := make(chan ConsumerMessage, 4)
+	ch <- ConsumerMessage{Consumer: owner, Message: &message{payLoad: []byte("own")}}
+	ch <- ConsumerMessage{Consumer: other, Message: &message{payLoad: []byte("other")}}
+	close(ch)
+
+	// A receive on a closed channel is always ready: drainMessageCh must still return.
+	done := make(chan struct{})
+	go func() {
+		drainMessageCh(ch, owner)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("drainMessageCh did not return on a closed channel")
+	}
+	assert.Empty(t, owner.nackedPayloads())
+	assert.Equal(t, []string{"other"}, other.nackedPayloads())
+}
+
 // sharedChannelStubConsumer is a Consumer that records the payloads of the
 // messages it negatively acknowledges. The other interface methods are not
 // exercised by the seek tests.

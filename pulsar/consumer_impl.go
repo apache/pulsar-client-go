@@ -817,9 +817,11 @@ func (c *consumer) SeekByTime(time time.Time) error {
 
 // drainMessageCh discards the buffered messages of owner. The channel may be shared with other consumers
 // (ConsumerOptions.MessageChannel): their messages are negatively acknowledged so that they are redelivered
-// instead of being silently lost.
+// instead of being silently lost. The length at entry bounds the loop, so it also ends on a channel that the
+// application has closed (a receive on it is always ready) and it leaves alone what other consumers send
+// while it runs.
 func drainMessageCh(ch chan ConsumerMessage, owner Consumer) {
-	for {
+	for n := len(ch); n > 0; n-- {
 		select {
 		case cm := <-ch:
 			if cm.Consumer != owner && cm.Consumer != nil {
