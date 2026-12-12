@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sync"
@@ -1816,4 +1817,227 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
+}
+
+// topicDeletedRPCClient wraps grabConnSpyRPCClient so that the first topic
+// lookup succeeds (the initial subscribe) and every later lookup fails with
+// TopicNotFound, as when the topic is deleted while the consumer reconnects.
+type topicDeletedRPCClient struct {
+	*grabConnSpyRPCClient
+	lookups atomic.Int32
+}
+
+func (r *topicDeletedRPCClient) LookupService(uri string) (internal.LookupService, error) {
+	if r.lookups.Add(1) == 1 {
+		return r.grabConnSpyRPCClient.LookupService(uri)
+	}
+	return &topicDeletedLookupService{}, nil
+}
+
+type topicDeletedLookupService struct {
+	internal.LookupService
+}
+
+func (l *topicDeletedLookupService) Lookup(_ string) (*internal.LookupResult, error) {
+	return nil, errors.New("TopicNotFound")
+}
+
+// TestReconnectGiveUpDuringSubscribeDoesNotPanic verifies that a partition
+// consumer that gives up reconnecting while the parent consumer is still being
+// built — newInternalConsumer has not set stopDiscovery yet — closes the parent
+// without panicking on the nil stopDiscovery. With the bug the test binary dies
+// with "panic: runtime error: invalid memory address or nil pointer dereference"
+// in consumer.closeWithCause. This is the regression test for
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestReconnectGiveUpDuringSubscribeDoesNotPanic(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &topicDeletedRPCClient{
+		grabConnSpyRPCClient: &grabConnSpyRPCClient{
+			cnx: cnx,
+			lookupResult: &internal.LookupResult{
+				LogicalAddr:  brokerURL,
+				PhysicalAddr: brokerURL,
+			},
+		},
+	}
+
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+	}
+	c.handlers = internal.NewClientHandlers()
+
+	// The parent is in the state newInternalConsumer leaves it in while
+	// internalTopicSubscribeToPartitions is running: stopDiscovery is still nil.
+	parent := &consumer{
+		topic:        "persistent://public/default/test",
+		client:       c,
+		consumerName: "c",
+		closeCh:      make(chan struct{}),
+		errorCh:      make(chan error),
+		dlq:          &dlqRouter{},
+		rlq:          &retryRouter{},
+		log:          c.log,
+		metrics:      newTestMetrics(),
+	}
+
+	opts := &partitionConsumerOpts{
+		topic:             "persistent://public/default/test-partition-0",
+		subscription:      "sub",
+		partitionIdx:      0,
+		receiverQueueSize: 100,
+	}
+	pc, err := newPartitionConsumer(parent, c, opts, make(chan ConsumerMessage),
+		&dlqRouter{}, newTestMetrics(), false)
+	require.NoError(t, err)
+
+	// The connection drops and the reconnect fails with the non-retriable
+	// TopicNotFound error, so the partition consumer gives up and closes the
+	// parent from a new goroutine.
+	pc.connectClosedCh <- &connectionClosed{}
+
+	// The give-up must close the parent cleanly instead of crashing the process
+	// on the unset stopDiscovery.
+	select {
+	case <-parent.closeCh:
+	case <-time.After(30 * time.Second):
+		t.Fatal("parent consumer was not closed after the partition consumer gave up reconnecting")
+	}
+}
+
+// newSubscribingConsumer builds a consumer in the state newInternalConsumer leaves it in after
+// internalTopicSubscribeToPartitions has returned and before startPartitionDiscovery: numPartitions
+// partition consumers are subscribed, stored and counted in the partitions gauge. The gauge lives in
+// the returned registry.
+func newSubscribingConsumer(t *testing.T, numPartitions int) (*consumer, prometheus.Gatherer) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	c := &client{
+		cnxPool: &grabConnMockPool{cnx: cnx},
+		rpcClient: &grabConnSpyRPCClient{
+			cnx: cnx,
+			lookupResult: &internal.LookupResult{
+				LogicalAddr:  brokerURL,
+				PhysicalAddr: brokerURL,
+			},
+		},
+		log: log.DefaultNopLogger(),
+	}
+	c.handlers = internal.NewClientHandlers()
+
+	registry := prometheus.NewRegistry()
+	parent := &consumer{
+		topic:        "persistent://public/default/test",
+		client:       c,
+		consumerName: "c",
+		closeCh:      make(chan struct{}),
+		errorCh:      make(chan error),
+		dlq:          &dlqRouter{},
+		rlq:          &retryRouter{},
+		log:          c.log,
+		metrics:      internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("topic"),
+	}
+
+	pcs := make([]*partitionConsumer, numPartitions)
+	for i := range pcs {
+		opts := &partitionConsumerOpts{
+			topic:             fmt.Sprintf("persistent://public/default/test-partition-%d", i),
+			subscription:      "sub",
+			partitionIdx:      i,
+			receiverQueueSize: 100,
+		}
+		pc, err := newPartitionConsumer(parent, c, opts, make(chan ConsumerMessage),
+			&dlqRouter{}, parent.metrics, false)
+		require.NoError(t, err)
+		pcs[i] = pc
+	}
+	parent.consumers.Store(pcs)
+	parent.metrics.ConsumersPartitions.Add(float64(numPartitions))
+	return parent, registry
+}
+
+func activePartitions(t *testing.T, registry prometheus.Gatherer) float64 {
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "pulsar_client_consumers_partitions_active" {
+			require.Len(t, family.GetMetric(), 1)
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatal("pulsar_client_consumers_partitions_active not found")
+	return 0
+}
+
+func requirePartitionConsumersClosed(t *testing.T, parent *consumer) {
+	for _, pc := range parent.partitionConsumers() {
+		require.Equal(t, consumerState(consumerClosed), pc.getConsumerState(),
+			"partition consumer %d was left open", pc.partitionIdx)
+	}
+}
+
+// TestConsumerClosedBeforePartitionsStored verifies that when a partition consumer gives up
+// reconnecting and closes the parent before the parent has stored its partition consumers, so
+// that the close does not see them, startPartitionDiscovery closes them, takes them out of the
+// partitions gauge and fails with ConsumerClosed and the give-up cause. See
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestConsumerClosedBeforePartitionsStored(t *testing.T) {
+	parent, registry := newSubscribingConsumer(t, 3)
+
+	// The close took its snapshot before the partition consumers were stored.
+	stored := parent.consumers.Swap([]*partitionConsumer(nil))
+	cause := errors.New("TopicNotFound")
+	parent.closeWithCause(cause)
+	parent.consumers.Store(stored)
+
+	err := parent.startPartitionDiscovery(time.Hour)
+
+	var perr *Error
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, ConsumerClosed, perr.Result())
+	assert.ErrorIs(t, err, cause)
+	assert.Contains(t, err.Error(), "TopicNotFound")
+	assert.Nil(t, parent.stopDiscovery)
+	requirePartitionConsumersClosed(t, parent)
+	assert.Equal(t, float64(0), activePartitions(t, registry))
+}
+
+// TestConsumerClosedWhileStartingPartitionDiscovery verifies that a partition consumer giving up
+// reconnecting, which closes the parent from its own goroutine, can race with
+// startPartitionDiscovery without closing a partition consumer twice at once: that hung either
+// side, or panicked closing the ack grouping tracker twice. Whichever side wins, every partition
+// consumer ends up closed and the partitions gauge goes back to zero. See
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestConsumerClosedWhileStartingPartitionDiscovery(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		parent, registry := newSubscribingConsumer(t, 3)
+
+		go parent.closeWithCause(errors.New("TopicNotFound"))
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- parent.startPartitionDiscovery(time.Hour)
+		}()
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: startPartitionDiscovery did not return", i)
+		}
+		if err != nil {
+			var perr *Error
+			require.ErrorAs(t, err, &perr)
+			require.Equal(t, ConsumerClosed, perr.Result())
+		}
+		select {
+		case <-parent.closeCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: the parent consumer was not closed", i)
+		}
+		requirePartitionConsumersClosed(t, parent)
+		require.Eventually(t, func() bool { return activePartitions(t, registry) == 0 },
+			5*time.Second, 10*time.Millisecond, "iteration %d: partitions gauge is not zero", i)
+	}
 }
