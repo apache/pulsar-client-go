@@ -190,6 +190,7 @@ type fakeConn struct {
 	closeCh      chan struct{}                              // closed by Close, made by WaitForClose
 	sessions     map[uint64]internal.ScalableSessionHandler // registered now
 	handlers     map[uint64]internal.ScalableSessionHandler // ever registered
+	kinds        map[uint64]internal.ScalableSessionKind    // the kind of each id ever registered
 	unregistered []uint64
 	sent         []sentCommand
 }
@@ -203,7 +204,8 @@ func (c *fakeConn) RegisterScalableSession(kind internal.ScalableSessionKind, id
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case kind != internal.ScalableSessionDagWatch && kind != internal.ScalableSessionTcWatch:
+	case kind != internal.ScalableSessionDagWatch && kind != internal.ScalableSessionTcWatch &&
+		kind != internal.ScalableSessionTopicsWatch:
 		return errors.New("unexpected session kind")
 	case c.closed:
 		return errors.New("connection closed")
@@ -212,7 +214,18 @@ func (c *fakeConn) RegisterScalableSession(kind internal.ScalableSessionKind, id
 	}
 	c.sessions[id] = h
 	c.handlers[id] = h
+	if c.kinds == nil {
+		c.kinds = make(map[uint64]internal.ScalableSessionKind)
+	}
+	c.kinds[id] = kind
 	return nil
+}
+
+// kind returns the kind the session id was registered with, even if it was unregistered since.
+func (c *fakeConn) kind(id uint64) internal.ScalableSessionKind {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.kinds[id]
 }
 
 func (c *fakeConn) UnregisterScalableSession(_ internal.ScalableSessionKind, id uint64) {

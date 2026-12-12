@@ -635,3 +635,25 @@ func TestConnectCommandProxyTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectionDispatchesScalableTopicsWatchUpdate(t *testing.T) {
+	c := newTestConnection()
+	topics := &fakeScalableHandler{}
+	tc := &fakeScalableHandler{}
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionTopicsWatch, 7, topics))
+	require.NoError(t, c.RegisterScalableSession(ScalableSessionTcWatch, 7, tc))
+
+	send := func(id uint64) {
+		c.receivedCommand(&pb.BaseCommand{
+			Type:                      pb.BaseCommand_WATCH_SCALABLE_TOPICS_UPDATE.Enum(),
+			WatchScalableTopicsUpdate: &pb.CommandWatchScalableTopicsUpdate{WatchId: proto.Uint64(id)},
+		}, nil)
+	}
+	send(7)
+	assert.Equal(t, int32(1), topics.commands.Load())
+	assert.Equal(t, int32(0), tc.commands.Load())
+	send(8)
+	assert.Equal(t, int32(1), topics.commands.Load())
+	assert.Equal(t, int32(0), tc.commands.Load())
+	assert.False(t, c.closed())
+}

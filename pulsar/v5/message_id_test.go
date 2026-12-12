@@ -320,3 +320,59 @@ func TestStreamMessageIDRoundTripsPositions(t *testing.T) {
 		assert.Equal(t, want.BatchIdx(), p.BatchIdx(), "segment %d", seg)
 	}
 }
+
+// TestParseMessageIDRejectsPartialSections is Java's
+// testFromByteArrayReadsOlderEncodingsAndRejectsOtherPrefixes: of the prefixes of an id with all five
+// sections set, only those that end exactly after section 2, 3 or 4, as older encodings do, decode,
+// with the later sections absent.
+func TestParseMessageIDRejectsPartialSections(t *testing.T) {
+	parent := "topic://public/ns/b"
+	v4 := pulsar.NewMessageID(22, 3, -1, 0)
+	id := MessageID{
+		segmentID:   2,
+		v4:          v4,
+		positions:   map[int64]pulsar.MessageID{1: pulsar.NewMessageID(21, 4, -1, 0), 2: v4},
+		parentTopic: &parent,
+		multiTopic: map[string]map[int64]pulsar.MessageID{
+			"topic://public/ns/a": {1: pulsar.NewMessageID(11, 5, -1, 0)},
+			parent:                {1: pulsar.NewMessageID(21, 4, -1, 0), 2: v4},
+		},
+	}
+	b := id.Bytes()
+	end2 := 8 + 4 + len(v4.Serialize())
+	end3 := end2 + len(appendSegmentVector(nil, id.positions))
+	end4 := end3 + 4 + len(parent)
+	require.Less(t, end4, len(b))
+
+	for n := 0; n < len(b); n++ {
+		got, err := ParseMessageID(b[:n])
+		switch n {
+		case end2, end3, end4:
+			require.NoError(t, err, "prefix of %d bytes", n)
+			assert.Equal(t, int64(2), got.segmentID)
+			assert.Equal(t, positionOf(v4), positionOf(got.v4))
+			assert.Nil(t, got.multiTopic, "prefix of %d bytes", n)
+		default:
+			assert.ErrorIs(t, err, ErrInvalidConfiguration, "prefix of %d bytes", n)
+		}
+		switch n {
+		case end2:
+			assert.Nil(t, got.positions)
+			assert.Nil(t, got.parentTopic)
+		case end3:
+			assert.Len(t, got.positions, 2)
+			assert.Nil(t, got.parentTopic)
+		case end4:
+			assert.Len(t, got.positions, 2)
+			require.NotNil(t, got.parentTopic)
+			assert.Equal(t, parent, *got.parentTopic)
+		}
+	}
+
+	got, err := ParseMessageID(b)
+	require.NoError(t, err)
+	assert.Len(t, got.positions, 2)
+	require.NotNil(t, got.parentTopic)
+	assert.Equal(t, parent, *got.parentTopic)
+	assert.Len(t, got.multiTopic, 2)
+}
