@@ -693,6 +693,7 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 		},
 	}
 	if uint32(reconsumeTimes) > c.dlq.policy.MaxDeliveries {
+		c.metrics.DlqCounter.Inc()
 		c.dlq.Chan() <- consumerMsg
 	} else {
 		c.rlq.Chan() <- RetryMessage{
