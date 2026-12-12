@@ -34,6 +34,8 @@ const (
 	ScalableSessionAssignment ScalableSessionKind = 2
 	// ScalableSessionTcWatch is a transaction-coordinator assignments watch session, keyed by watch_id.
 	ScalableSessionTcWatch ScalableSessionKind = 3
+	// ScalableSessionTopicsWatch is a namespace scalable-topics watch session, keyed by watch_id.
+	ScalableSessionTopicsWatch ScalableSessionKind = 4
 )
 
 // ProxyToAnyBrokerURL is a sentinel logical address. A connection whose logical address is this URL
@@ -134,5 +136,14 @@ func (c *connection) handleWatchTcAssignmentsUpdate(cmd *pb.BaseCommand) {
 		h.HandleScalableCommand(cmd)
 	} else {
 		c.log.WithField("watchID", id).Debug("TC assignments update for unknown watch, ignoring")
+	}
+}
+
+func (c *connection) handleWatchScalableTopicsUpdate(cmd *pb.BaseCommand) {
+	id := cmd.GetWatchScalableTopicsUpdate().GetWatchId()
+	if h, ok := c.scalableSession(ScalableSessionTopicsWatch, id); ok {
+		h.HandleScalableCommand(cmd)
+	} else {
+		c.log.WithField("watchID", id).Debug("Scalable topics watch update for unknown watch, ignoring")
 	}
 }

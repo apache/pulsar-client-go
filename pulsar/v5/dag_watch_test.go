@@ -203,7 +203,8 @@ func (c *fakeConn) RegisterScalableSession(kind internal.ScalableSessionKind, id
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case kind != internal.ScalableSessionDagWatch && kind != internal.ScalableSessionTcWatch:
+	case kind != internal.ScalableSessionDagWatch && kind != internal.ScalableSessionTcWatch &&
+		kind != internal.ScalableSessionTopicsWatch:
 		return errors.New("unexpected session kind")
 	case c.closed:
 		return errors.New("connection closed")
