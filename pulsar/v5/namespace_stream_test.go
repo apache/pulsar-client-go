@@ -474,7 +474,7 @@ func TestNamespaceStreamAckCumulativeFansOut(t *testing.T) {
 	})
 }
 
-func TestNamespaceStreamAckCumulativeWithTxn(t *testing.T) {
+func TestNamespaceStreamAckCumulativeWithTxnRouting(t *testing.T) {
 	a1 := pulsar.NewMessageID(11, 1, -1, 0)
 	b1 := pulsar.NewMessageID(21, 1, -1, 0)
 
