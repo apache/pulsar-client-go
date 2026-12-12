@@ -4334,8 +4334,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: serviceURL,
 	})
-	assert.Nil(t, err)
-	client.Close()
+	require.NoError(t, err)
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-enc-%v", time.Now().Nanosecond())
 
@@ -4352,8 +4352,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		Schema:          NewStringSchema(nil),
 		DisableBatching: true,
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, producer)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
 
 	// sending of message should fail with an error, since invalid rsa keys are configured
 	mid, err := producer.Send(context.Background(), &ProducerMessage{
@@ -4375,8 +4375,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		Schema:          NewStringSchema(nil),
 		DisableBatching: true,
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, producer)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
 
 	subscriptionName := "enc-failure-subcription"
 	totalMessages := 10
@@ -4385,14 +4385,15 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		Topic:            topic,
 		SubscriptionName: subscriptionName,
 	})
-	assert.Nil(t, err)
+	require.NoError(t, err)
+	require.NotNil(t, consumer)
 
 	messageFormat := "my-message-%v"
 	for i := 0; i < totalMessages; i++ {
 		_, err := producer.Send(context.Background(), &ProducerMessage{
 			Value: fmt.Sprintf(messageFormat, i),
 		})
-		assert.Nil(t, err)
+		require.NoError(t, err)
 	}
 
 	// 3. KeyReader is not set by the consumer
@@ -4415,8 +4416,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		},
 		Schema: NewStringSchema(nil),
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, consumer)
+	require.NoError(t, err)
+	require.NotNil(t, consumer)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
@@ -4424,8 +4425,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 	for i := 0; i < totalMessages-1; i++ {
 		expectedMessage := fmt.Sprintf(messageFormat, i)
 		msg, err = consumer.Receive(ctx2)
-		assert.Nil(t, err)
-		assert.NotNil(t, msg)
+		require.NoError(t, err)
+		require.NotNil(t, msg)
 
 		receivedMsg := string(msg.Payload())
 		assert.NotEqual(t, expectedMessage, receivedMsg, fmt.Sprintf(`Received encrypted message [%v]
@@ -4446,8 +4447,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		},
 		Schema: NewStringSchema(nil),
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, consumer)
+	require.NoError(t, err)
+	require.NotNil(t, consumer)
 
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel3()
@@ -6534,6 +6535,69 @@ func TestInternalTopicSubscribeToPartitionsPublishesConsumersBeforeDispatchingMe
 	}
 }
 
+func TestConsumerCloseCancelsPartitionStartupBackoff(t *testing.T) {
+	cnx := newSpyConnection()
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+	rpc := &grabConnSpyRPCClient{
+		cnx:          cnx,
+		lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+		subscribeErr: errors.New("server error: ServiceNotReady: Subscription is fenced"),
+	}
+	var attempts atomic.Int32
+	rpc.duringSubscribe = func() { attempts.Add(1) }
+	backingOff := make(chan struct{})
+	policy := &notifyingStartupBackoff{started: backingOff}
+	c := newInternalTopicPartitionTestConsumer(internalTopicPartitionTestConsumerOptions{
+		conn:       cnx,
+		rpcClient:  rpc,
+		partitions: 1,
+		log:        plog.DefaultNopLogger(),
+		consumerOptions: ConsumerOptions{
+			SubscriptionName:  "sub",
+			ReceiverQueueSize: 1,
+			NackPrecisionBit:  ptr(defaultNackPrecisionBit),
+			BackOffPolicyFunc: func() backoff.Policy { return policy },
+		},
+		dlq: &dlqRouter{},
+	})
+	c.client.handlers = internal.NewClientHandlers()
+	c.rlq = &retryRouter{}
+	c.client.operationTimeout = 5 * time.Second
+	c.stopDiscovery = c.runBackgroundPartitionDiscovery(time.Millisecond)
+	defer c.stopDiscovery()
+	select {
+	case <-backingOff:
+	case <-time.After(time.Second):
+		t.Fatal("discovery did not enter the startup backoff")
+	}
+	closed := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("public Close waited for the startup operation timeout")
+	}
+	require.EqualValues(t, 1, attempts.Load())
+	require.Nil(t, cnx.handler.Load())
+	require.Empty(t, c.partitionConsumers())
+	// Close has joined discovery, so it cannot issue another SUBSCRIBE later.
+	require.ErrorIs(t, c.discoveryCtx.Err(), context.Canceled)
+}
+
+type notifyingStartupBackoff struct {
+	backoff.Policy
+	started chan struct{}
+}
+
+func (b *notifyingStartupBackoff) Next() time.Duration {
+	close(b.started)
+	return time.Hour
+}
+
 type internalTopicPartitionTestConsumerOptions struct {
 	conn             internal.Connection
 	rpcClient        internal.RPCClient
@@ -6551,10 +6615,11 @@ func newInternalTopicPartitionTestConsumer(opts internalTopicPartitionTestConsum
 	return &consumer{
 		topic: "persistent://public/default/test-topic",
 		client: &client{
-			cnxPool:       &blockingConnPool{cnx: opts.conn},
-			rpcClient:     opts.rpcClient,
-			lookupService: &partitionMetadataLookup{partitions: opts.partitions},
-			log:           opts.log,
+			operationTimeout: defaultOperationTimeout,
+			cnxPool:          &blockingConnPool{cnx: opts.conn},
+			rpcClient:        opts.rpcClient,
+			lookupService:    &partitionMetadataLookup{partitions: opts.partitions},
+			log:              opts.log,
 		},
 		options:      opts.consumerOptions,
 		consumers:    consumers,

@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
@@ -301,10 +302,11 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 
 			memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
 			c := &client{
-				cnxPool:   pool,
-				rpcClient: rpc,
-				log:       log.DefaultNopLogger(),
-				memLimit:  memLimit,
+				cnxPool:          pool,
+				rpcClient:        rpc,
+				log:              log.DefaultNopLogger(),
+				memLimit:         memLimit,
+				operationTimeout: defaultOperationTimeout,
 			}
 
 			opts := &partitionConsumerOpts{
@@ -365,10 +367,11 @@ func TestCloseReleasesMemoryOfBatchReceivedWhileClosing(t *testing.T) {
 	}
 	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
 	c := &client{
-		cnxPool:   &grabConnMockPool{cnx: cnx},
-		rpcClient: rpc,
-		log:       log.DefaultNopLogger(),
-		memLimit:  memLimit,
+		cnxPool:          &grabConnMockPool{cnx: cnx},
+		rpcClient:        rpc,
+		log:              log.DefaultNopLogger(),
+		memLimit:         memLimit,
+		operationTimeout: defaultOperationTimeout,
 	}
 	interceptor := &blockingInterceptor{entered: make(chan struct{}), release: make(chan struct{})}
 	opts := &partitionConsumerOpts{
@@ -1016,6 +1019,227 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 	pc.Close()
 }
 
+func TestNewPartitionConsumerRetriesServiceNotReady(t *testing.T) {
+	transient := fmt.Errorf("server error: ServiceNotReady: Subscription is fenced")
+	permanent := fmt.Errorf("server error: AuthorizationError: ServiceNotReady in error details")
+	tests := []struct {
+		name         string
+		brokerError  error
+		failures     int
+		delay        time.Duration
+		timeout      time.Duration
+		cancel       bool
+		wantError    error
+		wantAttempts int
+	}{
+		{"transient then success", transient, 2, 0, time.Second, false, nil, 3},
+		{"permanent", permanent, 1, time.Hour, time.Second, false, permanent, 1},
+		{"timeout", transient, 100, time.Hour, 50 * time.Millisecond, false, context.DeadlineExceeded, 1},
+		{"cancelled", transient, 100, time.Hour, time.Second, true, context.Canceled, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			seed := newGrabConnTestConsumerNoConn(cnx, rpc)
+			seed.client.operationTimeout = tt.timeout
+			opts := &partitionConsumerOpts{
+				topic:               seed.topic,
+				subscription:        "sub",
+				receiverQueueSize:   1,
+				nackRedeliveryDelay: time.Second,
+				ackGroupingOptions:  &AckGroupingOptions{MaxSize: 0},
+				backOffPolicyFunc: func() backoff.Policy {
+					return &testBackoffPolicy{minBackoff: tt.delay, maxBackoff: tt.delay}
+				},
+			}
+			attempts := 0
+			var attemptedConsumer *partitionConsumer
+			rpc.duringSubscribe = func() {
+				attempts++
+				attemptedConsumer = cnx.handler.Load().(*partitionConsumer)
+				if attempts <= tt.failures {
+					rpc.subscribeErr = tt.brokerError
+				} else {
+					rpc.subscribeErr = nil
+				}
+				if tt.cancel {
+					attemptedConsumer.cancelFunc()
+				}
+			}
+
+			pc, err := newPartitionConsumer(nil, seed.client, opts, make(chan ConsumerMessage), nil, seed.metrics, false)
+			if tt.wantError == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, tt.wantError)
+				assert.Nil(t, pc)
+			}
+			assert.Equal(t, tt.wantAttempts, attempts)
+			if pc != nil {
+				pc.Close()
+			}
+			assert.True(t, cnx.handlerRemoved.Load())
+			assert.Nil(t, cnx.handler.Load())
+			if attemptedConsumer != nil {
+				assert.ErrorIs(t, attemptedConsumer.ctx.Err(), context.Canceled)
+				assert.True(t, attemptedConsumer.chunkedMsgCtxMap.closed)
+			}
+		})
+	}
+}
+
+// A retry can enter lookup, connection acquisition or SUBSCRIBE just before
+// its deadline. None of those calls may extend the startup budget.
+func TestNewPartitionConsumerBoundsInflightRetry(t *testing.T) {
+	for _, phase := range []string{"lookup", "connection", "subscribe"} {
+		t.Run(phase, func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			seed := newGrabConnTestConsumerNoConn(cnx, rpc)
+			seed.client.operationTimeout = 100 * time.Millisecond
+			opts := startupTestOptions(seed.topic)
+			blocked := make(chan struct{})
+			release := make(chan struct{})
+			finished := make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			block := func() {
+				close(blocked)
+				<-release
+				close(finished)
+			}
+			var lookups, connections, attempts atomic.Int32
+			rpc.duringLookup = func() error {
+				if lookups.Add(1) == 2 && phase == "lookup" {
+					block()
+				}
+				return nil
+			}
+			seed.client.cnxPool.(*grabConnMockPool).beforeGet = func() {
+				if connections.Add(1) == 2 && phase == "connection" {
+					block()
+				}
+			}
+			rpc.duringSubscribe = func() {
+				if attempts.Add(1) == 1 {
+					rpc.subscribeErr = fmt.Errorf("server error: ServiceNotReady: Subscription is fenced")
+					return
+				}
+				rpc.subscribeErr = nil
+				if phase == "subscribe" {
+					block()
+				}
+			}
+			// Waiting for CLOSE_CONSUMER's response would consume another RPC
+			// timeout. Cleanup must enqueue it on this connection without waiting.
+			rpc.beforeClose = func() { <-release }
+			done := make(chan struct{})
+			var pc *partitionConsumer
+			var err error
+			go func() {
+				pc, err = newPartitionConsumer(nil, seed.client, opts, make(chan ConsumerMessage), nil, seed.metrics, false)
+				close(done)
+			}()
+			select {
+			case <-blocked:
+			case <-time.After(time.Second):
+				t.Fatal("retry did not reach the blocked phase")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("startup waited for an in-flight call past its deadline")
+			}
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Nil(t, pc)
+			require.Nil(t, cnx.handler.Load())
+			if phase == "subscribe" {
+				require.Eventually(t, rpc.closeSentOnCnx.Load, time.Second, time.Millisecond)
+				require.EqualValues(t, 2, attempts.Load())
+			} else {
+				require.EqualValues(t, 1, attempts.Load())
+			}
+			// The blocked call now returns successfully. It must not publish a
+			// consumer, restore its handler or start another subscription.
+			releaseOnce.Do(func() { close(release) })
+			<-finished
+			require.Nil(t, cnx.handler.Load())
+		})
+	}
+}
+
+func TestNewPartitionConsumerRetriesBareLookupServiceNotReady(t *testing.T) {
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{cnx: cnx}
+	seed := newGrabConnTestConsumerNoConn(cnx, rpc)
+	seed.client.operationTimeout = time.Second
+	var lookups, attempts int
+	rpc.duringLookup = func() error {
+		lookups++
+		if lookups == 2 {
+			return fmt.Errorf("ServiceNotReady")
+		}
+		return nil
+	}
+	rpc.duringSubscribe = func() {
+		attempts++
+		rpc.subscribeErr = nil
+		if attempts == 1 {
+			rpc.subscribeErr = fmt.Errorf("server error: ServiceNotReady: Subscription is fenced")
+		}
+	}
+	pc, err := newPartitionConsumer(nil, seed.client, startupTestOptions(seed.topic),
+		make(chan ConsumerMessage), nil, seed.metrics, false)
+	require.NoError(t, err)
+	defer pc.Close()
+	require.Equal(t, 3, lookups)
+	require.Equal(t, 2, attempts)
+}
+
+func TestNewPartitionConsumerRetriesInitialMigration(t *testing.T) {
+	for _, closes := range []int32{1, 2} {
+		t.Run(fmt.Sprintf("migration closes %d", closes), func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			seed := newGrabConnTestConsumerNoConn(cnx, rpc)
+			seed.client.operationTimeout = time.Second
+			var attempts atomic.Int32
+			rpc.duringSubscribe = func() {
+				if attempts.Add(1) <= closes {
+					pc := cnx.handler.Load().(*partitionConsumer)
+					pc.SetRedirectedClusterURI("pulsar://green:6650")
+					pc.ConnectionClosed(cnx, &pb.CommandCloseConsumer{})
+				}
+			}
+
+			pc, err := newPartitionConsumer(nil, seed.client, startupTestOptions(seed.topic),
+				make(chan ConsumerMessage), nil, seed.metrics, false)
+			if closes == 1 {
+				require.NoError(t, err)
+				require.NotNil(t, pc)
+				defer pc.Close()
+				assert.Equal(t, "pulsar://green:6650", pc.getRedirectedClusterURI())
+			} else {
+				assert.ErrorIs(t, err, errBrokerClosedDuringConnect)
+				assert.Nil(t, pc)
+			}
+			assert.Equal(t, int32(2), attempts.Load())
+		})
+	}
+}
+
+func startupTestOptions(topic string) *partitionConsumerOpts {
+	return &partitionConsumerOpts{
+		topic:               topic,
+		subscription:        "sub",
+		receiverQueueSize:   1,
+		nackRedeliveryDelay: time.Second,
+		ackGroupingOptions:  &AckGroupingOptions{MaxSize: 0},
+		backOffPolicyFunc:   func() backoff.Policy { return &testBackoffPolicy{} },
+	}
+}
+
 // --- Helpers
 
 // newGrabConnTestConsumer builds a minimal partitionConsumer wired to the
@@ -1046,7 +1270,6 @@ func newGrabConnTestConsumer(cnx *spyConnection, rpc *grabConnSpyRPCClient) *par
 		flowWakeCh:           make(chan struct{}, 1),
 		metrics:              newTestMetrics(),
 	}
-	// Required: lookupTopic calls _getConn().IsProxied() when assignedBrokerURL != "".
 	// grabConn will overwrite this with the same connection after a successful subscribe.
 	pc._setConn(cnx)
 	// availablePermits is NOT initialised here because the success path and
@@ -1058,8 +1281,7 @@ func newGrabConnTestConsumer(cnx *spyConnection, rpc *grabConnSpyRPCClient) *par
 
 // newGrabConnTestConsumerNoConn is like newGrabConnTestConsumer but does NOT
 // pre-set _setConn, simulating the real first-call path where conn is nil.
-// Only use with grabConn("") since a non-empty assignedBrokerURL would call
-// _getConn().IsProxied() in lookupTopic and panic.
+// Assigned brokers without an existing connection use the fresh lookup fallback.
 func newGrabConnTestConsumerNoConn(cnx *spyConnection, rpc *grabConnSpyRPCClient) *partitionConsumer {
 	brokerURL, _ := url.Parse("pulsar://localhost:6650")
 	if rpc.lookupResult == nil {
@@ -1138,6 +1360,8 @@ type grabConnSpyRPCClient struct {
 	// duringSubscribe, when set, is called inside the subscribe RPC to
 	// simulate broker frames arriving while the RPC is in flight.
 	duringSubscribe func()
+	duringLookup    func() error
+	beforeClose     func()
 
 	// closeSentOnCnx is true if a CLOSE_CONSUMER was sent via RequestOnCnx
 	// (as opposed to RequestWithCnxKeySuffix which could pick a different connection).
@@ -1151,9 +1375,12 @@ func (r *grabConnSpyRPCClient) NewRequestID() uint64 { return 1 }
 
 func (r *grabConnSpyRPCClient) NewConsumerID() uint64 { return 1 }
 
-func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
-	cmdType pb.BaseCommand_Type, cmd proto.Message) error {
-	if cmdType == pb.BaseCommand_FLOW {
+func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ context.Context, cnx internal.Connection,
+	kind pb.BaseCommand_Type, cmd proto.Message) error {
+	if kind == pb.BaseCommand_CLOSE_CONSUMER && cnx == r.cnx {
+		r.closeSentOnCnx.Store(true)
+	}
+	if kind == pb.BaseCommand_FLOW {
 		r.flowMu.Lock()
 		r.flows = append(r.flows, cmd.(*pb.CommandFlow).GetMessagePermits())
 		r.flowMu.Unlock()
@@ -1172,6 +1399,9 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connec
 
 	switch cmdType {
 	case pb.BaseCommand_CLOSE_CONSUMER:
+		if r.beforeClose != nil {
+			r.beforeClose()
+		}
 		r.closeSentOnCnx.Store(true)
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
@@ -1200,32 +1430,42 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connec
 }
 
 func (r *grabConnSpyRPCClient) LookupService(_ string) (internal.LookupService, error) {
-	return &grabConnMockLookup{result: r.lookupResult}, nil
+	return &grabConnMockLookup{result: r.lookupResult, beforeLookup: r.duringLookup}, nil
 }
 
 type grabConnMockLookup struct {
 	internal.LookupService
-	result *internal.LookupResult
+	result       *internal.LookupResult
+	beforeLookup func() error
 }
 
 func (m *grabConnMockLookup) Lookup(_ string) (*internal.LookupResult, error) {
+	if m.beforeLookup != nil {
+		if err := m.beforeLookup(); err != nil {
+			return nil, err
+		}
+	}
 	return m.result, nil
 }
 
 type grabConnMockPool struct {
 	internal.ConnectionPool
-	cnx internal.Connection
-	err error
+	cnx       internal.Connection
+	err       error
+	beforeGet func()
 }
 
+func (m *grabConnMockPool) GenerateRoundRobinIndex() int32 { return 0 }
+
 func (m *grabConnMockPool) GetConnection(_ *url.URL, _ *url.URL, _ int32) (internal.Connection, error) {
+	if m.beforeGet != nil {
+		m.beforeGet()
+	}
 	if m.err != nil {
 		return nil, m.err
 	}
 	return m.cnx, nil
 }
-
-func (m *grabConnMockPool) GenerateRoundRobinIndex() int32 { return 0 }
 
 type closeRecordingConnection struct {
 	dummyConnection

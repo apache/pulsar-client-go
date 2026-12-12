@@ -144,6 +144,7 @@ type causalCloser interface {
 }
 
 type partitionConsumerOpts struct {
+	startupContext              context.Context
 	topic                       string
 	consumerName                string
 	subscription                string
@@ -606,13 +607,9 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	pc.nackTracker = newNegativeAcksTracker(pc, options.nackRedeliveryDelay, options.nackBackoffPolicy, pc.log,
 		options.nackPrecisionBit)
 
-	err := pc.grabConn(assignedBrokerTarget{})
-	if errors.Is(err, errBrokerClosedDuringConnect) && pc.getRedirectedClusterURI() != "" {
-		// The broker redirected this consumer to a migrated cluster while handling
-		// the initial CommandSubscribe request; retry once against the migrated cluster.
-		err = pc.grabConn(assignedBrokerTarget{})
-	}
+	err := pc.grabConnWithRetry()
 	if err != nil {
+		pc.cancelFunc()
 		pc.log.WithError(err).Error("Failed to create consumer")
 		pc.nackTracker.Close()
 		pc.ackGroupingTracker.close()
@@ -649,6 +646,53 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	}
 
 	return pc, nil
+}
+
+// grabConnWithRetry retries initial ServiceNotReady failures until the operation
+// deadline, including in-flight lookup, connection and subscription attempts.
+func (pc *partitionConsumer) grabConnWithRetry() error {
+	ctx, cancel := context.WithTimeout(pc.ctx, pc.client.operationTimeout)
+	if parent := pc.options.startupContext; parent != nil {
+		stop := context.AfterFunc(parent, cancel)
+		defer stop()
+		if parent.Err() != nil {
+			cancel()
+		}
+	}
+	defer cancel()
+	bo := pc.backoffPolicyFunc()
+	var lastErr error
+	retriedMigration := false
+	for {
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return errors.Wrap(err, lastErr.Error())
+			}
+			return err
+		}
+		lastErr = pc.grabConnWithContext(ctx, assignedBrokerTarget{})
+		if lastErr == nil {
+			return nil
+		}
+		if !retriedMigration && errors.Is(lastErr, errBrokerClosedDuringConnect) && pc.getRedirectedClusterURI() != "" {
+			// Keep the initial migration retry within the same startup budget.
+			retriedMigration = true
+			continue
+		}
+		// Broker errors include the code before the message. Don't retry a
+		// permanent error just because its message mentions ServiceNotReady.
+		msg := strings.TrimPrefix(lastErr.Error(), "server error: ")
+		code := pb.ServerError_ServiceNotReady.String()
+		if msg != code && !strings.HasPrefix(msg, code+":") {
+			return lastErr
+		}
+		timer := time.NewTimer(bo.Next())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 }
 
 func (pc *partitionConsumer) startDispatcher() {
@@ -2723,9 +2767,14 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 }
 
 func (pc *partitionConsumer) lookupTopic(target assignedBrokerTarget) (*internal.LookupResult, error) {
+	return pc.lookupTopicWithRPC(pc.client.rpcClient, target)
+}
+
+func (pc *partitionConsumer) lookupTopicWithRPC(rpc internal.RPCClient,
+	target assignedBrokerTarget) (*internal.LookupResult, error) {
 	redirectedURI := pc.getRedirectedClusterURI()
 	if len(target.url) == 0 {
-		lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
+		lookupService, err := rpc.LookupService(redirectedURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get lookup service: %w", err)
 		}
@@ -2738,7 +2787,7 @@ func (pc *partitionConsumer) lookupTopic(target assignedBrokerTarget) (*internal
 		pc.log.Debug("Lookup result: ", lr)
 		return lr, err
 	}
-	lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
+	lookupService, err := rpc.LookupService(redirectedURI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lookup service: %w", err)
 	}
@@ -2754,7 +2803,15 @@ func (pc *partitionConsumer) lookupTopic(target assignedBrokerTarget) (*internal
 }
 
 func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error {
-	lr, err := pc.lookupTopic(assignedBroker)
+	return pc.grabConnWithContext(nil, assignedBroker)
+}
+
+func (pc *partitionConsumer) grabConnWithContext(ctx context.Context, assignedBroker assignedBrokerTarget) error {
+	rpc := pc.client.rpcClient
+	if ctx != nil {
+		rpc = internal.RPCClientWithContext(ctx, rpc)
+	}
+	lr, err := pc.lookupTopicWithRPC(rpc, assignedBroker)
 	if err != nil {
 		return err
 	}
@@ -2828,7 +2885,7 @@ func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error
 	// This closes a race where MESSAGE and ACTIVE_CONSUMER_CHANGE commands
 	// arriving immediately after the subscribe response were silently dropped
 	// because AddConsumeHandler had not been called yet.
-	cnx, err := pc.client.cnxPool.GetConnection(lr.LogicalAddr, lr.PhysicalAddr, pc.cnxKeySuffix)
+	cnx, err := internal.GetConnectionWithContext(ctx, pc.client.cnxPool, lr.LogicalAddr, lr.PhysicalAddr, pc.cnxKeySuffix)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to get connection")
 		return err
@@ -2888,22 +2945,28 @@ func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error
 		return err
 	}
 
-	res, err := pc.client.rpcClient.RequestOnCnx(
-		connectCtx, cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
+	res, err := rpc.RequestOnCnx(connectCtx, cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
 	err = mergeConnectCancelError(err, finishConnect())
 	if err != nil {
 		cnx.DeleteConsumeHandler(pc.consumerID)
 		pc.restoreClosedAckConns(closedAckConns)
 		restoreConn()
 		pc.log.WithError(err).Error("Failed to create consumer")
-		if err == internal.ErrRequestTimeOut {
+		if err == internal.ErrRequestTimeOut || (ctx != nil && ctx.Err() != nil) {
 			requestID := pc.client.rpcClient.NewRequestID()
 			cmdClose := &pb.CommandCloseConsumer{
 				ConsumerId: proto.Uint64(pc.consumerID),
 				RequestId:  proto.Uint64(requestID),
 			}
-			_, _ = pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, requestID,
-				pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+			if ctx != nil {
+				go func() {
+					_ = pc.client.rpcClient.RequestOnCnxNoWait(
+						context.Background(), cnx, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+				}()
+			} else {
+				_, _ = pc.client.rpcClient.RequestOnCnx(
+					context.Background(), cnx, requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+			}
 		}
 		return err
 	}

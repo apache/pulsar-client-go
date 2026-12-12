@@ -147,6 +147,10 @@ func (c *httpClient) MakeRequest(method, endpoint string) (*http.Response, error
 }
 
 func (c *httpClient) Get(endpoint string, obj interface{}, params map[string]string) error {
+	return c.get(context.Background(), endpoint, obj, params)
+}
+
+func (c *httpClient) get(parent context.Context, endpoint string, obj interface{}, params map[string]string) error {
 	var err error
 	opFn := func() (struct{}, error) {
 		_, err = c.GetWithQueryParams(endpoint, obj, params, true)
@@ -160,7 +164,7 @@ func (c *httpClient) Get(endpoint string, obj interface{}, params map[string]str
 
 	bo := backoff.NewDefaultBackoffWithInitialBackOff(100 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(context.Background(), c.requestTimeout)
+	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
 	defer cancel()
 
 	_, _ = Retry(ctx, opFn, func(_ error) time.Duration {
