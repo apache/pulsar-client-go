@@ -4334,8 +4334,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: serviceURL,
 	})
-	assert.Nil(t, err)
-	client.Close()
+	require.NoError(t, err)
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-enc-%v", time.Now().Nanosecond())
 
@@ -4352,8 +4352,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		Schema:          NewStringSchema(nil),
 		DisableBatching: true,
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, producer)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
 
 	// sending of message should fail with an error, since invalid rsa keys are configured
 	mid, err := producer.Send(context.Background(), &ProducerMessage{
@@ -4375,8 +4375,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		Schema:          NewStringSchema(nil),
 		DisableBatching: true,
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, producer)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
 
 	subscriptionName := "enc-failure-subcription"
 	totalMessages := 10
@@ -4385,14 +4385,15 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		Topic:            topic,
 		SubscriptionName: subscriptionName,
 	})
-	assert.Nil(t, err)
+	require.NoError(t, err)
+	require.NotNil(t, consumer)
 
 	messageFormat := "my-message-%v"
 	for i := 0; i < totalMessages; i++ {
 		_, err := producer.Send(context.Background(), &ProducerMessage{
 			Value: fmt.Sprintf(messageFormat, i),
 		})
-		assert.Nil(t, err)
+		require.NoError(t, err)
 	}
 
 	// 3. KeyReader is not set by the consumer
@@ -4415,8 +4416,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		},
 		Schema: NewStringSchema(nil),
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, consumer)
+	require.NoError(t, err)
+	require.NotNil(t, consumer)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
@@ -4424,8 +4425,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 	for i := 0; i < totalMessages-1; i++ {
 		expectedMessage := fmt.Sprintf(messageFormat, i)
 		msg, err = consumer.Receive(ctx2)
-		assert.Nil(t, err)
-		assert.NotNil(t, msg)
+		require.NoError(t, err)
+		require.NotNil(t, msg)
 
 		receivedMsg := string(msg.Payload())
 		assert.NotEqual(t, expectedMessage, receivedMsg, fmt.Sprintf(`Received encrypted message [%v]
@@ -4446,8 +4447,8 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		},
 		Schema: NewStringSchema(nil),
 	})
-	assert.Nil(t, err)
-	assert.NotNil(t, consumer)
+	require.NoError(t, err)
+	require.NotNil(t, consumer)
 
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel3()
