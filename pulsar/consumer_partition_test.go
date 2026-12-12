@@ -875,6 +875,19 @@ func TestPrefetchGaugesBalancedWhenDispatcherDropsMessages(t *testing.T) {
 	}
 }
 
+// TestPrefetchGaugesBalancedWhenMessagesArriveAfterClose verifies that a batch received after the consumer
+// closed is not left counted by the pre-fetch gauges: nothing will ever consume it.
+// Regression test for https://github.com/apache/pulsar-client-go/issues/1664
+func TestPrefetchGaugesBalancedWhenMessagesArriveAfterClose(t *testing.T) {
+	pc, registry, _ := newPrefetchGaugeConsumer(t, false)
+	pc.Close()
+
+	require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+
+	assert.Equal(t, float64(0), gaugeValue(t, registry, "pulsar_client_consumer_prefetched_messages"))
+	assert.Equal(t, float64(0), gaugeValue(t, registry, "pulsar_client_consumer_prefetched_bytes"))
+}
+
 // gaugeValue returns the value of the named gauge family in the registry.
 func gaugeValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
 	t.Helper()
