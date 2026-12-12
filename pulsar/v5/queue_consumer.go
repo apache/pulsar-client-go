@@ -229,10 +229,14 @@ type segmentConsumer struct {
 // ctx and, when ctx has no deadline, by the client's operation timeout, whose expiry fails it with
 // ErrTimeout. Any failure to get the set fails it, such as an http:// or https:// service URL with
 // ErrInvalidServiceURL, or a broker without scalable topics with ErrNotSupported. It then
-// subscribes to each topic of the set, as above but without creating the topic, and waits for the
-// first attempt of each, bounded by ctx, whose end fails it with ctx's error. A topic whose
-// subscribe fails does not fail SubscribeQueue: it is retried with backoff until it is attached or
-// leaves the set. A DeadLetter policy fails SubscribeQueue with ErrInvalidConfiguration.
+// subscribes to each topic of the set, as above but without creating the topic, concurrently, and
+// waits for the first attempt of each, bounded by ctx. Once ctx ends, it cancels those subscribes
+// and fails with ctx's error once they have returned. A cancelled subscribe returns once it has
+// closed the consumers of the segments that it subscribed, so when the broker does not answer,
+// SubscribeQueue may return up to about the client's operation timeout after ctx ends, however
+// many topics are subscribing. A topic whose subscribe fails does not fail SubscribeQueue: it is
+// retried with backoff until it is attached or leaves the set. A DeadLetter policy fails
+// SubscribeQueue with ErrInvalidConfiguration.
 func SubscribeQueue[T any](ctx context.Context, c *Client, s *Schema[T],
 	o QueueConsumerOptions) (*QueueConsumer[T], error) {
 	switch {
@@ -957,7 +961,10 @@ func (q *QueueConsumer[T]) Name() string { return q.opts.Name }
 //
 // With QueueConsumerOptions.Namespace, Close stops watching the namespace and drops the messages
 // in the queue, then closes the consumer of each topic as above, concurrently, and cancels the
-// subscribes of topics in flight, which it waits for.
+// subscribes of topics in flight, which it waits for. A cancelled subscribe returns once it has
+// closed the consumers of the segments that it subscribed, so when the broker does not answer,
+// Close may wait for the subscribes in flight up to about the client's operation timeout, for all
+// the topics concurrently.
 func (q *QueueConsumer[T]) Close() error {
 	q.closeOnce.Do(func() {
 		if q.ns != nil {

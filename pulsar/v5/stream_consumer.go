@@ -249,8 +249,8 @@ type streamAck struct {
 	prevTxnAckedBy pulsar.Transaction
 }
 
-// SubscribeStream subscribes a stream consumer to o.Topic, or to the topics of o.Namespace (see
-// below), and creates the topic if it does not exist. It registers the consumer with the topic's
+// SubscribeStream subscribes a stream consumer to o.Topic, which it creates if it does not exist,
+// or to the topics of o.Namespace (see below). It registers the consumer with the topic's
 // controller, and fails if that fails, then returns once every segment that the controller assigns
 // to the consumer is attached. A subscribe of a segment that fails because something is not found,
 // authentication or authorization fails, the schema is incompatible or the configuration is
@@ -267,8 +267,11 @@ type streamAck struct {
 // ctx and, when ctx has no deadline, by the client's operation timeout, whose expiry fails it with
 // ErrTimeout. Any failure to get the set fails it, such as an http:// or https:// service URL with
 // ErrInvalidServiceURL, or a broker without scalable topics with ErrNotSupported. It then
-// subscribes to each topic of the set, which never creates the topic, and waits for the first
-// attempt of each, bounded by ctx, whose end fails it with ctx's error. A topic whose subscribe
+// subscribes to each topic of the set, as above but without creating the topic, concurrently, and
+// waits for the first attempt of each, bounded by ctx. Once ctx ends, it cancels those subscribes
+// and fails with ctx's error once they have returned: as above, a subscribe checks ctx only between
+// its steps, so when the broker does not answer, SubscribeStream may return up to about two
+// operation timeouts after ctx ends, however many topics are subscribing. A topic whose subscribe
 // fails does not fail SubscribeStream: it is retried with backoff until it is attached or leaves
 // the set.
 func SubscribeStream[T any](ctx context.Context, c *Client, s *Schema[T],
@@ -722,10 +725,14 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // one for each message on a shared segment.
 //
 // With StreamConsumerOptions.Namespace, AckCumulativeWithTxn acknowledges in txn on every topic of
-// the id, as AckCumulative does, and skips a topic that left the set, before or during the call. A
-// topic that is still in the set but whose subscribe has not succeeded yet fails the call with
-// ErrNotConnected before anything is sent, since its messages will be redelivered. So does a topic
-// that left the set and joined it again during the call, once its acknowledgment has failed.
+// the id, as AckCumulative does, one topic after the other, and skips a topic that left the set,
+// before or during the call. A topic that is still in the set but whose subscribe has not succeeded
+// yet fails the call with ErrNotConnected before anything is sent on any topic, since its messages
+// will be redelivered. The other failures above apply to each topic on its own: a position that
+// cannot be acknowledged fails the call before anything is sent on its topic, but the
+// acknowledgments of other topics may have been sent in txn already, and the call still tries every
+// topic. A topic that left the set and joined it again during the call fails it with
+// ErrNotConnected too. Abort txn on any such failure, as above.
 func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	if err := checkTransaction(txn); err != nil {
 		return err
@@ -1024,7 +1031,9 @@ func (s *StreamConsumer[T]) Name() string { return s.opts.Name }
 //
 // With StreamConsumerOptions.Namespace, Close stops watching the namespace and drops the messages
 // in the queue, then closes the consumer of each topic as above, concurrently, and cancels the
-// subscribes of topics in flight, which it waits for.
+// subscribes of topics in flight, which it waits for. A subscribe checks the cancellation only
+// between its steps (see SubscribeStream), so when the broker does not answer, Close may wait for
+// the subscribes in flight up to about two operation timeouts, for all the topics concurrently.
 func (s *StreamConsumer[T]) Close() error {
 	s.closeOnce.Do(func() {
 		if s.ns != nil {
