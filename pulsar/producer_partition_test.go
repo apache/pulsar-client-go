@@ -1955,6 +1955,7 @@ func TestReceivedSendReceiptUpdatesLastSequenceIDToHighest(t *testing.T) {
 type frameRecordingConnection struct {
 	dummyConnection
 	sends    []*pb.CommandSend
+	metas    []*pb.MessageMetadata
 	msgSizes []int
 }
 
@@ -1966,6 +1967,11 @@ func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Bu
 		panic(err)
 	}
 	c.sends = append(c.sends, cmd.GetSend())
+	meta, err := internal.NewMessageReaderFromArray(frame[8+cmdSize:]).ReadMessageMetadata()
+	if err != nil {
+		panic(err)
+	}
+	c.metas = append(c.metas, meta)
 	// [TOTAL_SIZE] [CMD_SIZE][CMD] [MAGIC_NUMBER][CHECKSUM] [METADATA_SIZE][METADATA] [PAYLOAD]
 	c.msgSizes = append(c.msgSizes, len(frame)-8-int(cmdSize)-2-4-4)
 }
@@ -2001,9 +2007,19 @@ func prepareSend(t *testing.T, p *partitionProducer, msg *ProducerMessage, flush
 		flushImmediately: flushImmediately, publishTime: time.Now(), chunkID: -1,
 		uncompressedPayload: msg.Payload, uncompressedSize: int64(len(msg.Payload)),
 	}
+	if txn, ok := msg.Transaction.(*transaction); ok {
+		sr.transaction = txn
+	}
 	p.updateMetaData(sr)
 	require.NoError(t, p.updateChunkInfo(sr))
 	return sr
+}
+
+// newTestTransaction returns an open transaction whose completion never blocks.
+func newTestTransaction(txnID TxnID) *transaction {
+	txn := &transaction{txnID: txnID, opsFlow: make(chan bool, 1)}
+	txn.state.Store(int32(TxnOpen))
+	return txn
 }
 
 // A send prepared on the caller's goroutine can reach the event loop after a later send. The
@@ -2272,4 +2288,57 @@ func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
 	require.Len(t, cnx.sends, 1)
 	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+}
+
+// An unbatched send carries the transaction id on the SEND command and in the message metadata, which
+// is what the broker reads to hide the messages of an aborted transaction. A plain send carries none.
+func TestUnbatchedSendStampsTransactionID(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.DisableBatching = true
+
+	txnID := TxnID{MostSigBits: 7, LeastSigBits: 1 << 40}
+	p.internalSend(prepareSend(t, p,
+		&ProducerMessage{Payload: []byte("txn"), Transaction: newTestTransaction(txnID)}, false))
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("plain")}, false))
+
+	require.Len(t, cnx.sends, 2)
+	require.Len(t, cnx.metas, 2)
+	require.Equal(t, txnID.MostSigBits, cnx.sends[0].GetTxnidMostBits())
+	require.Equal(t, txnID.LeastSigBits, cnx.sends[0].GetTxnidLeastBits())
+	require.Equal(t, txnID.MostSigBits, cnx.metas[0].GetTxnidMostBits())
+	require.Equal(t, txnID.LeastSigBits, cnx.metas[0].GetTxnidLeastBits())
+	require.Nil(t, cnx.sends[1].TxnidMostBits)
+	require.Nil(t, cnx.sends[1].TxnidLeastBits)
+	require.Nil(t, cnx.metas[1].TxnidMostBits)
+	require.Nil(t, cnx.metas[1].TxnidLeastBits)
+}
+
+// The transaction id is in the metadata of every chunk, so the chunks are sized with it: a payload
+// that fits exactly without a transaction id needs two chunks in a transaction.
+func TestChunkSizingCountsTransactionID(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	p.options.EnableChunking = true
+	p.options.DisableBatching = true
+
+	txnID := TxnID{MostSigBits: 7, LeastSigBits: 1 << 40}
+	msg := &ProducerMessage{}
+	msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 0))
+	msg.Transaction = newTestTransaction(txnID)
+	var sendErr error
+	sr := prepareSend(t, p, msg, false)
+	sr.callback = func(_ MessageID, _ *ProducerMessage, err error) { sendErr = err }
+	require.Equal(t, 2, sr.totalChunks)
+
+	p.internalSend(sr)
+
+	require.NoError(t, sendErr)
+	require.Len(t, cnx.sends, 2)
+	for i := range cnx.sends {
+		require.Equal(t, txnID.MostSigBits, cnx.sends[i].GetTxnidMostBits())
+		require.Equal(t, txnID.LeastSigBits, cnx.sends[i].GetTxnidLeastBits())
+		require.Equal(t, txnID.MostSigBits, cnx.metas[i].GetTxnidMostBits())
+		require.Equal(t, txnID.LeastSigBits, cnx.metas[i].GetTxnidLeastBits())
+	}
 }

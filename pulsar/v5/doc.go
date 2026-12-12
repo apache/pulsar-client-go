@@ -179,6 +179,93 @@
 //	c, err = pulsarv5.NewCheckpointConsumer(ctx, client, pulsarv5.StringSchema(),
 //		pulsarv5.CheckpointConsumerOptions{Topic: "topic://public/default/orders", StartPosition: cp})
 //
+// # Transactions
+//
+// A Transaction groups sends and acknowledgments that take effect together when it commits, and
+// not at all when it aborts. Client.NewTransaction begins one with a timeout: the broker aborts a
+// transaction that is still open when its timeout passes, and the transaction can no longer be
+// used. The client looks for the transaction coordinators on the first NewTransaction, which waits
+// for one until ctx ends. Transactions need a pulsar:// or pulsar+ssl:// service URL (with an
+// http:// or https:// one, NewTransaction fails with ErrInvalidConfiguration), and brokers that
+// enable them and run the scalable-topics transaction coordinator (PIP-473). Against a broker that
+// does not support that coordinator, NewTransaction fails with ErrNotSupported: the coordinator of
+// regular topics cannot commit the segments of a scalable topic, so there is no fallback to it. A
+// broker that supports it but has transactions disabled has no coordinator to offer, and
+// NewTransaction waits until ctx ends. On brokers before 5.1.0, a producer that mixes plain and
+// transactional sends on a segment can keep reconnecting without completing its sends
+// (apache/pulsar#27082).
+//
+// A message whose ProducerMessage.Transaction is set is part of the transaction: consumers receive
+// it once the transaction commits, and never if it aborts. A transaction can span the segments of
+// several topics, and the segments that a split or a merge creates join it when a send of the
+// transaction reaches them. QueueConsumer.AckWithTxn and StreamConsumer.AckCumulativeWithTxn
+// acknowledge messages in a transaction, and the acknowledgments take effect when it commits.
+// Unlike Ack and AckCumulative, they are not grouped: they wait for the broker to record the
+// acknowledgments, and fail with its error, or when they cannot record the acknowledgment of a
+// message that can be redelivered, as when the consumer of its segment is lost.
+//
+// Commit a transaction only once all its sends and acknowledgments have succeeded; otherwise abort
+// it, and retry the work in a new transaction. A send has completed once Send has returned or its
+// SendAsync callback has run, both of which Flush waits for. Commit cannot check this for the
+// application: it does not wait for a send that the producer still holds, as while it creates the
+// producer of a segment, and it fails on its own, with ErrTransactionConflict and the transaction in
+// TransactionStateError, only for a send or an acknowledgment that failed after the transaction
+// recorded it, also while Commit waits for it, as does a send in flight on a segment that a split or
+// a merge seals. One that failed before, as when adding its segment to the transaction failed,
+// leaves the transaction open.
+//
+// Abort ends a transaction in TransactionStateError on the coordinator at once, rather than when it
+// times out. Commit and Abort fail with ErrTransactionConflict for a transaction that has ended, or
+// that the coordinator refused to commit or abort. They wait for the sends and acknowledgments in
+// flight for up to the client's operation timeout: if those outlast it, they fail with ErrTimeout,
+// and an open transaction can then no longer be used (TransactionStateTimedOut). A Commit or an
+// Abort whose ctx ends while it waits for the coordinator leaves the outcome unknown: the
+// transaction stays committing or aborting, a later Commit or Abort fails with
+// ErrTransactionConflict, and the broker aborts the transaction when its timeout passes, unless the
+// commit or the abort took effect.
+//
+// When a transaction aborts, the broker redelivers the messages that were acknowledged in it one
+// by one: those of a queue consumer, and those of the segments that a stream consumer shares with
+// other consumers. The messages that a stream consumer acknowledged cumulatively in the
+// transaction, on a segment that it owns alone, are not redelivered until the consumer of the
+// segment reconnects, and neither are those whose work was in the transaction but whose
+// acknowledgment was not, since a stream consumer redelivers nothing on its own. A later cumulative
+// acknowledgment would cover them, without their work ever being committed. So once a transaction
+// that holds the work of messages that a StreamConsumer delivered ends without committing, as when
+// it aborts or times out, close the StreamConsumer and subscribe again before acknowledging
+// anything else.
+//
+// In the example, q is a QueueConsumer[string] of the input topic, p a Producer[string] of the
+// output topic, and transform stands for the application's own function:
+//
+//	m, err := q.Receive(ctx)
+//	if err != nil {
+//		return err
+//	}
+//	v, err := m.Value()
+//	if err != nil {
+//		return err
+//	}
+//	txn, err := client.NewTransaction(ctx, time.Minute)
+//	if err != nil {
+//		q.Nack(m.ID()) // process m again later
+//		return err
+//	}
+//	_, err = p.Send(ctx, &pulsarv5.ProducerMessage[string]{Key: m.Key(), Value: transform(v), Transaction: txn})
+//	if err == nil {
+//		err = q.AckWithTxn(ctx, m.ID(), txn)
+//	}
+//	if err == nil {
+//		err = txn.Commit(ctx)
+//	}
+//	if err != nil {
+//		// Abort, so that none of the work takes effect, and process m again later. The abort
+//		// redelivers m only if AckWithTxn recorded it, so nack m as well.
+//		_ = txn.Abort(ctx)
+//		q.Nack(m.ID())
+//		return err
+//	}
+//
 // # Errors
 //
 // The errors of the package have a category, which errors.Is matches against the Err* sentinels,

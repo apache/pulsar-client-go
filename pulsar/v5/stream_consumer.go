@@ -80,16 +80,21 @@ type StreamConsumerOptions struct {
 	Decryption *MessageDecryptionInfo
 }
 
-// streamReceiver is the consumer of one segment of a stream consumer. pulsar.Consumer implements
+// streamReceiver is the consumer of one segment of a stream consumer. v4SegmentConsumer implements
 // it.
 type streamReceiver interface {
 	Receive(ctx context.Context) (pulsar.Message, error)
 	AckID(pulsar.MessageID) error
 	AckIDCumulative(pulsar.MessageID) error
+	// AckIDWithTxn acknowledges the message in txn, and waits for the broker's answer.
+	AckIDWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error
+	// AckIDCumulativeWithTxn acknowledges every message up to id in txn, and waits for the broker's
+	// answer.
+	AckIDCumulativeWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error
 	Close()
 }
 
-var _ streamReceiver = pulsar.Consumer(nil)
+var _ streamReceiver = v4SegmentConsumer{}
 
 // streamSession is the controller session of a stream consumer. *assignmentSession implements it.
 type streamSession interface{ close() }
@@ -140,6 +145,11 @@ type StreamConsumer[T any] struct {
 	attaches uint64      // the number of subscribes started, which numbers the incarnations; guarded by mu
 	enqueued uint64      // the number of messages put into the queue, which numbers them; guarded by mu
 	applied  *assignment // the assignment of the last round; guarded by mu
+	// released are the incarnations that put messages into the queue and whose drain completed: every
+	// message that they put was acknowledged before their consumers closed. An acknowledgment in a
+	// transaction skips their positions. It holds one entry per such drain for the life of the
+	// consumer. Guarded by mu.
+	released map[uint64]struct{}
 
 	closeOnce sync.Once
 }
@@ -177,8 +187,15 @@ type streamSegment struct {
 	// acked is the last position acknowledged cumulatively on a segment that the consumer owns
 	// alone, nil if none since delivery from the segment last went backwards.
 	acked pulsar.MessageID
-	// inflightAcks is the number of AckCumulative calls whose v4 acknowledgments for the segment
-	// have not returned yet.
+	// txnAcked is the last position acknowledged cumulatively in a transaction on a segment that the
+	// consumer owns alone, nil if none since delivery from the segment last went backwards. It is
+	// kept apart from acked, so that a plain acknowledgment of the position is still sent, which
+	// takes effect if the transaction aborts.
+	txnAcked pulsar.MessageID
+	// txnAckedBy is the transaction of the acknowledgment that set txnAcked, nil when txnAcked is.
+	txnAckedBy pulsar.Transaction
+	// inflightAcks is the number of AckCumulative and AckCumulativeWithTxn calls whose v4
+	// acknowledgments for the segment have not returned yet.
 	inflightAcks int
 }
 
@@ -198,13 +215,20 @@ type unackedMessage struct {
 	sequence uint64           // the sequence of its last delivery, as in MessageID
 }
 
-// streamAck is what one AckCumulative call sends to the consumer of a segment.
+// streamAck is what one AckCumulative or AckCumulativeWithTxn call sends to the consumer of a
+// segment.
 type streamAck struct {
 	sc   *streamSegment
 	recv streamReceiver
 	upTo pulsar.MessageID   // on a segment owned alone, the position to acknowledge cumulatively
-	ids  []pulsar.MessageID // on a shared segment, the ids to acknowledge one by one
+	msgs []unackedMessage   // on a shared segment, the messages to acknowledge one by one, in order
+	txn  pulsar.Transaction // the transaction of the acknowledgments, nil for plain ones
 	err  error              // the first failure of the v4 acknowledgments
+	// failed are the messages of msgs whose acknowledgment in txn failed.
+	failed []unackedMessage
+	// prevTxnAcked and prevTxnAckedBy are, for upTo in txn, the mark of sc before upTo replaced it.
+	prevTxnAcked   pulsar.MessageID
+	prevTxnAckedBy pulsar.Transaction
 }
 
 // SubscribeStream subscribes a stream consumer to o.Topic and creates the topic if it does not
@@ -279,6 +303,7 @@ func newStreamConsumer[T any](c *Client, s *Schema[T], o StreamConsumerOptions,
 		drainWarnInterval: defaultDrainWarnInterval,
 		segs:              make(map[int64]*streamSegment),
 		draining:          make(map[int64]*streamSegment),
+		released:          make(map[uint64]struct{}),
 	}
 	if consumer.subscribe == nil {
 		consumer.subscribe = consumer.subscribeSegment
@@ -390,7 +415,7 @@ func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[
 	if sc.delivered != nil && compareV4(id, sc.delivered) <= 0 {
 		// Delivery went backwards, as when the broker redelivers the messages of the segment: an
 		// acknowledgment issued before may not have taken effect, so none is skipped any more.
-		sc.acked = nil
+		sc.acked, sc.txnAcked, sc.txnAckedBy = nil, nil, nil
 	}
 	sc.delivered = id
 	s.enqueued++
@@ -453,7 +478,7 @@ func (s *StreamConsumer[T]) subscribeSegment(seg assignedSegment) (streamReceive
 	if !ok {
 		return nil, newError(CategoryUnknown, fmt.Sprintf("unexpected segment consumer type %T", v), nil)
 	}
-	return consumer, nil
+	return v4SegmentConsumer{consumer}, nil
 }
 
 // streamSegmentOptions returns the v4 options of the consumer of seg, derived from the user's
@@ -557,6 +582,77 @@ func (s *StreamConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T],
 // once the consumer is closed, and otherwise with the first failure to acknowledge on a segment,
 // after trying every segment.
 func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) error {
+	return s.ackCumulative(ctx, id, nil)
+}
+
+// AckCumulativeWithTxn acknowledges the message with id and the messages received before it in
+// txn, as AckCumulative does, but waits for the broker to record the acknowledgments as part of the
+// transaction, and has them take effect when txn commits. On a segment that the consumer owns
+// alone, it acknowledges cumulatively in txn; on a segment that it shares, it acknowledges in txn,
+// one by one, the messages that AckCumulative would acknowledge. The acknowledgments are not
+// grouped.
+//
+// An acknowledgment in a transaction is recorded apart from the plain ones: a later AckCumulative
+// of the same position on a segment owned alone is still sent, and acknowledges the messages if
+// txn aborts. On a segment owned alone, AckCumulativeWithTxn skips a position at or below the last
+// one that it acknowledged, if it did so in txn, or in a transaction that has committed since, as
+// the broker has the position already. After that transaction ended without committing, as when it
+// aborted or timed out, the position is acknowledged again in txn, also below the last one. While
+// that transaction is still open or committing, the acknowledgment in txn is sent too, and fails
+// with the broker's answer, such as ErrTransactionConflict. The acknowledgments in a transaction
+// count as plain ones for the release of a segment that the controller moves to other consumers
+// (see StreamConsumer), whether txn commits or not.
+//
+// AckCumulativeWithTxn returns nil once the broker has recorded in txn every acknowledgment that it
+// sent. It skips, as AckCumulative does, the positions whose messages cannot be redelivered: those
+// of a segment that the consumer released once its drain completed, which required every message
+// that it delivered to be acknowledged. It also skips the positions of an id restored by
+// ParseMessageID, or received from another consumer, on a segment that the consumer does not hold,
+// since it cannot tell whether it delivered them. Any other position that it cannot acknowledge
+// fails the call, so that the application aborts txn, since its messages will be redelivered: a
+// position delivered by a consumer of a segment that was lost, or of a segment whose consumer is
+// lost or still being subscribed, fails it with ErrNotConnected before anything is sent. An
+// acknowledgment that fails fails it, after every segment has been tried, with the broker's error,
+// such as ErrTransactionConflict, or with ErrNotConnected when the consumer of the segment was lost
+// meanwhile. Such an acknowledgment does not count as made: a later AckCumulativeWithTxn that covers
+// its messages sends it again. On a shared segment, the messages stay unacknowledged, since they
+// entered no transaction.
+//
+// If txn aborts, the broker redelivers the messages acknowledged in txn on a shared segment. On a
+// segment owned alone, the messages acknowledged cumulatively in txn are not redelivered until the
+// consumer of the segment reconnects, and neither are the messages whose acknowledgment failed or
+// was never made, since the consumer redelivers nothing on its own. A later cumulative
+// acknowledgment, plain or in another transaction, would cover them: they would be acknowledged
+// without their work ever being committed. So once a transaction that holds the work of messages
+// that the consumer delivered ends without committing, as when it aborts or times out, close the
+// StreamConsumer and subscribe again before acknowledging anything else.
+//
+// The arguments are checked first: a nil txn, a Transaction that Client.NewTransaction did not
+// make, or the zero id fails with ErrInvalidConfiguration. Then an ended ctx fails with ctx's
+// error, a txn that is not open with ErrTransactionConflict, and a closed consumer with
+// ErrAlreadyClosed. ctx is checked only before the acknowledgments are sent: AckCumulativeWithTxn
+// then waits for the broker whatever ctx does, for up to about twice the client's operation timeout
+// for each acknowledgment, which bounds both adding the subscription to txn and the broker's
+// answer. It sends the acknowledgments one after the other: one for each segment owned alone, and
+// one for each message on a shared segment.
+func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
+	if err := checkTransaction(txn); err != nil {
+		return err
+	}
+	if id.v4ID() == nil {
+		return newError(CategoryInvalidConfiguration, "the message id must not be the zero MessageID", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := txn.checkOpen(); err != nil {
+		return err
+	}
+	return s.ackCumulative(ctx, id, txn.v4)
+}
+
+// ackCumulative is AckCumulative, whose acknowledgments are in txn unless txn is nil.
+func (s *StreamConsumer[T]) ackCumulative(ctx context.Context, id MessageID, txn pulsar.Transaction) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -569,17 +665,34 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 		s.mu.Unlock()
 		return errStreamConsumerClosed
 	}
+	// The numbers of an id of another consumer mean nothing here: it acknowledges as a restored one
+	// does.
+	own := id.consumer == s.uid
+	var sequence uint64
+	if own {
+		sequence = id.sequence
+	}
+	// Every target is found before anything is recorded, so that an acknowledgment in a
+	// transaction that cannot skip a position fails without having acknowledged anything.
+	targets := make(map[int64]*streamSegment, len(positions))
+	for seg := range positions {
+		var incarnation uint64
+		var known bool
+		if own {
+			incarnation, known = id.incarnations[seg]
+		}
+		sc := s.ackTargetLocked(seg, incarnation, known)
+		if sc == nil && txn != nil {
+			if err := s.unskippableLocked(seg, incarnation, known); err != nil {
+				s.mu.Unlock()
+				return err
+			}
+		}
+		targets[seg] = sc
+	}
 	acks := make([]streamAck, 0, len(positions))
 	for seg, pos := range positions {
-		// The numbers of an id of another consumer mean nothing here: it acknowledges as a
-		// restored one does.
-		var incarnation, sequence uint64
-		var known bool
-		if id.consumer == s.uid {
-			incarnation, known = id.incarnations[seg]
-			sequence = id.sequence
-		}
-		if a, ok := s.ackLocked(s.ackTargetLocked(seg, incarnation, known), pos, sequence); ok {
+		if a, ok := s.ackLocked(targets[seg], pos, sequence, txn); ok {
 			acks = append(acks, a)
 		}
 	}
@@ -595,26 +708,74 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 	var err error
 	for _, a := range acks {
 		a.sc.inflightAcks--
-		// The failure for a segment detached meanwhile is ignored, as an ack for a segment that is
-		// not attached is skipped.
-		if a.err != nil && err == nil && s.holdsLocked(a.sc) {
-			err = fromV4Error(a.err)
+		if a.err != nil {
+			// The failure of a plain acknowledgment for a segment detached meanwhile is ignored, as a
+			// plain acknowledgment for a segment that is not attached is skipped. That of an
+			// acknowledgment in a transaction is not: its messages are redelivered.
+			held := s.holdsLocked(a.sc)
+			if held {
+				a.undoFailedLocked()
+			}
+			if err == nil && (held || a.txn != nil) {
+				err = s.ackFailureLocked(a, held)
+			}
 		}
 		s.checkDrainedLocked(a.sc)
 	}
 	return err
 }
 
-// ackLocked returns what acknowledges the messages of sc up to the position pos, and records them
-// as acknowledged and the acknowledgment as in flight. On a shared segment, sequence, if not 0, is
-// the sequence of the acknowledged message, and the messages acknowledged are those put into the
-// queue up to it; otherwise they are those at or below pos. It reports false if there is nothing
-// to send: sc is nil, or everything up to pos is already acknowledged.
-func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, sequence uint64) (streamAck, bool) {
+// unskippableLocked returns why an acknowledgment in a transaction cannot skip a position of
+// segment id for which ackTargetLocked found no incarnation, or nil if it can. It can when the
+// messages up to the position cannot be redelivered: the incarnation that delivered it was released
+// once its drain completed. It also can, for a position whose incarnation is not known, when the
+// consumer does not hold the segment, since it cannot tell whether it delivered the position, as
+// AckCumulative cannot. Otherwise the messages are redelivered to the next consumer of the segment,
+// and it fails with ErrNotConnected: the incarnation that delivered the position was lost, or the
+// consumer of the segment is lost or still being subscribed.
+func (s *StreamConsumer[T]) unskippableLocked(id int64, incarnation uint64, known bool) error {
+	if known {
+		if _, ok := s.released[incarnation]; ok {
+			return nil
+		}
+		return newError(CategoryNotConnected,
+			fmt.Sprintf("the consumer of segment %d that delivered the acknowledged messages was lost", id), nil)
+	}
+	if s.segs[id] != nil {
+		return newError(CategoryNotConnected, fmt.Sprintf("segment %d has no working consumer", id), nil)
+	}
+	return nil
+}
+
+// ackFailureLocked returns the error of the failed acknowledgments of a. held reports whether the
+// consumer still holds a.sc; if not, the acknowledgments were in a transaction, and the consumer of
+// a.sc was lost, or the StreamConsumer closed, while they were in flight.
+func (s *StreamConsumer[T]) ackFailureLocked(a streamAck, held bool) error {
+	switch {
+	case held:
+		return fromV4Error(a.err)
+	case s.closed:
+		return newError(CategoryAlreadyClosed, "the consumer closed during the acknowledgment", a.err)
+	default:
+		return newError(CategoryNotConnected,
+			fmt.Sprintf("the consumer of segment %d was lost during the acknowledgment", a.sc.seg.id), a.err)
+	}
+}
+
+// ackLocked returns what acknowledges the messages of sc up to the position pos, in txn unless txn
+// is nil, and records them as acknowledged and the acknowledgment as in flight. On a shared segment,
+// sequence, if not 0, is the sequence of the acknowledged message, and the messages acknowledged
+// are those put into the queue up to it; otherwise they are those at or below pos. On a segment
+// owned alone, the position is recorded in sc.acked for a plain acknowledgment, and in sc.txnAcked
+// for one in a transaction, which skips the positions at or below sc.txnAcked only if txn, or a
+// transaction that has committed, acknowledged them. It reports false if there is nothing to send:
+// sc is nil, or everything up to pos is already acknowledged.
+func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, sequence uint64,
+	txn pulsar.Transaction) (streamAck, bool) {
 	if sc == nil || pos == nil {
 		return streamAck{}, false
 	}
-	a := streamAck{sc: sc, recv: sc.recv}
+	a := streamAck{sc: sc, recv: sc.recv, txn: txn}
 	if sc.seg.shared() {
 		// Redeliveries arrive out of order, so positions do not tell what was received before the
 		// acknowledged message: its sequence does.
@@ -629,10 +790,19 @@ func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, s
 			return streamAck{}, false
 		}
 		slices.SortFunc(acked, func(x, y unackedMessage) int { return cmp.Compare(x.sequence, y.sequence) })
-		a.ids = make([]pulsar.MessageID, len(acked))
-		for i, m := range acked {
-			a.ids[i] = m.id
+		a.msgs = acked
+	} else if txn != nil {
+		// A position at or below the mark is skipped only if the transaction that set the mark is txn,
+		// or has committed: the broker has the position. After one that ended without committing, the
+		// acknowledgment is sent again; in one still in progress, the broker answers it. A nil
+		// txnAcked sorts before every position, so txnAckedBy is set where it is read. GetState only
+		// loads the state of the v4 transaction.
+		if compareV4(pos, sc.txnAcked) <= 0 &&
+			(sc.txnAckedBy == txn || sc.txnAckedBy.GetState() == pulsar.TxnCommitted) {
+			return streamAck{}, false
 		}
+		a.prevTxnAcked, a.prevTxnAckedBy = sc.txnAcked, sc.txnAckedBy
+		sc.txnAcked, sc.txnAckedBy, a.upTo = pos, txn, pos
 	} else {
 		if compareV4(pos, sc.acked) <= 0 { // a nil acked sorts before every position
 			return streamAck{}, false
@@ -643,16 +813,56 @@ func (s *StreamConsumer[T]) ackLocked(sc *streamSegment, pos pulsar.MessageID, s
 	return a, true
 }
 
-// send issues the v4 acknowledgments of a, and records the first failure in a.err. It is called
-// without the StreamConsumer's lock.
+// send issues the v4 acknowledgments of a, in a.txn unless it is nil, and records the first failure
+// in a.err. It is called without the StreamConsumer's lock.
 func (a *streamAck) send() {
 	if a.upTo != nil {
-		a.err = a.recv.AckIDCumulative(batchIndexAckID(segmentAckID(a.upTo)))
+		id := batchIndexAckID(segmentAckID(a.upTo))
+		if a.txn != nil {
+			a.err = a.recv.AckIDCumulativeWithTxn(id, a.txn)
+		} else {
+			a.err = a.recv.AckIDCumulative(id)
+		}
 		return
 	}
-	for _, id := range a.ids {
-		if err := a.recv.AckID(batchIndexAckID(segmentAckID(id))); err != nil && a.err == nil {
+	for _, m := range a.msgs {
+		id := batchIndexAckID(segmentAckID(m.id))
+		var err error
+		if a.txn != nil {
+			if err = a.recv.AckIDWithTxn(id, a.txn); err != nil {
+				a.failed = append(a.failed, m)
+			}
+		} else {
+			err = a.recv.AckID(id)
+		}
+		if err != nil && a.err == nil {
 			a.err = err
+		}
+	}
+}
+
+// undoFailedLocked undoes what ackLocked recorded for the acknowledgments in a transaction that
+// failed, so that a later AckCumulativeWithTxn sends them again; a failed plain acknowledgment
+// stays recorded. On a segment owned alone, the mark of a.sc goes back to what it was, unless
+// another call has moved it meanwhile. On a shared segment, the messages whose acknowledgment
+// failed go back among the unacknowledged messages of a.sc: they entered no transaction, so the
+// broker would not redeliver them when it aborts. A message that the broker has delivered again
+// meanwhile keeps the entry of its latest delivery. The caller holds the StreamConsumer's mu, and
+// a.sc is still attached or draining.
+func (a *streamAck) undoFailedLocked() {
+	if a.txn == nil {
+		return
+	}
+	if a.upTo != nil {
+		if a.sc.txnAckedBy == a.txn && compareV4(a.sc.txnAcked, a.upTo) == 0 {
+			a.sc.txnAcked, a.sc.txnAckedBy = a.prevTxnAcked, a.prevTxnAckedBy
+		}
+		return
+	}
+	for _, m := range a.failed {
+		key := positionOf(m.id)
+		if _, ok := a.sc.unacked[key]; !ok {
+			a.sc.unacked[key] = m
 		}
 	}
 }

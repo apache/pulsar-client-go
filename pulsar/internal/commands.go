@@ -240,6 +240,10 @@ func baseCommand(cmdType pb.BaseCommand_Type, msg proto.Message) *pb.BaseCommand
 		cmd.ScalableTopicLookup = msg.(*pb.CommandScalableTopicLookup)
 	case pb.BaseCommand_SCALABLE_TOPIC_CLOSE:
 		cmd.ScalableTopicClose = msg.(*pb.CommandScalableTopicClose)
+	case pb.BaseCommand_WATCH_TC_ASSIGNMENTS:
+		cmd.WatchTcAssignments = msg.(*pb.CommandWatchTcAssignments)
+	case pb.BaseCommand_WATCH_TC_ASSIGNMENTS_CLOSE:
+		cmd.WatchTcAssignmentsClose = msg.(*pb.CommandWatchTcAssignmentsClose)
 
 	default:
 		panic(fmt.Sprintf("Missing command type: %v", cmdType))

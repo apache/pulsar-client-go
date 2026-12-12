@@ -38,7 +38,7 @@ type transaction struct {
 	mu                       sync.Mutex
 	txnID                    TxnID
 	state                    atomic.Int32
-	tcClient                 *transactionCoordinatorClient
+	tcClient                 txnCoordinator
 	registerPartitions       map[string]bool
 	registerAckSubscriptions map[subscription]bool
 	// opsFlow It has two effects:
@@ -58,17 +58,36 @@ type transaction struct {
 	opsFlow   chan bool
 	opsCount  atomic.Int32
 	opTimeout time.Duration
-	log       log.Logger
+	// opFailed records that a send or an acknowledgment of the transaction failed: the transaction
+	// can then be aborted, but not committed.
+	opFailed atomic.Bool
+	// endRejected records that the coordinator answered a commit or an abort of the transaction with
+	// TransactionNotFound or InvalidStatus: the transaction can then be neither committed nor aborted.
+	endRejected atomic.Bool
+	log         log.Logger
+}
+
+// txnCoordinator is what a transaction needs of its coordinator.
+type txnCoordinator interface {
+	addPublishPartitionToTxn(id *TxnID, partitions []string) error
+	addSubscriptionToTxn(id *TxnID, topic string, subscription string) error
+	endTxn(ctx context.Context, id *TxnID, action pb.TxnAction) error
 }
 
 func newTransaction(id TxnID, tcClient *transactionCoordinatorClient, timeout time.Duration) *transaction {
+	return newTransactionWith(id, tcClient, tcClient.client.operationTimeout, tcClient.log, timeout)
+}
+
+// newTransactionWith makes a transaction that runs on tc.
+func newTransactionWith(id TxnID, tc txnCoordinator, opTimeout time.Duration, logger log.Logger,
+	timeout time.Duration) *transaction {
 	transaction := &transaction{
 		txnID:                    id,
 		registerPartitions:       make(map[string]bool),
 		registerAckSubscriptions: make(map[subscription]bool),
 		opsFlow:                  make(chan bool, 1),
-		opTimeout:                tcClient.client.operationTimeout,
-		tcClient:                 tcClient,
+		opTimeout:                opTimeout,
+		tcClient:                 tc,
 	}
 	transaction.state.Store(int32(TxnOpen))
 	// This means there are not pending requests with this transaction. The transaction can be committed or aborted.
@@ -78,7 +97,7 @@ func newTransaction(id TxnID, tcClient *transactionCoordinatorClient, timeout ti
 		<-time.After(timeout)
 		transaction.state.CompareAndSwap(int32(TxnOpen), int32(TxnTimeout))
 	}()
-	transaction.log = tcClient.log.SubLogger(log.Fields{})
+	transaction.log = logger.SubLogger(log.Fields{})
 	return transaction
 }
 
@@ -86,6 +105,9 @@ func (txn *transaction) GetState() TxnState {
 	return TxnState(txn.state.Load())
 }
 
+// Commit commits the transaction once its operations have completed. If one of them failed, before
+// or while Commit waits, Commit fails with InvalidStatus without asking the coordinator, and leaves
+// the transaction in TxnError, which Abort ends.
 func (txn *transaction) Commit(ctx context.Context) error {
 	if !(txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnCommitting))) {
 		txnState := txn.state.Load()
@@ -96,19 +118,26 @@ func (txn *transaction) Commit(ctx context.Context) error {
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.state.Store(int32(TxnOpen))
+		txn.restore(TxnCommitting, TxnOpen)
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
-		txn.state.Store(int32(TxnTimeout))
+		txn.state.CompareAndSwap(int32(TxnCommitting), int32(TxnTimeout))
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
+	if txn.opFailed.Load() {
+		// Committing would leave out what the failed operation did.
+		txn.state.Store(int32(TxnError))
+		txn.opsFlow <- true
+		return newError(InvalidStatus, "A send or an acknowledgment of the transaction failed: abort it")
+	}
 	// Send commit transaction command to transaction coordinator
-	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_COMMIT)
+	err := txn.tcClient.endTxn(ctx, &txn.txnID, pb.TxnAction_COMMIT)
 	if err == nil {
 		txn.state.Store(int32(TxnCommitted))
 	} else {
 		var e *Error
 		if errors.As(err, &e) && (e.Result() == TransactionNoFoundError || e.Result() == InvalidStatus) {
+			txn.endRejected.Store(true)
 			txn.state.Store(int32(TxnError))
 			return err
 		}
@@ -117,35 +146,72 @@ func (txn *transaction) Commit(ctx context.Context) error {
 	return err
 }
 
+// Abort aborts the transaction. It also aborts a transaction in TxnError whose send or
+// acknowledgment failed, which Commit refuses: the coordinator then ends it at once rather than when
+// it times out. It refuses at once a transaction in TxnError that the coordinator refused to end. If
+// ctx ends, or opTimeout passes, before the registered operations complete, Abort fails and the state
+// goes back to what it was, except that an open transaction becomes TxnTimeout when opTimeout
+// passes, as with Commit.
 func (txn *transaction) Abort(ctx context.Context) error {
-	if !(txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnAborting))) {
-		txnState := txn.state.Load()
-		return newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txnState)))
+	from := TxnOpen
+	if !txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnAborting)) {
+		from = TxnError
+		if !txn.state.CompareAndSwap(int32(TxnError), int32(TxnAborting)) {
+			return abortRefusal(TxnState(txn.state.Load()))
+		}
+		// The flags are read once Abort holds the transaction, which no other Commit or Abort can
+		// end meanwhile.
+		if !txn.opFailed.Load() || txn.endRejected.Load() {
+			txn.state.CompareAndSwap(int32(TxnAborting), int32(TxnError))
+			return abortRefusal(TxnError)
+		}
 	}
 
 	// Wait for all operations to complete
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.state.Store(int32(TxnOpen))
+		txn.restore(TxnAborting, from)
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
-		txn.state.Store(int32(TxnTimeout))
+		if from == TxnOpen {
+			txn.state.CompareAndSwap(int32(TxnAborting), int32(TxnTimeout))
+		} else {
+			txn.restore(TxnAborting, from)
+		}
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
 	// Send abort transaction command to transaction coordinator
-	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_ABORT)
+	err := txn.tcClient.endTxn(ctx, &txn.txnID, pb.TxnAction_ABORT)
 	if err == nil {
 		txn.state.Store(int32(TxnAborted))
 	} else {
 		var e *Error
 		if errors.As(err, &e) && (e.Result() == TransactionNoFoundError || e.Result() == InvalidStatus) {
+			txn.endRejected.Store(true)
 			txn.state.Store(int32(TxnError))
 			return err
 		}
 		txn.opsFlow <- true
 	}
 	return err
+}
+
+// restore puts the state of a Commit or an Abort that did not end the transaction back from during
+// to from, the state it came from. A transaction that came from TxnOpen goes to TxnError instead if
+// one of its operations failed meanwhile, which endSendOrAckOp could not record while the state
+// was during.
+func (txn *transaction) restore(during, from TxnState) {
+	if txn.state.CompareAndSwap(int32(during), int32(from)) && from == TxnOpen && txn.opFailed.Load() {
+		txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnError))
+	}
+}
+
+// abortRefusal returns the error of an Abort that a transaction in state refuses.
+func abortRefusal(state TxnState) error {
+	return newError(InvalidStatus, fmt.Sprintf(
+		"Expected transaction state: TxnOpen, or TxnError after a failed send or acknowledgment, actual: %s",
+		state))
 }
 
 func (txn *transaction) registerSendOrAckOp() error {
@@ -164,9 +230,12 @@ func (txn *transaction) registerSendOrAckOp() error {
 	return nil
 }
 
+// endSendOrAckOp ends an operation that registerSendOrAckOp registered. An operation that failed
+// moves an open transaction to TxnError; a Commit or an Abort in progress finds it recorded.
 func (txn *transaction) endSendOrAckOp(err error) {
 	if err != nil {
-		txn.state.Store(int32(TxnError))
+		txn.opFailed.Store(true)
+		txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnError))
 	}
 	if txn.opsCount.Add(-1) == 0 {
 		// This means there are no pending send/ack requests
@@ -178,17 +247,13 @@ func (txn *transaction) registerProducerTopic(topic string) error {
 	if err := txn.verifyOpen(); err != nil {
 		return err
 	}
-	_, ok := txn.registerPartitions[topic]
-	if !ok {
-		txn.mu.Lock()
-		defer txn.mu.Unlock()
-		if _, ok = txn.registerPartitions[topic]; !ok {
-			err := txn.tcClient.addPublishPartitionToTxn(&txn.txnID, []string{topic})
-			if err != nil {
-				return err
-			}
-			txn.registerPartitions[topic] = true
+	txn.mu.Lock()
+	defer txn.mu.Unlock()
+	if !txn.registerPartitions[topic] {
+		if err := txn.tcClient.addPublishPartitionToTxn(&txn.txnID, []string{topic}); err != nil {
+			return err
 		}
+		txn.registerPartitions[topic] = true
 	}
 	return nil
 }
@@ -201,17 +266,13 @@ func (txn *transaction) registerAckTopic(topic string, subName string) error {
 		topic:        topic,
 		subscription: subName,
 	}
-	_, ok := txn.registerAckSubscriptions[sub]
-	if !ok {
-		txn.mu.Lock()
-		defer txn.mu.Unlock()
-		if _, ok = txn.registerAckSubscriptions[sub]; !ok {
-			err := txn.tcClient.addSubscriptionToTxn(&txn.txnID, topic, subName)
-			if err != nil {
-				return err
-			}
-			txn.registerAckSubscriptions[sub] = true
+	txn.mu.Lock()
+	defer txn.mu.Unlock()
+	if !txn.registerAckSubscriptions[sub] {
+		if err := txn.tcClient.addSubscriptionToTxn(&txn.txnID, topic, subName); err != nil {
+			return err
 		}
+		txn.registerAckSubscriptions[sub] = true
 	}
 	return nil
 }

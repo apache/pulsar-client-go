@@ -1712,6 +1712,14 @@ func (p *partitionProducer) updateMetaData(sr *sendRequest) {
 
 	sr.mm = p.genMetadata(sr.msg, int(sr.uncompressedSize), deliverAt)
 
+	// The broker reads the transaction id from the metadata to hide the messages of an aborted
+	// transaction. Set it before the chunks are sized, as every chunk carries it.
+	if sr.transaction != nil {
+		txnID := sr.transaction.GetTxnID()
+		sr.mm.TxnidMostBits = proto.Uint64(txnID.MostSigBits)
+		sr.mm.TxnidLeastBits = proto.Uint64(txnID.LeastSigBits)
+	}
+
 	sr.sendAsBatch = !p.options.DisableBatching &&
 		sr.msg.ReplicationClusters == nil &&
 		deliverAt.UnixNano() < 0

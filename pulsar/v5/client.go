@@ -127,10 +127,17 @@ type child interface{ closeByClient() }
 type Client struct {
 	v4        pulsar.Client
 	internals *v5bridge.ClientInternals
+	// listenerName is ClientOptions.ListenerName.
+	listenerName string
+	// txnDepsFn builds the dependencies of the transaction coordinator; nil means txnDepsFrom. It
+	// is a seam for the tests.
+	txnDepsFn func() txnDeps
 
 	mu       sync.Mutex
 	closed   bool
 	children map[child]struct{}
+	// txn is the transaction coordinator, made by the first NewTransaction.
+	txn *txnCoordinator
 }
 
 // NewClient creates a client. It does not connect eagerly.
@@ -147,7 +154,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		v4.Close()
 		return nil, newError(CategoryUnknown, "cannot access client internals", nil)
 	}
-	return &Client{v4: v4, internals: internals, children: make(map[child]struct{})}, nil
+	return &Client{
+		v4: v4, internals: internals, listenerName: opts.ListenerName, children: make(map[child]struct{}),
+	}, nil
 }
 
 func validServiceURL(s string) bool {
@@ -206,6 +215,7 @@ func (c *Client) Close() error {
 		children = append(children, ch)
 	}
 	c.children = nil
+	txn := c.txn // kept: coordinator() refuses once closed is set
 	c.mu.Unlock()
 
 	// Each close can take up to two operation timeouts (see Producer.Close).
@@ -218,6 +228,9 @@ func (c *Client) Close() error {
 		}()
 	}
 	wg.Wait()
+	if txn != nil {
+		txn.close()
+	}
 	c.v4.Close()
 	return nil
 }
@@ -236,4 +249,37 @@ func (c *Client) removeChild(ch child) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.children, ch)
+}
+
+// coordinator returns the transaction coordinator, made on first use. A coordinator whose watch
+// has failed for good is closed and replaced. It fails with ErrAlreadyClosed once the client is
+// closed.
+//
+// The coordinator is made under mu, so that Close either finds it or refuses the request:
+// newTxnCoordinator only allocates and starts goroutines, and calls neither the pool nor the RPC
+// client synchronously. The failed one is closed outside mu, as it waits for its goroutines.
+func (c *Client) coordinator() (*txnCoordinator, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
+	}
+	old := c.txn
+	if old != nil && old.failure() == nil {
+		c.mu.Unlock()
+		return old, nil
+	}
+	var deps txnDeps
+	if c.txnDepsFn != nil {
+		deps = c.txnDepsFn()
+	} else {
+		deps = txnDepsFrom(c)
+	}
+	c.txn = newTxnCoordinator(deps)
+	fresh := c.txn
+	c.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	return fresh, nil
 }

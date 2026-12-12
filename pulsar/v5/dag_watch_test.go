@@ -45,8 +45,9 @@ const (
 type fakeLookup struct {
 	internal.LookupService // only Lookup is implemented
 
-	mu     sync.Mutex
-	topics []string
+	mu        sync.Mutex
+	topics    []string
+	addrCalls []brokerAddrCall
 }
 
 func (f *fakeLookup) Lookup(topic string) (*internal.LookupResult, error) {
@@ -57,18 +58,56 @@ func (f *fakeLookup) Lookup(topic string) (*internal.LookupResult, error) {
 	return &internal.LookupResult{LogicalAddr: addr, PhysicalAddr: addr}, nil
 }
 
+// GetBrokerAddress records the call and, as a proxied lookup does, maps to the service host.
+func (f *fakeLookup) GetBrokerAddress(brokerServiceURL string, proxy bool) (*internal.LookupResult, error) {
+	f.mu.Lock()
+	f.addrCalls = append(f.addrCalls, brokerAddrCall{url: brokerServiceURL, proxy: proxy})
+	f.mu.Unlock()
+	logical, err := url.Parse(brokerServiceURL)
+	if err != nil {
+		return nil, err
+	}
+	physical := logical
+	if proxy {
+		physical = &url.URL{Scheme: "pulsar", Host: "service:6650"}
+	}
+	return &internal.LookupResult{LogicalAddr: logical, PhysicalAddr: physical}, nil
+}
+
+type brokerAddrCall struct {
+	url   string
+	proxy bool
+}
+
+func (f *fakeLookup) brokerAddrCalls() []brokerAddrCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.addrCalls)
+}
+
 func (f *fakeLookup) lookedUp() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.topics)
 }
 
-// fakePool hands out a new fakeConn on every GetConnection call.
+// fakePool hands out a new fakeConn on every GetConnection call, unless reuse is set.
 type fakePool struct {
 	internal.ConnectionPool // only GetConnection and GenerateRoundRobinIndex are implemented
 
 	scalable bool // whether new connections support scalable topics
 	proxied  bool // whether new connections run through a proxy
+	// features, when set, overrides scalable for each GetConnection call, and says whether the
+	// new connection supports TC metadata discovery.
+	features func(logical, physical *url.URL) (scalable, tcDiscovery bool)
+	// topicWatchers, when set, says whether the new connection of each GetConnection call
+	// supports topic-list watchers.
+	topicWatchers func(logical, physical *url.URL) bool
+	// dialErr, when set, fails every GetConnection call.
+	dialErr error
+	// reuse makes GetConnection hand out the open connection of an earlier call for the same
+	// addresses, as the v4 pool does, instead of a new one.
+	reuse bool
 
 	mu    sync.Mutex
 	conns []*fakeConn
@@ -76,16 +115,35 @@ type fakePool struct {
 }
 
 func (p *fakePool) GetConnection(logical, physical *url.URL, _ int32) (internal.Connection, error) {
+	if p.dialErr != nil {
+		return nil, p.dialErr
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	addrs := [2]string{logical.String(), physical.String()}
+	if p.reuse {
+		for i, c := range p.conns {
+			if p.addrs[i] == addrs && !c.isClosed() {
+				p.conns = append(p.conns, c)
+				p.addrs = append(p.addrs, addrs)
+				return c, nil
+			}
+		}
+	}
 	c := &fakeConn{
 		scalable: p.scalable,
 		proxied:  p.proxied,
 		sessions: make(map[uint64]internal.ScalableSessionHandler),
 		handlers: make(map[uint64]internal.ScalableSessionHandler),
 	}
+	if p.features != nil {
+		c.scalable, c.tcDiscovery = p.features(logical, physical)
+	}
+	if p.topicWatchers != nil {
+		c.topicWatchers = p.topicWatchers(logical, physical)
+	}
 	p.conns = append(p.conns, c)
-	p.addrs = append(p.addrs, [2]string{logical.String(), physical.String()})
+	p.addrs = append(p.addrs, addrs)
 	return c, nil
 }
 
@@ -122,11 +180,14 @@ type sentCommand struct {
 // fakeConn is an internal.Connection that records its scalable-session registrations and the
 // commands fakeRPC sends on it.
 type fakeConn struct {
-	scalable bool
-	proxied  bool
+	scalable      bool
+	tcDiscovery   bool
+	topicWatchers bool
+	proxied       bool
 
 	mu           sync.Mutex
 	closed       bool
+	closeCh      chan struct{}                              // closed by Close, made by WaitForClose
 	sessions     map[uint64]internal.ScalableSessionHandler // registered now
 	handlers     map[uint64]internal.ScalableSessionHandler // ever registered
 	unregistered []uint64
@@ -142,7 +203,7 @@ func (c *fakeConn) RegisterScalableSession(kind internal.ScalableSessionKind, id
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case kind != internal.ScalableSessionDagWatch:
+	case kind != internal.ScalableSessionDagWatch && kind != internal.ScalableSessionTcWatch:
 		return errors.New("unexpected session kind")
 	case c.closed:
 		return errors.New("connection closed")
@@ -161,9 +222,13 @@ func (c *fakeConn) UnregisterScalableSession(_ internal.ScalableSessionKind, id 
 	c.unregistered = append(c.unregistered, id)
 }
 
-// Close drops the registered sessions and notifies them, as internal.connection does.
+// Close drops the registered sessions and notifies them, and ends WaitForClose, as
+// internal.connection does.
 func (c *fakeConn) Close() {
 	c.mu.Lock()
+	if !c.closed && c.closeCh != nil {
+		close(c.closeCh)
+	}
 	c.closed = true
 	sessions := c.sessions
 	c.sessions = make(map[uint64]internal.ScalableSessionHandler)
@@ -181,6 +246,12 @@ func (c *fakeConn) record(cmdType pb.BaseCommand_Type, msg proto.Message) error 
 	}
 	c.sent = append(c.sent, sentCommand{cmdType: cmdType, msg: msg})
 	return nil
+}
+
+func (c *fakeConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *fakeConn) commandCount() int {
@@ -250,9 +321,22 @@ func (c *fakeConn) AddConsumeHandler(uint64, internal.ConsumerHandler) error   {
 func (c *fakeConn) DeleteConsumeHandler(uint64)                                {}
 func (c *fakeConn) ID() string                                                 { return "fake" }
 func (c *fakeConn) GetMaxMessageSize() int32                                   { return 0 }
-func (c *fakeConn) WaitForClose() <-chan struct{}                              { return nil }
 func (c *fakeConn) IsProxied() bool                                            { return c.proxied }
-func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return false }
+func (c *fakeConn) SupportsTCMetadataDiscovery() bool                          { return c.tcDiscovery }
+func (c *fakeConn) SupportsTopicWatchers() bool                                { return c.topicWatchers }
+
+// WaitForClose returns a channel that Close closes.
+func (c *fakeConn) WaitForClose() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closeCh == nil {
+		c.closeCh = make(chan struct{})
+		if c.closed {
+			close(c.closeCh)
+		}
+	}
+	return c.closeCh
+}
 
 // fakeRPC records the commands sent with RequestOnCnxNoWait on the fakeConn they target, and
 // hands out consumer and request ids from counters, starting at 1.

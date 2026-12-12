@@ -670,3 +670,65 @@ func TestHasNextOrErrOfSegmentReader(t *testing.T) {
 		assert.True(t, pc.hasNext())
 	})
 }
+
+type fakeBridgeTxnCoordinator struct {
+	endErr error
+}
+
+func (f *fakeBridgeTxnCoordinator) AddPublishPartitionToTxn(uint64, uint64, []string) error {
+	return nil
+}
+
+func (f *fakeBridgeTxnCoordinator) AddSubscriptionToTxn(uint64, uint64, string, string) error {
+	return nil
+}
+
+func (f *fakeBridgeTxnCoordinator) EndTxn(context.Context, uint64, uint64, pb.TxnAction) error {
+	return f.endErr
+}
+
+func newBridgeTxn(t *testing.T, endErr error, timeout time.Duration) Transaction {
+	t.Helper()
+	c, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650"})
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	txn, err := v5bridge.NewTransaction(c, &fakeBridgeTxnCoordinator{endErr: endErr}, 7, 8, timeout)
+	require.NoError(t, err)
+	return txn.(Transaction)
+}
+
+func TestBridgeTransactionMapsTxnServerErrors(t *testing.T) {
+	txn := newBridgeTxn(t, &v5bridge.TxnServerError{Code: pb.ServerError_TransactionNotFound}, time.Minute)
+	assert.Equal(t, TxnID{MostSigBits: 7, LeastSigBits: 8}, txn.GetTxnID())
+	err := txn.Commit(context.Background())
+	var e *Error
+	require.True(t, errors.As(err, &e))
+	assert.Equal(t, TransactionNoFoundError, e.Result())
+	assert.Equal(t, TxnError, txn.GetState())
+
+	txn = newBridgeTxn(t, &v5bridge.TxnServerError{Code: pb.ServerError_InvalidTxnStatus}, time.Minute)
+	err = txn.Commit(context.Background())
+	require.True(t, errors.As(err, &e))
+	assert.Equal(t, InvalidStatus, e.Result())
+	assert.Equal(t, TxnError, txn.GetState())
+
+	txn = newBridgeTxn(t, &v5bridge.TxnServerError{Code: pb.ServerError_ServiceNotReady}, time.Minute)
+	err = txn.Commit(context.Background())
+	var se *v5bridge.TxnServerError
+	require.True(t, errors.As(err, &se))
+	assert.Equal(t, TxnCommitting, txn.GetState())
+}
+
+func TestBridgeTransactionTimesOut(t *testing.T) {
+	txn := newBridgeTxn(t, nil, 50*time.Millisecond)
+	assert.Eventually(t, func() bool { return txn.GetState() == TxnTimeout }, time.Second, 10*time.Millisecond)
+}
+
+func TestBridgeAckIDWithTxnRejectsWrongTypes(t *testing.T) {
+	txn := &transaction{}
+	id := &messageID{}
+	assert.Error(t, v5bridge.AckIDWithTxn(nil, id, txn, true))
+	assert.Error(t, v5bridge.AckIDWithTxn(&consumer{}, id, txn, false))
+	assert.Error(t, v5bridge.AckIDWithTxn(&consumer{}, id, "not a txn", true))
+	assert.Error(t, v5bridge.AckIDWithTxn("x", id, txn, true))
+}

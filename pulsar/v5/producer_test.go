@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -512,3 +513,66 @@ func TestStartWatchTimeout(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded, "the caller's deadline applies")
 	assert.NotErrorIs(t, err, ErrTimeout, "the caller's context error passes through")
 }
+
+// TestProducerPassesTransaction covers the transaction of a message reaching the segment producer
+// as the v4 transaction, and a message without one reaching it with none.
+func TestProducerPassesTransaction(t *testing.T) {
+	fs := newFakeSenders()
+	fs.configure = func(f *fakeSender) { f.hold = true }
+	p := newFakeProducer(t, fs, time.Second)
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+
+	for _, m := range []*ProducerMessage[string]{
+		{Value: "in-txn", Transaction: txn},
+		{Value: "plain"},
+	} {
+		go func() { _, _ = p.Send(context.Background(), m) }()
+	}
+	require.Eventually(t, func() bool { return fs.get(1) != nil && fs.get(1).heldCount() == 2 },
+		5*time.Second, time.Millisecond, "the segment producer has both messages")
+
+	got := make(map[string]pulsar.Transaction)
+	f := fs.get(1)
+	f.mu.Lock()
+	for _, h := range f.held {
+		got[string(h.msg.Payload)] = h.msg.Transaction
+	}
+	f.mu.Unlock()
+	assert.Same(t, txn.v4, got["in-txn"])
+	assert.Nil(t, got["plain"])
+	f.completeHeld()
+}
+
+// TestProducerRejectsTransactionNotMadeByClient sends a message whose Transaction Client.NewTransaction
+// did not make: the send fails with ErrInvalidConfiguration instead of going out as a plain message.
+func TestProducerRejectsTransactionNotMadeByClient(t *testing.T) {
+	_, err := toV4Message(StringSchema(), &ProducerMessage[string]{Value: "v", Transaction: new(Transaction)})
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+
+	fs := newFakeSenders()
+	p := newFakeProducer(t, fs, time.Second)
+	_, err = p.Send(testContext(t), &ProducerMessage[string]{Value: "v", Transaction: new(Transaction)})
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+	if f := fs.get(1); f != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		assert.Empty(t, f.sent, "nothing reached the segment producer")
+	}
+}
+
+// fakeV4Transaction stands in for a v4 transaction: the producer and the consumers only pass it
+// on, except that the stream consumer asks for its state, which is TxnOpen until setState changes
+// it.
+type fakeV4Transaction struct {
+	pulsar.Transaction
+	state atomic.Int32 // a pulsar.TxnState, 0 standing for TxnOpen
+}
+
+func (f *fakeV4Transaction) GetState() pulsar.TxnState {
+	if s := pulsar.TxnState(f.state.Load()); s != 0 {
+		return s
+	}
+	return pulsar.TxnOpen
+}
+
+func (f *fakeV4Transaction) setState(s pulsar.TxnState) { f.state.Store(int32(s)) }

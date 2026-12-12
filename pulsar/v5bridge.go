@@ -18,11 +18,39 @@
 package pulsar
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
+
+// bridgeTxnCoordinator adapts a v5bridge.TxnCoordinator to a txnCoordinator. A transaction ends in
+// TxnError on TransactionNotFound and InvalidTxnStatus, which it recognizes as *Error results.
+type bridgeTxnCoordinator struct {
+	v5bridge.TxnCoordinator
+}
+
+func (b bridgeTxnCoordinator) addPublishPartitionToTxn(id *TxnID, partitions []string) error {
+	return b.AddPublishPartitionToTxn(id.MostSigBits, id.LeastSigBits, partitions)
+}
+
+func (b bridgeTxnCoordinator) addSubscriptionToTxn(id *TxnID, topic string, subscription string) error {
+	return b.AddSubscriptionToTxn(id.MostSigBits, id.LeastSigBits, topic, subscription)
+}
+
+func (b bridgeTxnCoordinator) endTxn(ctx context.Context, id *TxnID, action pb.TxnAction) error {
+	err := b.EndTxn(ctx, id.MostSigBits, id.LeastSigBits, action)
+	var se *v5bridge.TxnServerError
+	if errors.As(err, &se) &&
+		(se.Code == pb.ServerError_TransactionNotFound || se.Code == pb.ServerError_InvalidTxnStatus) {
+		code := se.Code
+		return getErrorFromServerError(&code)
+	}
+	return err
+}
 
 func init() {
 	v5bridge.ClientInternalsOf = func(c any) (*v5bridge.ClientInternals, bool) {
@@ -144,5 +172,33 @@ func init() {
 		// Every index is outstanding: acknowledging the id clears only its own, and the ack set
 		// that v4 sends keeps the others.
 		return &trackingMessageID{messageID: fromMessageID(mid), tracker: newAckTracker(uint(size), nil)}, true
+	}
+	v5bridge.NewTransaction = func(c any, coordinator v5bridge.TxnCoordinator, mostSigBits, leastSigBits uint64,
+		timeout time.Duration) (any, error) {
+		cl, ok := c.(*client)
+		if !ok || cl == nil {
+			return nil, newError(InvalidConfiguration, "not a v4 client")
+		}
+		id := TxnID{MostSigBits: mostSigBits, LeastSigBits: leastSigBits}
+		return newTransactionWith(id, bridgeTxnCoordinator{coordinator}, cl.operationTimeout, cl.log, timeout), nil
+	}
+	v5bridge.AckIDWithTxn = func(c any, id any, txn any, cumulative bool) error {
+		cons, ok := c.(*consumer)
+		if !ok || cons == nil {
+			return fmt.Errorf("AckIDWithTxn needs a consumer made by SubscribeSegment, not a %T", c)
+		}
+		tx, ok := txn.(*transaction)
+		if !ok || tx == nil {
+			return fmt.Errorf("AckIDWithTxn needs a transaction made by NewTransaction, not a %T", txn)
+		}
+		mid, ok := id.(MessageID)
+		if !ok || !checkMessageIDType(mid) {
+			return fmt.Errorf("invalid message id type %T", id)
+		}
+		pcs := cons.partitionConsumers()
+		if len(pcs) != 1 {
+			return errors.New("AckIDWithTxn needs a consumer of a single partition")
+		}
+		return pcs[0].ackIDWithTxnExact(mid, tx, cumulative)
 	}
 }

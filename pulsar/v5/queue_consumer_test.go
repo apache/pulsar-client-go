@@ -104,6 +104,180 @@ func TestQueueAckRoutesBySegment(t *testing.T) {
 	assert.Len(t, fr.receiver(2).acked(), 1, "an Ack whose ctx has ended is not sent")
 }
 
+func TestQueueAckWithTxnRoutesToSegment(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1, 2}, nil))
+	ctx := context.Background()
+	v4txn := &fakeV4Transaction{}
+	txn := &Transaction{v4: v4txn}
+	// A Java-style id, with partition index -1, is acknowledged as Ack does, with index 0.
+	onSeg2 := pulsar.NewMessageID(22, 2, -1, 0)
+
+	require.NoError(t, q.AckWithTxn(ctx, newMessageID(2, onSeg2), txn))
+	got := fr.receiver(2).txnAcked()
+	require.Len(t, got, 1)
+	assert.Equal(t, batchIndexAckID(segmentAckID(onSeg2)), got[0].id)
+	assert.Same(t, v4txn, got[0].txn)
+	assert.Empty(t, fr.receiver(2).acked(), "the plain ack is not used")
+	assert.Empty(t, fr.receiver(1).txnAcked())
+
+	// The id of a segment that is not in the layout is dropped, as Ack does, and so is a sentinel.
+	assert.NoError(t, q.AckWithTxn(ctx, newMessageID(9, onSeg2), txn))
+	assert.NoError(t, q.AckWithTxn(ctx, EarliestMessageID(), txn))
+	assert.Len(t, fr.receiver(2).txnAcked(), 1)
+}
+
+// TestQueueAckWithTxnChecks covers the checks that AckWithTxn makes before it sends anything, in
+// their order: the transaction, the id, ctx, the state of the transaction, then the consumer.
+func TestQueueAckWithTxnChecks(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+	ctx := testContext(t)
+	id := newMessageID(1, pulsar.NewMessageID(11, 1, -1, 0))
+	open := &Transaction{v4: &fakeV4Transaction{}}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	assert.ErrorIs(t, q.AckWithTxn(ctx, id, nil), ErrInvalidConfiguration)
+	assert.ErrorIs(t, q.AckWithTxn(ctx, id, &Transaction{}), ErrInvalidConfiguration,
+		"a Transaction that NewTransaction did not make")
+	assert.ErrorIs(t, q.AckWithTxn(ctx, MessageID{}, open), ErrInvalidConfiguration, "the zero id")
+	assert.ErrorIs(t, q.AckWithTxn(cancelled, MessageID{}, open), ErrInvalidConfiguration,
+		"the arguments are checked before ctx")
+	assert.ErrorIs(t, q.AckWithTxn(cancelled, id, open), context.Canceled)
+	for _, state := range []pulsar.TxnState{pulsar.TxnCommitting, pulsar.TxnAborting, pulsar.TxnCommitted,
+		pulsar.TxnAborted, pulsar.TxnError, pulsar.TxnTimeout} {
+		v4txn := &fakeV4Transaction{}
+		v4txn.setState(state)
+		ended := &Transaction{v4: v4txn}
+		assert.ErrorIs(t, q.AckWithTxn(ctx, id, ended), ErrTransactionConflict, "a transaction that is %s", state)
+		assert.ErrorIs(t, q.AckWithTxn(cancelled, id, ended), context.Canceled, "ctx is checked before the state")
+	}
+	assert.Empty(t, fr.receiver(1).txnAcked(), "nothing was sent")
+
+	require.NoError(t, q.Close())
+	assert.ErrorIs(t, q.AckWithTxn(ctx, id, open), ErrAlreadyClosed)
+	committed := &fakeV4Transaction{}
+	committed.setState(pulsar.TxnCommitted)
+	assert.ErrorIs(t, q.AckWithTxn(ctx, id, &Transaction{v4: committed}), ErrTransactionConflict,
+		"the state of the transaction is checked before the consumer")
+}
+
+// TestQueueAckWithTxnSegmentWithoutConsumer acknowledges in a transaction a message of a segment
+// whose consumer was lost: the message will be redelivered, so the acknowledgment fails with
+// ErrNotConnected, while the segment waits to be subscribed again and while it is, instead of being
+// dropped as Ack drops it. It fails the same way for a segment that the newest layout has added and
+// that the consumer has not subscribed yet.
+func TestQueueAckWithTxnSegmentWithoutConsumer(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+	ctx := testContext(t)
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+	id := newMessageID(1, pulsar.NewMessageID(11, 1, -1, 0))
+	lost := fr.receiver(1)
+	waiting, release := fr.hold(1)
+	defer release()
+
+	lost.Close() // v4 gave up reconnecting
+	require.Eventually(t, func() bool { return !segmentWorks(q, 1) }, queueTestWait, time.Millisecond)
+	assert.ErrorIs(t, q.AckWithTxn(ctx, id, txn), ErrNotConnected, "the consumer of the segment is lost")
+	<-waiting
+	assert.ErrorIs(t, q.AckWithTxn(ctx, id, txn), ErrNotConnected, "the segment is being subscribed again")
+	assert.NoError(t, q.Ack(ctx, id), "Ack still drops the id")
+	assert.Empty(t, lost.txnAcked())
+
+	release()
+	require.Eventually(t, func() bool { return fr.receiver(1) != lost && segmentWorks(q, 1) }, queueTestWait,
+		time.Millisecond)
+	require.NoError(t, q.AckWithTxn(ctx, id, txn))
+	assert.Len(t, fr.receiver(1).txnAcked(), 1, "the new consumer acknowledges the message")
+
+	// The newest layout adds segment 2, which no reconcile has subscribed yet.
+	q.offerLayout(queueLayout(2, []int64{1, 2}, nil))
+	assert.ErrorIs(t, q.AckWithTxn(ctx, newMessageID(2, pulsar.NewMessageID(22, 1, -1, 0)), txn),
+		ErrNotConnected)
+}
+
+// TestQueueAckWithTxnConsumerLostDuringAck fails a transactional acknowledgment while the consumer
+// of its segment is lost: the failure is returned, as ErrNotConnected, also once the segment has a
+// new consumer, since the message will be redelivered.
+func TestQueueAckWithTxnConsumerLostDuringAck(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replaced=%v", replaced), func(t *testing.T) {
+			fr := newFakeReceivers()
+			q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+			ctx := testContext(t)
+			txn := &Transaction{v4: &fakeV4Transaction{}}
+			id := newMessageID(1, pulsar.NewMessageID(11, 1, -1, 0))
+			lost := fr.receiver(1)
+			if !replaced {
+				_, release := fr.hold(1)
+				defer release()
+			}
+			v4err := errors.New("consumer state is closed")
+			lost.setAckHook(func() error {
+				lost.Close()
+				require.Eventually(t, func() bool {
+					if replaced {
+						return fr.receiver(1) != lost && segmentWorks(q, 1)
+					}
+					return !segmentWorks(q, 1)
+				}, queueTestWait, time.Millisecond)
+				return v4err
+			})
+
+			err := q.AckWithTxn(ctx, id, txn)
+			assert.ErrorIs(t, err, ErrNotConnected)
+			assert.ErrorIs(t, err, v4err)
+		})
+	}
+	t.Run("consumer closed", func(t *testing.T) {
+		fr := newFakeReceivers()
+		q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))
+		r := fr.receiver(1)
+		r.setAckHook(func() error {
+			require.NoError(t, q.Close())
+			return errors.New("consumer state is closed")
+		})
+		err := q.AckWithTxn(testContext(t), newMessageID(1, pulsar.NewMessageID(11, 1, -1, 0)),
+			&Transaction{v4: &fakeV4Transaction{}})
+		assert.ErrorIs(t, err, ErrAlreadyClosed)
+	})
+}
+
+// TestQueueAckWithTxnSegmentLeftLayout drops without an error the transactional acknowledgment of
+// a message whose segment left the layout, before or during the acknowledgment: the controller
+// prunes a sealed segment only once every subscription has acknowledged all of its messages, and
+// deletes its topic, so the message cannot be redelivered.
+func TestQueueAckWithTxnSegmentLeftLayout(t *testing.T) {
+	fr := newFakeReceivers()
+	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{2, 3}, []int64{1}))
+	ctx := testContext(t)
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+	r1, r3 := fr.receiver(1), fr.receiver(3)
+
+	q.onLayout(queueLayout(2, []int64{2, 3}, nil))
+	require.Eventually(t, r1.isClosed, queueTestWait, time.Millisecond)
+	assert.NoError(t, q.AckWithTxn(ctx, newMessageID(1, pulsar.NewMessageID(11, 1, -1, 0)), txn))
+	assert.Empty(t, r1.txnAcked())
+
+	r3.setAckHook(func() error {
+		q.onLayout(queueLayout(3, []int64{2}, nil))
+		require.Eventually(t, r3.isClosed, queueTestWait, time.Millisecond)
+		return errors.New("consumer state is closed")
+	})
+	assert.NoError(t, q.AckWithTxn(ctx, newMessageID(3, pulsar.NewMessageID(33, 1, -1, 0)), txn),
+		"the segment left the layout during the acknowledgment")
+}
+
+// segmentWorks reports whether segment id of q has a working consumer.
+func segmentWorks[T any](q *QueueConsumer[T], id int64) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	sc := q.segs[id]
+	return sc != nil && sc.recv != nil && !sc.failed
+}
+
 func TestSegmentConsumerOptions(t *testing.T) {
 	schema := StringSchema().v4Schema()
 	policy := constantNackBackoff(3 * time.Second)
@@ -717,14 +891,16 @@ func (fr *fakeReceivers) attempts(id int64) int {
 type fakeReceiver struct {
 	msgs chan pulsar.Message
 
-	mu         sync.Mutex
-	acks       []pulsar.MessageID
-	cumulative []pulsar.MessageID
-	nacks      []pulsar.MessageID
-	ackHook    func() error // see setAckHook
-	closes     int
-	closeOnce  sync.Once
-	closed     chan struct{}
+	mu                sync.Mutex
+	acks              []pulsar.MessageID
+	cumulative        []pulsar.MessageID
+	txnAcks           []txnAck
+	cumulativeTxnAcks []txnAck
+	nacks             []pulsar.MessageID
+	ackHook           func() error // see setAckHook
+	closes            int
+	closeOnce         sync.Once
+	closed            chan struct{}
 }
 
 var (
@@ -772,6 +948,54 @@ func (f *fakeReceiver) AckID(id pulsar.MessageID) error {
 	return nil
 }
 
+// txnAck is an acknowledgment in a transaction that a fakeReceiver recorded.
+type txnAck struct {
+	id  pulsar.MessageID
+	txn pulsar.Transaction
+}
+
+// AckIDWithTxn records the ack of id in txn. It fails for an id whose partition index is not 0, as
+// AckID does.
+func (f *fakeReceiver) AckIDWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
+	if p := id.PartitionIdx(); p != 0 {
+		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
+	}
+	if err := f.runAckHook(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.txnAcks = append(f.txnAcks, txnAck{id: id, txn: txn})
+	return nil
+}
+
+func (f *fakeReceiver) txnAcked() []txnAck {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.txnAcks)
+}
+
+// AckIDCumulativeWithTxn records the cumulative ack of id in txn. It fails for an id whose
+// partition index is not 0, as AckID does.
+func (f *fakeReceiver) AckIDCumulativeWithTxn(id pulsar.MessageID, txn pulsar.Transaction) error {
+	if p := id.PartitionIdx(); p != 0 {
+		return fmt.Errorf("invalid partition index %d expected a partition between [0-0]", p)
+	}
+	if err := f.runAckHook(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cumulativeTxnAcks = append(f.cumulativeTxnAcks, txnAck{id: id, txn: txn})
+	return nil
+}
+
+func (f *fakeReceiver) cumulativeTxnAcked() []txnAck {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cumulativeTxnAcks)
+}
+
 // AckIDCumulative records the cumulative ack of id. It fails for an id whose partition index is
 // not 0, as AckID does.
 func (f *fakeReceiver) AckIDCumulative(id pulsar.MessageID) error {
@@ -787,8 +1011,8 @@ func (f *fakeReceiver) AckIDCumulative(id pulsar.MessageID) error {
 	return nil
 }
 
-// setAckHook makes every later AckID and AckIDCumulative call hook first, outside the receiver's
-// lock, and fail with the error hook returns, if any, without recording the ack.
+// setAckHook makes every later ack call, transactional or not, call hook first, outside the
+// receiver's lock, and fail with the error hook returns, if any, without recording the ack.
 func (f *fakeReceiver) setAckHook(hook func() error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

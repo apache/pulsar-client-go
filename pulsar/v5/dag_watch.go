@@ -65,9 +65,9 @@ type dagWatch struct {
 
 	layout atomic.Pointer[segmentLayout] // the last applied layout
 
-	mu     sync.Mutex
-	events []dagWatchEvent // guarded by mu
-	wake   chan struct{}   // capacity 1: events are queued
+	events *sessionEvents[dagWatchEvent]
+	// mu guards cnx.
+	mu sync.Mutex
 	// cnx is the connection of the registered session, nil if none. The event goroutine writes
 	// it under mu and may read it without.
 	cnx internal.Connection
@@ -112,11 +112,11 @@ type dagWatchSession struct {
 var _ internal.ScalableSessionHandler = (*dagWatchSession)(nil)
 
 func (s *dagWatchSession) HandleScalableCommand(cmd *pb.BaseCommand) {
-	s.w.post(dagWatchEvent{sessionID: s.id, cmd: cmd})
+	s.w.events.post(dagWatchEvent{sessionID: s.id, cmd: cmd})
 }
 
 func (s *dagWatchSession) ScalableSessionClosed() {
-	s.w.post(dagWatchEvent{sessionID: s.id})
+	s.w.events.post(dagWatchEvent{sessionID: s.id})
 }
 
 func newDagWatch(d dagWatchDeps, topic string, createIfMissing bool, onLayout func(*segmentLayout)) *dagWatch {
@@ -126,7 +126,7 @@ func newDagWatch(d dagWatchDeps, topic string, createIfMissing bool, onLayout fu
 		createIfMissing: createIfMissing,
 		onLayout:        onLayout,
 		log:             d.logger.SubLogger(log.Fields{"topic": topic}),
-		wake:            make(chan struct{}, 1),
+		events:          newSessionEvents[dagWatchEvent](),
 		dialed:          make(chan dialResult, 1),
 		initDone:        make(chan struct{}),
 		closing:         make(chan struct{}),
@@ -187,34 +187,7 @@ func (w *dagWatch) close() {
 	}
 }
 
-// post queues an event for the event goroutine. It runs on a connection's goroutines, so it
-// never blocks.
-func (w *dagWatch) post(ev dagWatchEvent) {
-	w.mu.Lock()
-	w.events = append(w.events, ev)
-	w.mu.Unlock()
-	select {
-	case w.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (w *dagWatch) takeEvents() []dagWatchEvent {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	evs := w.events
-	w.events = nil
-	return evs
-}
-
-func (w *dagWatch) isClosing() bool {
-	select {
-	case <-w.closing:
-		return true
-	default:
-		return false
-	}
-}
+func (w *dagWatch) isClosing() bool { return isClosed(w.closing) }
 
 func (w *dagWatch) run() {
 	defer close(w.done)
@@ -232,8 +205,8 @@ func (w *dagWatch) run() {
 		case <-retry:
 			w.retry = nil
 			w.dial()
-		case <-w.wake:
-			for _, ev := range w.takeEvents() {
+		case <-w.events.wake:
+			for _, ev := range w.events.take() {
 				if w.isClosing() {
 					break
 				}

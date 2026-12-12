@@ -25,6 +25,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 // ErrorCategory classifies a pulsarv5 error. Match it with errors.Is against
@@ -148,9 +149,20 @@ func fromV4Error(err error) error {
 		return nil
 	}
 	var v5err *Error
-	if errors.As(err, &v5err) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.As(err, &v5err) {
 		return err
+	}
+	// A transaction error comes before the ctx passthrough: when the coordinator's own timeout
+	// ends a registration, v4 joins the ctx error to ErrTransaction, though the caller's ctx is live.
+	if errors.Is(err, pulsar.ErrTransaction) {
+		return newError(CategoryTransactionConflict, "", err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var txnErr *v5bridge.TxnServerError
+	if errors.As(err, &txnErr) {
+		return newError(categoryFromServerError(txnErr.Code), txnErr.Message, err)
 	}
 	var v4err *pulsar.Error
 	if errors.As(err, &v4err) {

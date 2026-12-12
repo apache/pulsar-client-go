@@ -187,6 +187,14 @@ type ProducerMessage[T any] struct {
 	DeliverAfter time.Duration
 	// DeliverAt delays delivery until the given time.
 	DeliverAt time.Time
+	// Transaction, when set, makes the send part of the transaction: consumers receive the
+	// message only once the transaction commits, and never if it aborts. Commit does not wait for
+	// a send that the producer still holds, and fails on its own only for a send that failed after
+	// the transaction recorded it, so wait until the sends of the transaction have completed (Send
+	// returns, the SendAsync callback runs, or Flush returns), and commit only if they all
+	// succeeded; otherwise, abort. A Transaction that Client.NewTransaction did not make fails the
+	// send with ErrInvalidConfiguration.
+	Transaction *Transaction
 	// ReplicationClusters, when set, restricts the clusters the message is replicated to.
 	ReplicationClusters []string
 }
@@ -521,6 +529,12 @@ func segmentProperties(user map[string]string, legacy bool) map[string]string {
 // reuse: every schema encodes the value into a new payload (BytesSchema copies it), and the message
 // copies the properties, the sequence id and the replication clusters; nil stays nil.
 func toV4Message[T any](s *Schema[T], m *ProducerMessage[T]) (*pulsar.ProducerMessage, error) {
+	if m.Transaction != nil {
+		// A Transaction that NewTransaction did not make would send the message as a plain one.
+		if err := checkTransaction(m.Transaction); err != nil {
+			return nil, err
+		}
+	}
 	payload, err := s.encode(m.Value)
 	if err != nil {
 		return nil, newError(CategoryInvalidConfiguration,
@@ -534,6 +548,9 @@ func toV4Message[T any](s *Schema[T], m *ProducerMessage[T]) (*pulsar.ProducerMe
 		DeliverAfter:        m.DeliverAfter,
 		DeliverAt:           m.DeliverAt,
 		ReplicationClusters: slices.Clone(m.ReplicationClusters),
+	}
+	if m.Transaction != nil {
+		v.Transaction = m.Transaction.v4
 	}
 	if m.SequenceID != nil {
 		seq := *m.SequenceID

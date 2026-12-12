@@ -556,6 +556,32 @@ func TestStreamDrainWaitsForInflightAck(t *testing.T) {
 	}
 }
 
+// TestStreamTxnAckCompletesDrain drains a segment owned alone whose messages are acknowledged only
+// in a transaction: the transactional acknowledgment counts for the drain, as a plain one does.
+func TestStreamTxnAckCompletesDrain(t *testing.T) {
+	fr := newFakeReceivers()
+	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})
+	ctx := testContext(t)
+	txn := &Transaction{v4: &fakeV4Transaction{}}
+	r2 := fr.receiver(2)
+	sc2 := streamSegmentOf(s, 2)
+	first := streamDeliver(t, s, r2, pulsar.NewMessageID(22, 1, -1, 0))
+	highest := streamDeliver(t, s, r2, pulsar.NewMessageID(22, 2, -1, 0))
+
+	s.onAssignment(streamAssignment(2, 1))
+	requireDraining(t, s, 2)
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, first.ID(), txn))
+	assert.Never(t, r2.isClosed, streamQuiet, 10*time.Millisecond,
+		"the drain waits for the acknowledgment of the highest message")
+
+	require.NoError(t, s.AckCumulativeWithTxn(ctx, highest.ID(), txn))
+	require.Eventually(t, func() bool { return r2.isClosed() && !isDraining(s, 2) }, queueTestWait,
+		time.Millisecond, "the drain completes")
+	assert.Len(t, r2.cumulativeTxnAcked(), 2)
+	assert.Empty(t, r2.cumulativeAcked(), "no plain ack was sent")
+	assert.Zero(t, inflightAcksOf(s, sc2))
+}
+
 // exclusiveSegment returns segment id, which the consumer owns alone.
 func exclusiveSegment(id int64) assignedSegment { return streamAssignment(0, id).segments[0] }
 

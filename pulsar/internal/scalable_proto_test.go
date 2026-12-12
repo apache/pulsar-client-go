@@ -46,3 +46,15 @@ func TestBaseCommandScalableTopicSession(t *testing.T) {
 	assert.Equal(t, pb.BaseCommand_SCALABLE_TOPIC_CLOSE, cmd.GetType())
 	assert.Same(t, closeSession, cmd.GetScalableTopicClose())
 }
+
+func TestBaseCommandWatchTcAssignments(t *testing.T) {
+	watch := &pb.CommandWatchTcAssignments{WatchId: proto.Uint64(1)}
+	cmd := baseCommand(pb.BaseCommand_WATCH_TC_ASSIGNMENTS, watch)
+	assert.Equal(t, pb.BaseCommand_WATCH_TC_ASSIGNMENTS, cmd.GetType())
+	assert.Same(t, watch, cmd.GetWatchTcAssignments())
+
+	closeWatch := &pb.CommandWatchTcAssignmentsClose{WatchId: proto.Uint64(1)}
+	cmd = baseCommand(pb.BaseCommand_WATCH_TC_ASSIGNMENTS_CLOSE, closeWatch)
+	assert.Equal(t, pb.BaseCommand_WATCH_TC_ASSIGNMENTS_CLOSE, cmd.GetType())
+	assert.Same(t, closeWatch, cmd.GetWatchTcAssignmentsClose())
+}
