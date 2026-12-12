@@ -93,7 +93,7 @@ func TestTxn_TCClient(t *testing.T) {
 //		1. Register 4 operation but only end 3 operations, the transaction can not be committed or aborted.
 //		2. Register 3 operation and end 3 operation the transaction can be committed and aborted.
 //		3. Register an operation and end the operation with an error,
-//		and then the state of the transaction should be replaced to errored.
+//		and then the transaction can not be committed, but can be aborted.
 //	3. The internal API, registerAckTopic and registerProducerTopic
 //		1. Register ack topic and send topic, and call http request to get the stats of the transaction
 //		to do verification.
@@ -146,11 +146,11 @@ func TestTxn_RegisterOpAndEndOp(t *testing.T) {
 	res = registerOpAndEndOp(t, tc, 3, 3, nil, false)
 	assert.Nil(t, res)
 	//3. Register an operation and end the operation with an error,
-	// and then the state of the transaction should be replaced to errored.
+	// and then the transaction can not be committed, but can be aborted.
 	res = registerOpAndEndOp(t, tc, 4, 4, errors.New(""), true)
 	assert.Equal(t, res.(*Error).Result(), InvalidStatus)
 	res = registerOpAndEndOp(t, tc, 4, 4, errors.New(""), false)
-	assert.Equal(t, res.(*Error).Result(), InvalidStatus)
+	assert.Nil(t, res)
 }
 
 // Test the internal API, registerAckTopic and registerProducerTopic
