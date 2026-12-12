@@ -382,6 +382,7 @@ func TestNamespaceQueueAckWithTxnRouting(t *testing.T) {
 			err := h.parent.AckWithTxn(testContext(t), m.ID(), newTxn())
 			if rejoin {
 				assert.ErrorIs(t, err, ErrNotConnected)
+				assert.NotErrorIs(t, err, ErrAlreadyClosed, "the consumer itself is open")
 			} else {
 				assert.NoError(t, err)
 			}

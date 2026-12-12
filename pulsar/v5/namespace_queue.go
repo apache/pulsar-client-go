@@ -138,9 +138,10 @@ func (n *queueNamespace[T]) ackWithTxn(ctx context.Context, id MessageID, txn *T
 	case !left:
 		return err
 	case rejoined:
+		// Not wrapping err, the child's ErrAlreadyClosed, which would make the result match it too.
 		return newError(CategoryNotConnected,
 			fmt.Sprintf("the consumer of topic %s was replaced during the acknowledgment; its messages will be "+
-				"redelivered", topic), err)
+				"redelivered", topic), nil)
 	default:
 		return nil
 	}
