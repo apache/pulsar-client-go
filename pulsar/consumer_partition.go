@@ -2648,6 +2648,10 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			}
 			return struct{}{}, nil
 		}
+		if pc.ctx.Err() != nil {
+			// Close() cancelled this attempt; don't count it as a failed reconnect or give up.
+			return struct{}{}, nil
+		}
 		redirectedAfterAttempt := pc.getRedirectedClusterURI()
 		redirectedThisAttempt := redirectedAfterAttempt != "" && redirectedAfterAttempt != redirectedBeforeAttempt
 		_, redirectAlreadySeen := seenRedirects[redirectedAfterAttempt]

@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
@@ -332,6 +333,44 @@ func TestCloseReturnsWhileReconnectWaitsForMissingDispatcher(t *testing.T) {
 		t.Fatal("pc.Close() did not return: the events loop is stuck sending on " +
 			"clearQueueCh with no dispatcher to receive it")
 	}
+}
+
+// TestReconnectCancelledByCloseIsNotCountedAsFailure verifies that a reconnect attempt cut short by
+// Close() does not count against maxReconnectToBroker: otherwise the last allowed attempt would make
+// the consumer give up and close its parent, which may not be fully constructed yet while the
+// partitions of a topic are still being subscribed (https://github.com/apache/pulsar-client-go/issues/1666).
+func TestReconnectCancelledByCloseIsNotCountedAsFailure(t *testing.T) {
+	cnx := newSpyConnection()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rpc := &grabConnSpyRPCClient{
+		cnx:             cnx,
+		subscribeErr:    context.Canceled,
+		duringSubscribe: cancel, // Close() cancels the context while the attempt is in flight
+	}
+	pc := newGrabConnTestConsumer(cnx, rpc)
+	maxRetry := uint(1)
+	var parentClosed atomic.Bool
+	pc.parentConsumer = &reconnectGiveUpStubConsumer{onClose: func() { parentClosed.Store(true) }}
+	pc.options.maxReconnectToBroker = &maxRetry
+	pc.ctx = ctx
+	pc.cancelFunc = cancel
+	pc.clearQueueCh = make(chan func(id *trackingMessageID))
+	pc.backoffPolicyFunc = func() backoff.Policy { return &fixedBackoffPolicy{delay: time.Millisecond} }
+	pc.setConsumerState(consumerReady)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case cb := <-pc.clearQueueCh:
+			cb(nil)
+		}
+	}()
+
+	pc.reconnectToBroker(&connectionClosed{})
+
+	assert.Error(t, ctx.Err())
+	time.Sleep(50 * time.Millisecond) // give a wrongly started give-up goroutine time to run
+	assert.False(t, parentClosed.Load(), "a reconnect cancelled by Close() must not close the parent consumer")
 }
 
 // blockingInterceptor blocks BeforeConsume until release is closed.
