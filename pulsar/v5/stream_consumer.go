@@ -121,6 +121,7 @@ type StreamConsumer[T any] struct {
 	uid       uint64                // identifies the consumer in the process, from 1; see MessageID.consumer
 	topic     string                // the resolved topic, set by start
 	queue     *receiveQueue[T]
+	child     *nsChildSpec[T] // set by asChild for the child of a namespace consumer, nil otherwise
 	subscribe func(assignedSegment) (streamReceiver, error)
 	session   streamSession // nil until SubscribeStream sets it
 	log       log.Logger
@@ -255,9 +256,20 @@ func SubscribeStream[T any](ctx context.Context, c *Client, s *Schema[T],
 	case s == nil:
 		return nil, newError(CategoryInvalidConfiguration, "a schema is required", nil)
 	}
+	return subscribeStreamTopic(ctx, c, s, o, nil)
+}
+
+// subscribeStreamTopic is SubscribeStream once the arguments are checked. A non-nil child makes the
+// consumer the child of a namespace consumer, whose controller session does not create the topic.
+func subscribeStreamTopic[T any](ctx context.Context, c *Client, s *Schema[T], o StreamConsumerOptions,
+	child *nsChildSpec[T]) (*StreamConsumer[T], error) {
 	consumer := newStreamConsumer(c, s, o, nil, nil)
+	if child != nil {
+		consumer.asChild(child)
+	}
 	session := newAssignmentSession(c, o.Topic, o.Subscription, consumer.Name(),
 		pb.ScalableConsumerType_STREAM, consumer.onAssignment)
+	session.createIfMissing = child == nil
 	consumer.session = session
 	topic, initial, err := session.start(ctx)
 	if err == nil {
@@ -309,6 +321,14 @@ func newStreamConsumer[T any](c *Client, s *Schema[T], o StreamConsumerOptions,
 		consumer.subscribe = consumer.subscribeSegment
 	}
 	return consumer
+}
+
+// asChild makes s the child of a namespace consumer, as spec says: s puts its messages, stamped,
+// into spec.queue, which its Close leaves open, and it is not registered with the Client, which
+// the namespace consumer is. It must be called before start.
+func (s *StreamConsumer[T]) asChild(spec *nsChildSpec[T]) {
+	s.child = spec
+	s.queue = spec.queue
 }
 
 // withStreamDefaults returns o with the defaults in place of the settings that are not set,
@@ -366,6 +386,9 @@ func (s *StreamConsumer[T]) start(ctx context.Context, topic string, initial *as
 	close(s.started)
 	s.running.Store(true)
 	go s.run()
+	if s.child != nil {
+		return nil // the namespace consumer is registered with the Client
+	}
 	if err := s.client.addChild(s); err != nil {
 		_ = s.Close()
 		return err
@@ -375,7 +398,7 @@ func (s *StreamConsumer[T]) start(ctx context.Context, topic string, initial *as
 
 // receive is the receive loop of a segment. Once start has succeeded, it moves the messages of
 // the segment's consumer to the queue until delivery from the segment stops or the segment's
-// consumer closes, which loses the segment.
+// consumer closes, which loses the segment. A child stamps each message as it enters the queue.
 func (s *StreamConsumer[T]) receive(sc *streamSegment) {
 	defer s.tasks.Done()
 	select {
@@ -392,7 +415,15 @@ func (s *StreamConsumer[T]) receive(sc *streamSegment) {
 			}
 			return
 		}
-		ok, err := s.queue.pushWith(sc.ctx, func() *Message[T] { return s.build(sc, m) })
+		ok, err := s.queue.pushWith(sc.ctx, func() *Message[T] {
+			msg := s.build(sc, m)
+			if msg != nil && s.child != nil {
+				// With the queue's lock held, as the namespace consumer's order is the queue's, and
+				// after build has released mu.
+				msg = s.child.stamp(msg)
+			}
+			return msg
+		})
 		if err != nil || !ok {
 			return
 		}
@@ -940,7 +971,12 @@ func (s *StreamConsumer[T]) Close() error {
 		}
 		s.mu.Unlock()
 		close(s.closing) // ends the drains, each of which closes the consumer of its segment
-		s.queue.close()  // releases the receive loops waiting in pushWith, and the callers of Receive
+		if s.child == nil {
+			// Releases the receive loops waiting in pushWith, and the callers of Receive. Those loops
+			// of a child, which leaves the namespace consumer's queue open, end through their
+			// segments' contexts, cancelled above or once their segments stopped delivering.
+			s.queue.close()
+		}
 		if s.running.Load() {
 			<-s.done
 		}
@@ -958,7 +994,9 @@ func (s *StreamConsumer[T]) Close() error {
 		if s.session != nil {
 			s.session.close()
 		}
-		s.client.removeChild(s)
+		if s.child == nil {
+			s.client.removeChild(s)
+		}
 	})
 	return nil
 }

@@ -162,6 +162,7 @@ type QueueConsumer[T any] struct {
 	topic     string               // the resolved topic, set by start
 	watch     *dagWatch
 	queue     *receiveQueue[T]
+	child     *nsChildSpec[T] // set by asChild for the child of a namespace consumer, nil otherwise
 	subscribe func(segment) (segmentReceiver, error)
 	log       log.Logger
 	dlq       *dlqForwarder // nil without a dead-letter policy; set by start
@@ -218,7 +219,17 @@ func SubscribeQueue[T any](ctx context.Context, c *Client, s *Schema[T],
 	case o.NackRedeliveryDelay < 0:
 		return nil, newError(CategoryInvalidConfiguration, "the nack redelivery delay must not be negative", nil)
 	}
+	return subscribeQueueTopic(ctx, c, s, o, nil)
+}
+
+// subscribeQueueTopic is SubscribeQueue once the arguments are checked. A non-nil child makes the
+// consumer the child of a namespace consumer, whose DAG watch does not create the topic.
+func subscribeQueueTopic[T any](ctx context.Context, c *Client, s *Schema[T], o QueueConsumerOptions,
+	child *nsChildSpec[T]) (*QueueConsumer[T], error) {
 	q := newQueueConsumer(c, s, o, nil)
+	if child != nil {
+		q.asChild(child)
+	}
 	l, err := startWatch(ctx, q.watch, c.internals.OperationTimeout)
 	if err != nil {
 		return nil, err
@@ -266,6 +277,16 @@ func newQueueConsumer[T any](c *Client, s *Schema[T], o QueueConsumerOptions,
 	return q
 }
 
+// asChild makes q the child of a namespace consumer, as spec says: q puts its messages, stamped,
+// into spec.queue, which its Close leaves open, it is not registered with the Client, which the
+// namespace consumer is, it has no dead-letter forwarder, and its DAG watch does not create the
+// topic. It must be called before the DAG watch starts, and so before start.
+func (q *QueueConsumer[T]) asChild(spec *nsChildSpec[T]) {
+	q.child = spec
+	q.queue = spec.queue
+	q.watch.createIfMissing = false
+}
+
 // withQueueDefaults returns o with the defaults in place of the settings that are not set.
 func withQueueDefaults(o QueueConsumerOptions) QueueConsumerOptions {
 	if o.ReceiverQueueSize <= 0 {
@@ -285,8 +306,9 @@ func withQueueDefaults(o QueueConsumerOptions) QueueConsumerOptions {
 // a way that retrying cannot fix, it closes the consumer and returns the failure.
 func (q *QueueConsumer[T]) start(ctx context.Context, l *segmentLayout) error {
 	q.topic = l.topic
-	// A test may have set the forwarder already.
-	if dl := q.opts.DeadLetter; dl != nil && q.dlq == nil {
+	// A test may have set the forwarder already. A child has none: the namespace consumer rejects a
+	// dead-letter policy.
+	if dl := q.opts.DeadLetter; dl != nil && q.dlq == nil && q.child == nil {
 		if dl.Topic == "" {
 			t, err := defaultDLQTopic(q.topic)
 			if err != nil {
@@ -302,9 +324,11 @@ func (q *QueueConsumer[T]) start(ctx context.Context, l *segmentLayout) error {
 	initial := q.reconcile(false)
 	q.running.Store(true)
 	go q.run()
-	if err := q.client.addChild(q); err != nil {
-		_ = q.Close()
-		return err
+	if q.child == nil { // the namespace consumer of a child is registered with the Client
+		if err := q.client.addChild(q); err != nil {
+			_ = q.Close()
+			return err
+		}
 	}
 	for _, sc := range initial {
 		select {
@@ -519,6 +543,7 @@ func (q *QueueConsumer[T]) allAttachedLocked() bool {
 
 // receive is the receive loop of a segment: it moves the messages of the segment's consumer to the
 // queue until the segment is detached, the QueueConsumer closes, or the segment's consumer closes.
+// A child stamps each message before it puts it into the queue.
 func (q *QueueConsumer[T]) receive(sc *segmentConsumer) {
 	defer q.loops.Done()
 	for {
@@ -535,6 +560,9 @@ func (q *QueueConsumer[T]) receive(sc *segmentConsumer) {
 				return
 			}
 			continue
+		}
+		if q.child != nil {
+			msg = q.child.stamp(msg)
 		}
 		if err := q.queue.push(sc.ctx, msg); err != nil {
 			return
@@ -867,7 +895,12 @@ func (q *QueueConsumer[T]) Close() error {
 		q.segs = nil
 		q.mu.Unlock()
 		close(q.closing)
-		q.queue.close() // releases the receive loops blocked in push, and the callers of Receive
+		if q.child == nil {
+			// Releases the receive loops blocked in push, and the callers of Receive. Those loops of a
+			// child, which leaves the namespace consumer's queue open, end through their segments'
+			// contexts, cancelled above or as the segments were detached.
+			q.queue.close()
+		}
 		q.watch.close()
 		if q.running.Load() {
 			<-q.done
@@ -887,7 +920,9 @@ func (q *QueueConsumer[T]) Close() error {
 		}
 		wg.Wait()
 		q.closers.Wait()
-		q.client.removeChild(q)
+		if q.child == nil {
+			q.client.removeChild(q)
+		}
 	})
 	return nil
 }

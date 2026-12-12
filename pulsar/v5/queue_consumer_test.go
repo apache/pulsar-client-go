@@ -617,6 +617,60 @@ func TestQueueConsumerCloseReleasesLoops(t *testing.T) {
 	assert.Empty(t, fr.receiver(1).nacked())
 }
 
+// TestQueueChildSharesQueueAndStamps covers a queue consumer that runs as the child of a namespace
+// consumer: it puts its messages, stamped, into the namespace consumer's queue, which its Close
+// leaves open, is not registered with the client, has no dead-letter forwarder, and its DAG watch
+// does not create the topic.
+func TestQueueChildSharesQueueAndStamps(t *testing.T) {
+	const parentTopic = "topic://t/ns/a"
+	fr := newFakeReceivers()
+	c := newFakeQueueClient()
+	shared := newReceiveQueue[string](10, nil)
+	// The fake messages were redelivered 3 times: a dead-letter forwarder would take them.
+	q := newQueueConsumer(c, StringSchema(), QueueConsumerOptions{
+		Topic: queueTestTopic, Subscription: "sub", DeadLetter: &DeadLetterPolicy{MaxRedeliveries: 1},
+	}, fr.subscribe)
+	q.asChild(&nsChildSpec[string]{queue: shared, stamp: func(m *Message[string]) *Message[string] {
+		topic := parentTopic
+		m.id.parentTopic = &topic
+		return m
+	}})
+	assert.False(t, q.watch.createIfMissing, "the child's lookups do not create the topic")
+	require.NoError(t, q.start(testContext(t), queueLayout(1, []int64{1, 2}, nil)))
+	t.Cleanup(func() { _ = q.Close() })
+	assert.Zero(t, childCount(c), "a child is not registered with the client")
+	assert.Nil(t, q.dlq, "a child has no dead-letter forwarder")
+
+	fr.receiver(1).deliver(pulsar.NewMessageID(1, 1, -1, 0), "a")
+	fr.receiver(2).deliver(pulsar.NewMessageID(2, 1, -1, 0), "b")
+	ctx := testContext(t)
+	got := make([]string, 0, 2)
+	for range 2 {
+		m, err := shared.pop(ctx)
+		require.NoError(t, err)
+		v, _ := m.Value()
+		got = append(got, v)
+		require.NotNil(t, m.ID().parentTopic, "message %q is stamped", v)
+		assert.Equal(t, parentTopic, *m.ID().parentTopic)
+		assert.Equal(t, queueTestTopic, m.Topic(), "the message keeps its own topic")
+	}
+	assert.ElementsMatch(t, []string{"a", "b"}, got)
+
+	require.NoError(t, q.Close())
+	for _, r := range fr.all() {
+		assert.Equal(t, 1, r.closeCount())
+	}
+	require.NoError(t, shared.push(ctx, &Message[string]{}), "the child's Close leaves the shared queue open")
+	assert.Zero(t, childCount(c))
+}
+
+// childCount returns the number of children registered with c.
+func childCount(c *Client) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.children)
+}
+
 func TestQueueConsumerResubscribesLostSegment(t *testing.T) {
 	fr := newFakeReceivers()
 	q := startFakeQueueConsumer(t, fr, queueLayout(1, []int64{1}, nil))

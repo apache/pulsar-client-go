@@ -60,6 +60,10 @@ type assignmentSession struct {
 	onAssignment func(*assignment)
 	timeout      time.Duration // bounds each locate and each wait for a subscribe response
 	log          log.Logger
+	// createIfMissing is whether the lookups of locate create the topic if it does not exist. It is
+	// false only for the child of a namespace consumer, whose topic, once deleted, stays deleted,
+	// also when the session registers again. It is set before start.
+	createIfMissing bool
 
 	mu     sync.Mutex
 	events []sessionEvent // guarded by mu
@@ -172,6 +176,8 @@ func newAssignmentSession(c *Client, topic, subscription, consumerName string,
 		closing:  make(chan struct{}),
 		done:     make(chan struct{}),
 		backoff:  newBackoff(100*time.Millisecond, 30*time.Second),
+
+		createIfMissing: true,
 	}
 	s.locate = s.locateController
 	return s
@@ -198,7 +204,7 @@ func (s *assignmentSession) locateController(ctx context.Context) (controllerTar
 
 // locateWithin is locateController, bounded by ctx alone.
 func (s *assignmentSession) locateWithin(ctx context.Context) (controllerTarget, error) {
-	w := newDagWatch(depsFrom(s.client), s.topic, true, nil)
+	w := newDagWatch(depsFrom(s.client), s.topic, s.createIfMissing, nil)
 	defer w.close()
 	l, err := w.start(ctx)
 	if err != nil {
