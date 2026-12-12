@@ -722,9 +722,10 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // one for each message on a shared segment.
 //
 // With StreamConsumerOptions.Namespace, AckCumulativeWithTxn acknowledges in txn on every topic of
-// the id, as AckCumulative does, and skips a topic that left the set. A topic that is still in the
-// set but whose subscribe has not succeeded yet fails the call with ErrNotConnected before anything
-// is sent, since its messages will be redelivered.
+// the id, as AckCumulative does, and skips a topic that left the set, before or during the call. A
+// topic that is still in the set but whose subscribe has not succeeded yet fails the call with
+// ErrNotConnected before anything is sent, since its messages will be redelivered. So does a topic
+// that left the set and joined it again during the call, once its acknowledgment has failed.
 func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	if err := checkTransaction(txn); err != nil {
 		return err

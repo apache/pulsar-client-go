@@ -123,13 +123,16 @@ type nsStreamAck[T any] struct {
 // ackCumulative acknowledges cumulatively, in txn unless it is nil, the part of id of each topic on
 // the topic's child. It resolves every topic before sending anything: a topic that is not attached
 // is skipped, unless txn is set and the topic is still in the set, which fails the call with
-// ErrNotConnected. It tries every topic and returns the first failure; a child that has closed
-// because its topic left the set meanwhile counts as skipped.
+// ErrNotConnected. It fails with ErrAlreadyClosed if a topic was skipped because the parent was
+// closed meanwhile. It tries every topic and returns the first failure; a child that has closed
+// because its topic left the set meanwhile counts as skipped, unless txn is set and the topic is in
+// the set again, which fails the call with ErrNotConnected.
 func (n *streamNamespace[T]) ackCumulative(ctx context.Context, id MessageID, txn pulsar.Transaction) error {
 	if id.multiTopic == nil {
 		return newError(CategoryInvalidConfiguration, "the message id does not come from a namespace consumer", nil)
 	}
 	acks := make([]nsStreamAck[T], 0, len(id.multiTopic))
+	skipped := false
 	for topic, vector := range id.multiTopic {
 		child, ok := n.topics.attached(topic)
 		if !ok {
@@ -137,6 +140,7 @@ func (n *streamNamespace[T]) ackCumulative(ctx context.Context, id MessageID, tx
 				return newError(CategoryNotConnected,
 					fmt.Sprintf("the consumer of topic %s is not attached; its messages will be redelivered", topic), nil)
 			}
+			skipped = true
 			continue
 		}
 		// An id that the child did not deliver, as when the topic's child was replaced since,
@@ -147,9 +151,28 @@ func (n *streamNamespace[T]) ackCumulative(ctx context.Context, id MessageID, tx
 		}
 		acks = append(acks, nsStreamAck[T]{topic: topic, child: child, id: tid})
 	}
+	// close marks the parent closed before it empties the set: a topic skipped because close emptied
+	// it shows here.
+	if skipped && n.isClosed() {
+		return errStreamConsumerClosed
+	}
 	var first error
 	for _, a := range acks {
-		if err := a.child.ackCumulative(ctx, a.id, txn); err != nil && first == nil && !n.left(a, err) {
+		err := a.child.ackCumulative(ctx, a.id, txn)
+		if err == nil {
+			continue
+		}
+		switch left, rejoined := n.left(a, err); {
+		case !left:
+		case rejoined && txn != nil:
+			// Not wrapping err, the child's ErrAlreadyClosed, which would make the result match it too.
+			err = newError(CategoryNotConnected,
+				fmt.Sprintf("the consumer of topic %s was replaced during the acknowledgment; its messages will be "+
+					"redelivered", a.topic), nil)
+		default:
+			err = nil
+		}
+		if err != nil && first == nil {
 			first = err
 		}
 	}
@@ -157,13 +180,19 @@ func (n *streamNamespace[T]) ackCumulative(ctx context.Context, id MessageID, tx
 }
 
 // left reports whether err, the failure of a, comes from the child of a having closed because its
-// topic left the set, even if the topic joined it again since, while the parent is open.
-func (n *streamNamespace[T]) left(a nsStreamAck[T], err error) bool {
-	if !errors.Is(err, ErrAlreadyClosed) || n.isClosed() {
-		return false
+// topic left the set, while the parent is open, and if so whether the topic is in the set again, as
+// it is when it left and joined again since.
+func (n *streamNamespace[T]) left(a nsStreamAck[T], err error) (left, rejoined bool) {
+	if !errors.Is(err, ErrAlreadyClosed) {
+		return false, false
 	}
-	child, ok := n.topics.attached(a.topic)
-	return !ok || child != a.child
+	// close marks the parent closed before it empties the set, so the set is read first.
+	current, attached := n.topics.attached(a.topic)
+	inSet := n.topics.inSet(a.topic)
+	if n.isClosed() || attached && current == a.child {
+		return false, false
+	}
+	return true, inSet
 }
 
 func (n *streamNamespace[T]) isClosed() bool {

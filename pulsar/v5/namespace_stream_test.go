@@ -19,6 +19,7 @@ package pulsarv5
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"sync"
 	"testing"
@@ -234,6 +235,16 @@ func (h *nsStreamHarness) readd(t *testing.T, topic string) *StreamConsumer[stri
 	}, dagWatchWait, time.Millisecond)
 	children := h.childrenOf(topic)
 	return children[len(children)-1]
+}
+
+// readdHeld adds topic to the set again with its attach held, and waits until it is in the set.
+func (h *nsStreamHarness) readdHeld(t *testing.T, topic string) {
+	t.Helper()
+	h.hold(topic)
+	h.diff(nil, []string{topic})
+	require.Eventually(t, func() bool { return h.parent.ns.topics.inSet(topic) }, dagWatchWait, time.Millisecond)
+	_, attached := h.parent.ns.topics.attached(topic)
+	require.False(t, attached)
 }
 
 // stamped reports whether the latest entry of topic comes from child.
@@ -518,6 +529,63 @@ func TestNamespaceStreamAckCumulativeWithTxnRouting(t *testing.T) {
 		assert.Equal(t, []pulsar.MessageID{a1}, h.receiver(nsStreamTopicA).cumulativeAcked())
 		assert.Empty(t, oldB.cumulativeAcked())
 	})
+
+	// The topic's child closes during the acknowledgment, as its topic leaves the set: the topic is
+	// skipped, unless it is in the set again, whose new child will redeliver its messages.
+	for _, rejoin := range []bool{false, true} {
+		name := "removed during the ack"
+		if rejoin {
+			name = "removed and added again during the ack"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := startNSStream(t, nsStreamTopicA)
+			last := h.deliver(t, nsStreamTopicA, a1).ID()
+			r := h.receiver(nsStreamTopicA)
+			r.setAckHook(func() error {
+				h.remove(t, nsStreamTopicA)
+				if rejoin {
+					h.readdHeld(t, nsStreamTopicA)
+				}
+				return errors.New("consumer state is closed")
+			})
+			err := h.parent.AckCumulativeWithTxn(testContext(t), last, &Transaction{v4: &fakeV4Transaction{}})
+			if rejoin {
+				assert.ErrorIs(t, err, ErrNotConnected)
+				assert.NotErrorIs(t, err, ErrAlreadyClosed, "the consumer itself is open")
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Empty(t, r.cumulativeTxnAcked())
+		})
+	}
+}
+
+// TestNamespaceStreamAckCumulativeRacesClose acknowledges once Close has run between
+// AckCumulative's check that the consumer is open and the lookup of the topics' children, which
+// finds none: the call fails with ErrAlreadyClosed instead of returning nil having sent nothing.
+func TestNamespaceStreamAckCumulativeRacesClose(t *testing.T) {
+	for _, withTxn := range []bool{false, true} {
+		name := "plain"
+		if withTxn {
+			name = "in a transaction"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := startNSStream(t, nsStreamTopicA, nsStreamTopicB)
+			h.deliver(t, nsStreamTopicA, pulsar.NewMessageID(11, 1, -1, 0))
+			last := h.deliver(t, nsStreamTopicB, pulsar.NewMessageID(21, 1, -1, 0)).ID()
+			require.NoError(t, h.parent.Close())
+
+			var txn pulsar.Transaction
+			if withTxn {
+				txn = &fakeV4Transaction{}
+			}
+			assert.ErrorIs(t, h.parent.ns.ackCumulative(testContext(t), last, txn), ErrAlreadyClosed)
+			for _, topic := range []string{nsStreamTopicA, nsStreamTopicB} {
+				assert.Empty(t, h.receiver(topic).cumulativeAcked(), topic)
+				assert.Empty(t, h.receiver(topic).cumulativeTxnAcked(), topic)
+			}
+		})
+	}
 }
 
 func TestNamespaceStreamAckRejectsForeignID(t *testing.T) {
