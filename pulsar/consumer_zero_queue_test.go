@@ -23,6 +23,7 @@ import (
 	"log"
 	"log/slog"
 	"net/netip"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 	plog "github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -1036,5 +1038,119 @@ func TestZeroQueueConsumer_SeekByTime(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("hello-%d", i), string(msg.Payload()))
 		err = consumer.Ack(msg)
 		assert.Nil(t, err)
+	}
+}
+
+// newZeroQueueConsumerForTest builds a zeroQueueConsumer wired to the
+// in-process spy fixtures from consumer_partition_test.go. The spy
+// connection never delivers messages, so Receive parks in its wait.
+func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
+	t.Helper()
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		handlers:  internal.NewClientHandlers(),
+		log:       plog.DefaultNopLogger(),
+		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+	}
+	topic := "persistent://public/default/zero-queue-block-test"
+	zc, err := newZeroConsumer(c, ConsumerOptions{
+		Name:                    "c",
+		SubscriptionName:        "s",
+		Topic:                   topic,
+		EnableZeroQueueConsumer: true,
+		ReceiverQueueSize:       10,
+	}, topic, make(chan ConsumerMessage, 10), &dlqRouter{}, &retryRouter{}, false)
+	require.NoError(t, err)
+	return zc
+}
+
+// TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive verifies that
+// Unsubscribe, Seek and SeekByTime do not wait for a Receive that is parked
+// in its wait on closeCh/messageCh/ctx.Done(). They used to take the mutex
+// that Receive held for that whole wait, so they blocked for as long as the
+// pending Receive did - forever when its context had no deadline.
+//
+// See https://github.com/apache/pulsar-client-go/issues/1675.
+func TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(zc *zeroQueueConsumer, msgID MessageID) error
+	}{
+		{
+			name: "Unsubscribe",
+			call: func(zc *zeroQueueConsumer, _ MessageID) error {
+				return zc.Unsubscribe()
+			},
+		},
+		{
+			name: "Seek",
+			call: func(zc *zeroQueueConsumer, msgID MessageID) error {
+				return zc.Seek(msgID)
+			},
+		},
+		{
+			name: "SeekByTime",
+			call: func(zc *zeroQueueConsumer, _ MessageID) error {
+				return zc.SeekByTime(time.Now())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zc := newZeroQueueConsumerForTest(t)
+
+			// One goroutine waits in Receive with a context without deadline,
+			// like a receive loop whose shutdown path calls the consumer from
+			// another goroutine. No message ever arrives on the spy.
+			ctx, cancel := context.WithCancel(context.Background())
+			receiveDone := make(chan struct{})
+			go func() {
+				defer close(receiveDone)
+				_, _ = zc.Receive(ctx)
+			}()
+
+			// Wait until Receive parks in its wait.
+			require.Eventually(t, func() bool {
+				return zc.waitingOnReceive.Load()
+			}, 5*time.Second, 10*time.Millisecond,
+				"Receive did not start waiting")
+
+			// Cleanup runs on success and failure: cancel the Receive context,
+			// wait for Receive to return, then close the consumer.
+			defer func() {
+				cancel()
+				select {
+				case <-receiveDone:
+				case <-time.After(5 * time.Second):
+					t.Error("Receive did not return after its context was canceled")
+				}
+				zc.Close()
+			}()
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- tt.call(zc, newMessageID(1, 1, -1, -1, 0))
+			}()
+
+			select {
+			case err := <-errCh:
+				require.NoError(t, err, "%s must not wait for the pending Receive", tt.name)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s is still blocked while a goroutine is parked in Receive; "+
+					"it must not wait for the pending Receive to end", tt.name)
+			}
+		})
 	}
 }

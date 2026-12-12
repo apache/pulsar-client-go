@@ -39,6 +39,10 @@ type zeroQueueConsumer struct {
 	consumerName              string
 	disableForceTopicCreation bool
 	waitingOnReceive          uAtomic.Bool
+	// receiveMu serializes Receive calls. It is held for the whole wait for a message, so it is kept
+	// apart from the consumer mutex: Close, Unsubscribe, Seek and SeekByTime must not wait for a
+	// pending Receive.
+	receiveMu sync.Mutex
 
 	messageCh chan ConsumerMessage
 
@@ -126,8 +130,8 @@ func (z *zeroQueueConsumer) Receive(ctx context.Context) (Message, error) {
 		z.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
 		return nil, errors.New("consumer state is closed")
 	}
-	z.Lock()
-	defer z.Unlock()
+	z.receiveMu.Lock()
+	defer z.receiveMu.Unlock()
 	z.waitingOnReceive.Store(true)
 	z.pc.availablePermits.inc()
 	for {
@@ -294,9 +298,12 @@ func (z *zeroQueueConsumer) Seek(msgID MessageID) error {
 		return err
 	}
 
-	// clear messageCh
+	// clear messageCh without blocking: a pending Receive may take a message at the same time
 	for len(z.messageCh) > 0 {
-		<-z.messageCh
+		select {
+		case <-z.messageCh:
+		default:
+		}
 	}
 
 	return nil
@@ -312,9 +319,12 @@ func (z *zeroQueueConsumer) SeekByTime(time time.Time) error {
 		errs = errors.Wrap(newError(SeekFailed, err.Error()), msg)
 	}
 
-	// clear messageCh
+	// clear messageCh without blocking: a pending Receive may take a message at the same time
 	for len(z.messageCh) > 0 {
-		<-z.messageCh
+		select {
+		case <-z.messageCh:
+		default:
+		}
 	}
 
 	return errs
