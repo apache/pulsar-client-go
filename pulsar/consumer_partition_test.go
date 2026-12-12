@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sync"
@@ -1816,4 +1817,92 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
+}
+
+// topicDeletedRPCClient wraps grabConnSpyRPCClient so that the first topic
+// lookup succeeds (the initial subscribe) and every later lookup fails with
+// TopicNotFound, as when the topic is deleted while the consumer reconnects.
+type topicDeletedRPCClient struct {
+	*grabConnSpyRPCClient
+	lookups atomic.Int32
+}
+
+func (r *topicDeletedRPCClient) LookupService(uri string) (internal.LookupService, error) {
+	if r.lookups.Add(1) == 1 {
+		return r.grabConnSpyRPCClient.LookupService(uri)
+	}
+	return &topicDeletedLookupService{}, nil
+}
+
+type topicDeletedLookupService struct {
+	internal.LookupService
+}
+
+func (l *topicDeletedLookupService) Lookup(_ string) (*internal.LookupResult, error) {
+	return nil, errors.New("TopicNotFound")
+}
+
+// TestReconnectGiveUpDuringSubscribeDoesNotPanic verifies that a partition
+// consumer that gives up reconnecting while the parent consumer is still being
+// built — newInternalConsumer has not set stopDiscovery yet — closes the parent
+// without panicking on the nil stopDiscovery. With the bug the test binary dies
+// with "panic: runtime error: invalid memory address or nil pointer dereference"
+// in consumer.closeWithCause. This is the regression test for
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestReconnectGiveUpDuringSubscribeDoesNotPanic(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &topicDeletedRPCClient{
+		grabConnSpyRPCClient: &grabConnSpyRPCClient{
+			cnx: cnx,
+			lookupResult: &internal.LookupResult{
+				LogicalAddr:  brokerURL,
+				PhysicalAddr: brokerURL,
+			},
+		},
+	}
+
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+	}
+	c.handlers = internal.NewClientHandlers()
+
+	// The parent is in the state newInternalConsumer leaves it in while
+	// internalTopicSubscribeToPartitions is running: stopDiscovery is still nil.
+	parent := &consumer{
+		topic:        "persistent://public/default/test",
+		client:       c,
+		consumerName: "c",
+		closeCh:      make(chan struct{}),
+		errorCh:      make(chan error),
+		dlq:          &dlqRouter{},
+		rlq:          &retryRouter{},
+		log:          c.log,
+		metrics:      newTestMetrics(),
+	}
+
+	opts := &partitionConsumerOpts{
+		topic:             "persistent://public/default/test-partition-0",
+		subscription:      "sub",
+		partitionIdx:      0,
+		receiverQueueSize: 100,
+	}
+	pc, err := newPartitionConsumer(parent, c, opts, make(chan ConsumerMessage),
+		&dlqRouter{}, newTestMetrics(), false)
+	require.NoError(t, err)
+
+	// The connection drops and the reconnect fails with the non-retriable
+	// TopicNotFound error, so the partition consumer gives up and closes the
+	// parent from a new goroutine.
+	pc.connectClosedCh <- &connectionClosed{}
+
+	// The give-up must close the parent cleanly instead of crashing the process
+	// on the unset stopDiscovery.
+	select {
+	case <-parent.closeCh:
+	case <-time.After(30 * time.Second):
+		t.Fatal("parent consumer was not closed after the partition consumer gave up reconnecting")
+	}
 }

@@ -68,7 +68,12 @@ type consumer struct {
 	closeOnce     sync.Once
 	closeCh       chan struct{}
 	errorCh       chan error
-	stopDiscovery func()
+	stopDiscovery func() // nil until newInternalConsumer has subscribed to all partitions
+
+	// discoveryMu guards stopDiscovery and closing, because a partition consumer
+	// that gives up reconnecting can close this consumer while it is being built.
+	discoveryMu sync.Mutex
+	closing     bool
 
 	log     log.Logger
 	metrics *internal.LeveledMetrics
@@ -319,7 +324,19 @@ func newInternalConsumer(client *client, options ConsumerOptions, topic string,
 	if duration <= 0 {
 		duration = defaultAutoDiscoveryDuration
 	}
+	consumer.discoveryMu.Lock()
+	if consumer.closing {
+		// A partition consumer gave up reconnecting and closed this consumer
+		// while it was being built. That close may have missed the partition
+		// consumers that were just subscribed, so close them here.
+		consumer.discoveryMu.Unlock()
+		for _, pc := range consumer.partitionConsumers() {
+			pc.Close()
+		}
+		return nil, newError(ConsumerClosed, "consumer was closed while subscribing to the partitions")
+	}
 	consumer.stopDiscovery = consumer.runBackgroundPartitionDiscovery(duration)
+	consumer.discoveryMu.Unlock()
 
 	consumer.metrics.ConsumersOpened.Inc()
 	return consumer, nil
@@ -749,7 +766,13 @@ func (c *consumer) Close() {
 // race the value.
 func (c *consumer) closeWithCause(err error) {
 	c.closeOnce.Do(func() {
-		c.stopDiscovery()
+		c.discoveryMu.Lock()
+		c.closing = true
+		stopDiscovery := c.stopDiscovery
+		c.discoveryMu.Unlock()
+		if stopDiscovery != nil {
+			stopDiscovery()
+		}
 
 		var wg sync.WaitGroup
 		consumers := c.partitionConsumers()
