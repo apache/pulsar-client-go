@@ -27,10 +27,16 @@ import (
 type HashingScheme int
 
 const (
-	// JavaStringHash and Java String.hashCode() equivalent
+	// JavaStringHash is String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
+	// The Java client's JavaStringHash puts a key with a negative hashCode or a non-ASCII
+	// character in another partition. Use JavaCompatibleStringHash to match the Java client.
 	JavaStringHash HashingScheme = iota
 	// Murmur3_32Hash use Murmur3 hashing function
 	Murmur3_32Hash
+	// JavaCompatibleStringHash is the Java client's JavaStringHash. It is String.hashCode() over
+	// the key's UTF-16 code units, with the sign bit cleared. With it, the default router routes
+	// a message with both Key and OrderingKey by its Key, as the Java client does.
+	JavaCompatibleStringHash
 )
 
 type CompressionType int
@@ -109,9 +115,14 @@ type ProducerOptions struct {
 	// HashingScheme is used to define the partition on where to publish a particular message.
 	// Standard hashing functions available are:
 	//
-	//  - `JavaStringHash` : Java String.hashCode() equivalent
+	//  - `JavaStringHash` : Java String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
+	// 		The Java client can put the same key in another partition.
 	//  - `Murmur3_32Hash` : Use Murmur3 hashing function.
 	// 		https://en.wikipedia.org/wiki/MurmurHash">https://en.wikipedia.org/wiki/MurmurHash
+	//  - `JavaCompatibleStringHash` : The Java client's `JavaStringHash`. A key goes to the same
+	// 		partition as with the Java client's default router. The default router routes a message
+	// 		with both `Key` and `OrderingKey` by its `Key`, as the Java client does. It still routes
+	// 		a message with only an `OrderingKey` by the hash of that key.
 	//
 	// Default is `JavaStringHash`.
 	HashingScheme
