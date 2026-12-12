@@ -39,15 +39,49 @@ const (
 	nsStreamTopicB    = "topic://public/ns/b"
 )
 
+// nsWatchFake is the watch of a namespace consumer under test, on the fakes of dag_watch_test.go.
+type nsWatchFake struct {
+	pool *fakePool
+	cnx  *fakeConn // the connection of the watch, set by answerWatch
+	id   uint64    // the watch id, set by answerWatch
+}
+
+func newNSWatchFake() nsWatchFake { return nsWatchFake{pool: &fakePool{scalable: true}} }
+
+func (w *nsWatchFake) deps() topicsWatchDeps {
+	return topicsWatchDeps{
+		pool:        w.pool,
+		rpc:         &fakeRPC{},
+		serviceHost: func() (*url.URL, error) { return topicsWatchServiceURL, nil },
+		logger:      log.DefaultNopLogger(),
+	}
+}
+
+// answerWatch waits for the watch request and answers it with cmd, which build makes for the
+// watch id.
+func (w *nsWatchFake) answerWatch(t *testing.T, build func(id uint64) *pb.BaseCommand) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c := w.pool.connAt(0)
+		return c != nil && len(tcCommands(c, pb.BaseCommand_WATCH_SCALABLE_TOPICS)) > 0
+	}, dagWatchWait, time.Millisecond)
+	w.cnx = w.pool.connAt(0)
+	w.id = tcCommands(w.cnx, pb.BaseCommand_WATCH_SCALABLE_TOPICS)[0].(*pb.CommandWatchScalableTopics).GetWatchId()
+	w.cnx.handler(w.id).HandleScalableCommand(build(w.id))
+}
+
+// diff sends a diff of the topic set on the watch.
+func (w *nsWatchFake) diff(removed, added []string) {
+	w.cnx.handler(w.id).HandleScalableCommand(topicsDiff(w.id, removed, added))
+}
+
 // nsStreamHarness runs a namespace stream consumer on the fakes of dag_watch_test.go. Its children
 // are fake stream consumers: each topic has its own fakeReceivers, and each child of a topic owns
 // segment 1 alone, unless the topic is in shared.
 type nsStreamHarness struct {
-	pool   *fakePool
+	nsWatchFake
 	client *Client
 	parent *StreamConsumer[string] // set by start
-	cnx    *fakeConn               // the connection of the watch, set by answerWatch
-	id     uint64                  // the watch id, set by answerWatch
 
 	mu        sync.Mutex
 	receivers map[string]*fakeReceivers
@@ -58,12 +92,12 @@ type nsStreamHarness struct {
 
 func newNSStreamHarness() *nsStreamHarness {
 	return &nsStreamHarness{
-		pool:      &fakePool{scalable: true},
-		client:    newFakeQueueClient(),
-		receivers: make(map[string]*fakeReceivers),
-		children:  make(map[string][]*StreamConsumer[string]),
-		gates:     make(map[string]chan struct{}),
-		shared:    make(map[string]bool),
+		nsWatchFake: newNSWatchFake(),
+		client:      newFakeQueueClient(),
+		receivers:   make(map[string]*fakeReceivers),
+		children:    make(map[string][]*StreamConsumer[string]),
+		gates:       make(map[string]chan struct{}),
+		shared:      make(map[string]bool),
 	}
 }
 
@@ -74,15 +108,6 @@ func startNSStream(t *testing.T, topics ...string) *nsStreamHarness {
 	h := newNSStreamHarness()
 	h.start(t, topics...)
 	return h
-}
-
-func (h *nsStreamHarness) deps() topicsWatchDeps {
-	return topicsWatchDeps{
-		pool:        h.pool,
-		rpc:         &fakeRPC{},
-		serviceHost: func() (*url.URL, error) { return topicsWatchServiceURL, nil },
-		logger:      log.DefaultNopLogger(),
-	}
 }
 
 type nsStreamStartResult struct {
@@ -101,19 +126,6 @@ func (h *nsStreamHarness) startAsync(ctx context.Context) <-chan nsStreamStartRe
 		ch <- nsStreamStartResult{s: s, err: err}
 	}()
 	return ch
-}
-
-// answerWatch waits for the watch request and answers it with cmd, which build makes for the
-// watch id.
-func (h *nsStreamHarness) answerWatch(t *testing.T, build func(id uint64) *pb.BaseCommand) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		c := h.pool.connAt(0)
-		return c != nil && len(tcCommands(c, pb.BaseCommand_WATCH_SCALABLE_TOPICS)) > 0
-	}, dagWatchWait, time.Millisecond)
-	h.cnx = h.pool.connAt(0)
-	h.id = tcCommands(h.cnx, pb.BaseCommand_WATCH_SCALABLE_TOPICS)[0].(*pb.CommandWatchScalableTopics).GetWatchId()
-	h.cnx.handler(h.id).HandleScalableCommand(build(h.id))
 }
 
 func awaitNSStreamStart(t *testing.T, ch <-chan nsStreamStartResult) nsStreamStartResult {
@@ -197,11 +209,6 @@ func (h *nsStreamHarness) childrenOf(topic string) []*StreamConsumer[string] {
 	return append([]*StreamConsumer[string](nil), h.children[topic]...)
 }
 
-// diff sends a diff of the topic set on the watch.
-func (h *nsStreamHarness) diff(removed, added []string) {
-	h.cnx.handler(h.id).HandleScalableCommand(topicsDiff(h.id, removed, added))
-}
-
 // remove removes topic from the set and waits until its child is closed and forgotten.
 func (h *nsStreamHarness) remove(t *testing.T, topic string) {
 	t.Helper()
@@ -275,32 +282,41 @@ func TestSubscribeStreamChecksTarget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	ns := func(name string) *NamespaceSelector { return &NamespaceSelector{Name: name} }
-	tests := []struct {
-		name string
-		opts StreamConsumerOptions
-	}{
-		{name: "topic and namespace", opts: StreamConsumerOptions{Topic: streamTestTopic, Namespace: ns("public/ns")}},
-		{name: "neither", opts: StreamConsumerOptions{}},
-		{name: "one part", opts: StreamConsumerOptions{Namespace: ns("public")}},
-		{name: "three parts", opts: StreamConsumerOptions{Namespace: ns("a/b/c")}},
-		{name: "empty namespace", opts: StreamConsumerOptions{Namespace: ns("a/")}},
-		{name: "empty tenant", opts: StreamConsumerOptions{Namespace: ns("/b")}},
-		{name: "invalid character", opts: StreamConsumerOptions{Namespace: ns("a b/c")}},
-	}
-	for _, tt := range tests {
+	for _, tt := range invalidTargets() {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.opts.Subscription = "sub"
-			s, err := SubscribeStream(ctx, c, StringSchema(), tt.opts)
+			s, err := SubscribeStream(ctx, c, StringSchema(),
+				StreamConsumerOptions{Topic: tt.topic, Namespace: tt.ns, Subscription: "sub"})
 			assert.Nil(t, s)
 			assert.ErrorIs(t, err, ErrInvalidConfiguration)
 		})
 	}
 
 	for _, name := range []string{"public/default", "my-tenant/ns.1=a:b_c"} {
-		assert.NoError(t, checkTarget("", ns(name)), name)
+		assert.NoError(t, checkTarget("", &NamespaceSelector{Name: name}), name)
 	}
 	assert.NoError(t, checkTarget(streamTestTopic, nil))
+}
+
+// invalidTarget is a topic and a namespace selector that checkTarget rejects together.
+type invalidTarget struct {
+	name  string
+	topic string
+	ns    *NamespaceSelector
+}
+
+// invalidTargets returns the targets that a consumer of a topic or a namespace rejects: both or
+// neither set, and the invalid namespace names.
+func invalidTargets() []invalidTarget {
+	ns := func(name string) *NamespaceSelector { return &NamespaceSelector{Name: name} }
+	return []invalidTarget{
+		{name: "topic and namespace", topic: "topic://public/ns/a", ns: ns("public/ns")},
+		{name: "neither"},
+		{name: "one part", ns: ns("public")},
+		{name: "three parts", ns: ns("a/b/c")},
+		{name: "empty namespace", ns: ns("a/")},
+		{name: "empty tenant", ns: ns("/b")},
+		{name: "invalid character", ns: ns("a b/c")},
+	}
 }
 
 func TestNamespaceStreamChildOptions(t *testing.T) {

@@ -18,6 +18,7 @@
 package pulsarv5
 
 import (
+	"context"
 	"regexp"
 	"strconv"
 	"strings"
@@ -67,4 +68,42 @@ func localTopicName(topic string) string {
 type nsChildSpec[T any] struct {
 	queue *receiveQueue[T]              // the namespace consumer's queue; the child never closes it
 	stamp func(*Message[T]) *Message[T] // applied to each message the child puts into queue
+}
+
+// nsMembers is what a namespace consumer, of either kind, runs to follow its namespace: the watch
+// of the namespace's topics, which offers each new set to topics, and the child, of type C, of
+// each topic of the set.
+type nsMembers[C nsChild] struct {
+	watch  *topicsWatch
+	topics *namespaceTopics[C]
+}
+
+// newNSMembers returns the members of a consumer of the namespace ns, whose children topics keeps.
+// Nothing runs before start.
+func newNSMembers[C nsChild](d topicsWatchDeps, ns *NamespaceSelector, topics *namespaceTopics[C]) nsMembers[C] {
+	return nsMembers[C]{watch: newTopicsWatch(d, ns.Name, ns.PropertyFilters, topics.offer), topics: topics}
+}
+
+// start waits for the initial set of topics, bounded by ctx and, when ctx has no deadline, by the
+// operation timeout of c, then for the first attach of each of them, bounded by ctx, then
+// registers parent, the namespace consumer, with c. On failure, the caller closes the parent.
+func (m nsMembers[C]) start(ctx context.Context, c *Client, parent child) error {
+	initial, err := m.watch.start(ctx, c.internals.OperationTimeout)
+	if err == nil {
+		err = m.topics.start(ctx, initial)
+	}
+	if err == nil {
+		err = c.addChild(parent)
+	}
+	return err
+}
+
+// close stops the watch, then calls closeQueue, which closes the queue that the children share,
+// releasing their receive loops waiting for room in it and the callers of Receive, then closes the
+// children, cancelling the attaches in flight, waits for them, and unregisters parent from c.
+func (m nsMembers[C]) close(c *Client, parent child, closeQueue func()) {
+	m.watch.close()
+	closeQueue()
+	m.topics.close()
+	c.removeChild(parent)
 }

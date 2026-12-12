@@ -36,8 +36,7 @@ import (
 // queue's lock and never before it, and no child, watch or queue is called with mu held.
 type streamNamespace[T any] struct {
 	parent *StreamConsumer[T]
-	watch  *topicsWatch
-	topics *namespaceTopics[*StreamConsumer[T]]
+	nsMembers[*StreamConsumer[T]]
 
 	mu     sync.Mutex
 	closed bool
@@ -63,21 +62,14 @@ func startNamespaceStream[T any](ctx context.Context, c *Client, s *Schema[T], o
 	})
 	n := &streamNamespace[T]{parent: parent, latest: make(map[string]MessageID)}
 	parent.ns = n
-	n.topics = newNamespaceTopics(func(ctx context.Context, topic string) (*StreamConsumer[T], error) {
-		return attach(ctx, topic, &nsChildSpec[T]{
-			queue: parent.queue,
-			stamp: func(m *Message[T]) *Message[T] { return n.stamp(topic, m) },
-		})
-	}, n.forget, parent.log)
-	n.watch = newTopicsWatch(d, ns.Name, ns.PropertyFilters, n.topics.offer)
-	initial, err := n.watch.start(ctx, c.internals.OperationTimeout)
-	if err == nil {
-		err = n.topics.start(ctx, initial)
-	}
-	if err == nil {
-		err = c.addChild(parent)
-	}
-	if err != nil {
+	n.nsMembers = newNSMembers(d, &ns, newNamespaceTopics(
+		func(ctx context.Context, topic string) (*StreamConsumer[T], error) {
+			return attach(ctx, topic, &nsChildSpec[T]{
+				queue: parent.queue,
+				stamp: func(m *Message[T]) *Message[T] { return n.stamp(topic, m) },
+			})
+		}, n.forget, parent.log))
+	if err := n.start(ctx, c, parent); err != nil {
 		_ = parent.Close()
 		return nil, err
 	}
@@ -180,15 +172,11 @@ func (n *streamNamespace[T]) isClosed() bool {
 	return n.closed
 }
 
-// close stops the watch, closes the queue, which releases the children's receive loops waiting
-// for room in it and the callers of Receive, then closes the children, cancelling the attaches in
-// flight, and waits for them. The parent's Close calls it once.
+// close marks the parent closed, then closes the members and the queue (see nsMembers.close). The
+// parent's Close calls it once.
 func (n *streamNamespace[T]) close() {
 	n.mu.Lock()
 	n.closed = true
 	n.mu.Unlock()
-	n.watch.close()
-	n.parent.queue.close()
-	n.topics.close()
-	n.parent.client.removeChild(n.parent)
+	n.nsMembers.close(n.parent.client, n.parent, n.parent.queue.close)
 }
