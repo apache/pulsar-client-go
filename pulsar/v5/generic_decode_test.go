@@ -132,6 +132,11 @@ func TestGenericDecodeKeyValueSeparated(t *testing.T) {
 	rec, err = decodeWith(t, ws, []byte{0, 0, 0, 7}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, KeyValue[any, any]{Key: nil, Value: int32(7)}, rec.NativeObject())
+
+	// An empty key is a key: Java's KeyValue.of("", v).
+	rec, err = decodeWith(t, ws, []byte{0, 0, 0, 7}, []byte{})
+	require.NoError(t, err)
+	assert.Equal(t, KeyValue[any, any]{Key: "", Value: int32(7)}, rec.NativeObject())
 }
 
 func TestGenericDecodeKeyValueDefaults(t *testing.T) {

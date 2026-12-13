@@ -742,6 +742,8 @@ func TestMessageKeyBytesHook(t *testing.T) {
 	}{
 		{"flagged base64 key", &message{key: "AQI=", keyB64Encoded: true}, []byte{1, 2}, true},
 		{"flagged key that is not base64", &message{key: "%%", keyB64Encoded: true}, []byte("%%"), true},
+		// A Java SEPARATED producer flags every key it sends, an empty one included.
+		{"flagged empty key", &message{key: "", keyB64Encoded: true}, []byte{}, true},
 		{"plain key", &message{key: "k"}, []byte("k"), true},
 		{"no key", &message{}, nil, true},
 		{"not a received message", "x", nil, false},

@@ -158,13 +158,15 @@ func init() {
 		if !ok || m == nil {
 			return nil, false
 		}
-		if m.key == "" {
-			return nil, true
-		}
+		// The flag comes first: a Java SEPARATED producer flags every key it sends, so a flagged empty
+		// key is an empty key, which decodes to an empty, non-nil slice, and not a missing one.
 		if m.keyB64Encoded {
 			if decoded, err := base64.StdEncoding.DecodeString(m.key); err == nil {
 				return decoded, true
 			}
+		}
+		if m.key == "" {
+			return nil, true
 		}
 		return []byte(m.key), true
 	}
