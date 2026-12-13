@@ -49,6 +49,72 @@ func roundTrip[T any](t *testing.T, s *Schema[T], want T, wantType pulsar.Schema
 	assert.True(t, eq(want, got), "got %v want %v", got, want)
 }
 
+func TestIntegerSchemasUseJavaByteOrder(t *testing.T) {
+	check := func(t *testing.T, enc func() ([]byte, error), want []byte, dec func(b []byte) error) {
+		t.Helper()
+		b, err := enc()
+		require.NoError(t, err)
+		assert.Equal(t, want, b)
+		require.NoError(t, dec(b))
+		assert.Error(t, dec(want[:len(want)-1]))
+		assert.Error(t, dec(append(bytes.Clone(want), 0)))
+	}
+	t.Run("int16", func(t *testing.T) {
+		s := Int16Schema()
+		check(t, func() ([]byte, error) { return s.encode(0x0102) }, []byte{1, 2}, func(b []byte) error {
+			v, err := s.decode(b)
+			if err == nil {
+				assert.Equal(t, int16(0x0102), v)
+			}
+			return err
+		})
+		b, err := s.encode(-2)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0xff, 0xfe}, b)
+	})
+	t.Run("int32", func(t *testing.T) {
+		s := Int32Schema()
+		check(t, func() ([]byte, error) { return s.encode(0x01020304) }, []byte{1, 2, 3, 4}, func(b []byte) error {
+			v, err := s.decode(b)
+			if err == nil {
+				assert.Equal(t, int32(0x01020304), v)
+			}
+			return err
+		})
+	})
+	t.Run("int64", func(t *testing.T) {
+		s := Int64Schema()
+		check(t, func() ([]byte, error) { return s.encode(0x0102030405060708) },
+			[]byte{1, 2, 3, 4, 5, 6, 7, 8}, func(b []byte) error {
+				v, err := s.decode(b)
+				if err == nil {
+					assert.Equal(t, int64(0x0102030405060708), v)
+				}
+				return err
+			})
+	})
+}
+
+func TestBoolSchema(t *testing.T) {
+	s := BoolSchema()
+	b, err := s.encode(true)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{1}, b)
+	b, err = s.encode(false)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0}, b)
+	v, err := s.decode([]byte{2})
+	require.NoError(t, err)
+	assert.True(t, v)
+	_, err = s.decode([]byte{})
+	assert.Error(t, err)
+	_, err = s.decode([]byte{1, 0})
+	assert.Error(t, err)
+	info := s.v4Schema().GetSchemaInfo()
+	assert.Equal(t, pulsar.BOOLEAN, info.Type)
+	assert.Equal(t, "Boolean", info.Name)
+}
+
 func TestSchemaRoundTrip(t *testing.T) {
 	t.Run("int8", func(t *testing.T) {
 		roundTrip(t, Int8Schema(), int8(-5), pulsar.INT8, func(a, b int8) bool { return a == b })
@@ -61,6 +127,9 @@ func TestSchemaRoundTrip(t *testing.T) {
 	})
 	t.Run("int64", func(t *testing.T) {
 		roundTrip(t, Int64Schema(), int64(1<<40), pulsar.INT64, func(a, b int64) bool { return a == b })
+	})
+	t.Run("bool", func(t *testing.T) {
+		roundTrip(t, BoolSchema(), true, pulsar.BOOLEAN, func(a, b bool) bool { return a == b })
 	})
 	t.Run("float32", func(t *testing.T) {
 		roundTrip(t, Float32Schema(), float32(1.25), pulsar.FLOAT, func(a, b float32) bool { return a == b })
