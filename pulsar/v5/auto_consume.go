@@ -19,6 +19,7 @@ package pulsarv5
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 
 	"github.com/apache/pulsar-client-go/pulsar"
@@ -37,11 +38,15 @@ import (
 //
 // Value fetches the writer schema of a message from the broker the first time the client sees
 // its schema version on a topic, and keeps it for the lifetime of the client. Value can therefore
-// block, for up to the client's operation timeout, on the first message of each version. A failed
-// fetch is not kept: the next call fetches again, and fails with a *Error that wraps the cause,
-// such as ErrTimeout. A writer schema that cannot be decoded, such as PROTOBUF (the protobuf
-// payload described by an Avro definition) or one of Java's date and time types, makes Value fail
-// with ErrNotSupported; that failure is kept as well.
+// block, for up to the client's operation timeout, on the first message of each version. Concurrent
+// first calls for one version share a single fetch.
+//
+// When the fetch fails, the call that made it and every call waiting on it return a *Error that
+// wraps the cause, such as ErrTimeout, and the next call fetches again. A writer schema of an
+// unsupported type, such as PROTOBUF (the protobuf payload described by an Avro definition) or one
+// of Java's date and time types, makes Value fail with ErrNotSupported; one whose definition cannot
+// be parsed gives a plain error. Both outcomes are kept for that topic and version. A schema
+// version that is not 8 bytes, the size of a broker's, fails without a fetch.
 //
 // A message that has no schema version, as one from a BYTES producer, decodes as a BYTES record of
 // its payload, without a fetch. The record never shares memory with the receive buffer.
@@ -87,6 +92,9 @@ func messageKeyBytes(m pulsar.Message) []byte {
 	return nil
 }
 
+// schemaVersionLen is the size of a schema version: the broker numbers them with a big-endian long.
+const schemaVersionLen = 8
+
 // writerSchemaKey identifies a writer schema: schema versions count per topic.
 type writerSchemaKey struct {
 	topic   string
@@ -113,8 +121,12 @@ func newWriterSchemas(fetch func(topic string, version []byte) (*internal.Lookup
 
 // decoder returns the decoder for the schema version of topic. One fetch runs per key at a time:
 // concurrent calls wait for it and share its result. A failed fetch is not kept; a decoder that
-// cannot be built is, with its error.
+// cannot be built is, with its error. A version that is not 8 bytes, the size of a broker schema
+// version, fails without a fetch.
 func (w *writerSchemas) decoder(topic string, version []byte) (genericDecoder, error) {
+	if len(version) != schemaVersionLen {
+		return nil, fmt.Errorf("invalid schema version: %d bytes, want %d", len(version), schemaVersionLen)
+	}
 	key := writerSchemaKey{topic: topic, version: string(version)}
 	w.mu.Lock()
 	if e, ok := w.entries[key]; ok {
@@ -125,6 +137,24 @@ func (w *writerSchemas) decoder(topic string, version []byte) (genericDecoder, e
 	e := &writerSchemaEntry{done: make(chan struct{})}
 	w.entries[key] = e
 	w.mu.Unlock()
+
+	// keep is whether the entry stays in the cache. It is false until the decoder is built, so a
+	// panic in fetch or in the decoder's construction removes the entry and releases the waiters,
+	// who see e.err (nil dec) and fail; the next call fetches again.
+	keep := false
+	defer func() {
+		if !keep {
+			w.mu.Lock()
+			if w.entries[key] == e {
+				delete(w.entries, key)
+			}
+			w.mu.Unlock()
+			if e.err == nil {
+				e.err = newError(CategoryUnknown, "the writer schema fetch did not complete", nil)
+			}
+		}
+		close(e.done)
+	}()
 
 	lookup, err := w.fetch(topic, version)
 	switch {
@@ -137,14 +167,7 @@ func (w *writerSchemas) decoder(topic string, version []byte) (genericDecoder, e
 		if e.err != nil {
 			e.dec = nil
 		}
+		keep = true
 	}
-	if err != nil || lookup == nil {
-		w.mu.Lock()
-		if w.entries[key] == e {
-			delete(w.entries, key)
-		}
-		w.mu.Unlock()
-	}
-	close(e.done)
 	return e.dec, e.err
 }

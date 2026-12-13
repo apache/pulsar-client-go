@@ -19,8 +19,8 @@ package pulsarv5
 
 import (
 	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,6 +58,9 @@ func fixedSchema(typ internal.SchemaType) func(int, string, []byte) (*internal.L
 		return &internal.LookupSchema{SchemaType: typ}, nil
 	}
 }
+
+// testVersion is a schema version as the broker numbers them: 8 bytes.
+var testVersion = []byte{0, 0, 0, 0, 0, 0, 0, 1}
 
 func autoMessage(f *fetchRecorder, v4 *fakeV4Message) *Message[*GenericRecord] {
 	return newMessage(v4, MessageID{}, "topic://t/n/x", AutoConsumeSchema(), newWriterSchemas(f.fetch))
@@ -97,7 +100,7 @@ func TestAutoConsumeWithoutSchemaVersionIsBytes(t *testing.T) {
 
 func TestAutoConsumeFetchesByTopicName(t *testing.T) {
 	f := &fetchRecorder{fn: fixedSchema(internal.STRING)}
-	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: testVersion})
 	rec, err := m.Value()
 	require.NoError(t, err)
 	assert.Equal(t, "v", rec.NativeObject())
@@ -105,31 +108,133 @@ func TestAutoConsumeFetchesByTopicName(t *testing.T) {
 	assert.Equal(t, []string{"topic://t/n/x"}, f.topics)
 }
 
-func TestAutoConsumeFetchesOncePerTopicAndVersion(t *testing.T) {
-	release := make(chan struct{})
-	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
-		<-release
-		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
-	}}
-	ws := newWriterSchemas(f.fetch)
+// runConcurrentValues starts n goroutines that call Value on a message of one version and topic of
+// ws, waits until one of them is inside fetch (the fake signals entered), checks that no second
+// fetch starts while it is in flight, then releases it. It returns the n results.
+func runConcurrentValues(t *testing.T, f *fetchRecorder, ws *writerSchemas, entered, release chan struct{},
+	n int) []error {
+	t.Helper()
+	errs := make([]error, n)
+	vals := make([]any, n)
 	var wg sync.WaitGroup
-	var bad atomic.Int32
-	for range 8 {
+	for i := range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			m := newMessage(&fakeV4Message{payload: []byte("v"), version: []byte{3}}, MessageID{}, "topic://t/n/x",
+			m := newMessage(&fakeV4Message{payload: []byte("v"), version: testVersion}, MessageID{}, "topic://t/n/x",
 				AutoConsumeSchema(), ws)
 			rec, err := m.Value()
-			if err != nil || rec.NativeObject() != "v" {
-				bad.Add(1)
+			errs[i] = err
+			if err == nil {
+				vals[i] = rec.NativeObject()
 			}
 		}()
 	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no fetch started")
+	}
+	assert.Never(t, func() bool { return f.count() > 1 }, 100*time.Millisecond, 5*time.Millisecond)
 	close(release)
 	wg.Wait()
-	assert.Zero(t, bad.Load())
+	for i := range n {
+		if errs[i] == nil {
+			assert.Equal(t, "v", vals[i])
+		}
+	}
+	return errs
+}
+
+func TestAutoConsumeFetchesOncePerTopicAndVersion(t *testing.T) {
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
+		entered <- struct{}{}
+		<-release
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	}}
+	errs := runConcurrentValues(t, f, newWriterSchemas(f.fetch), entered, release, 8)
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
 	assert.Equal(t, 1, f.count())
+}
+
+func TestAutoConsumeConcurrentWaitersShareAFailedFetch(t *testing.T) {
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	f := &fetchRecorder{fn: func(call int, _ string, _ []byte) (*internal.LookupSchema, error) {
+		if call == 1 {
+			entered <- struct{}{}
+			<-release
+			return nil, internal.ErrRequestTimeOut
+		}
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	}}
+	ws := newWriterSchemas(f.fetch)
+	errs := runConcurrentValues(t, f, ws, entered, release, 8)
+	for _, err := range errs {
+		assert.ErrorIs(t, err, ErrTimeout)
+	}
+	assert.Equal(t, 1, f.count())
+
+	m := newMessage(&fakeV4Message{payload: []byte("v"), version: testVersion}, MessageID{}, "topic://t/n/x",
+		AutoConsumeSchema(), ws)
+	rec, err := m.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "v", rec.NativeObject())
+	assert.Equal(t, 2, f.count())
+}
+
+func TestAutoConsumeRejectsAVersionThatIsNotEightBytes(t *testing.T) {
+	f := &fetchRecorder{fn: fixedSchema(internal.STRING)}
+	for _, version := range [][]byte{{1, 2, 3}, make([]byte, 9)} {
+		m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: version})
+		_, err := m.Value()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid schema version")
+	}
+	assert.Equal(t, 0, f.count())
+}
+
+func TestAutoConsumeFetchPanicLeavesTheKeyUsable(t *testing.T) {
+	panicking := true
+	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
+		if panicking {
+			panic("boom")
+		}
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	}}
+	ws := newWriterSchemas(f.fetch)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { assert.Equal(t, "boom", recover()) }()
+		_, _ = ws.decoder("topic://t/n/x", testVersion)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("decoder did not return after a panic")
+	}
+
+	panicking = false
+	got := make(chan error, 1)
+	go func() {
+		dec, err := ws.decoder("topic://t/n/x", testVersion)
+		if err == nil {
+			_, err = dec([]byte("v"), nil)
+		}
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the key is wedged after a panic")
+	}
+	assert.Equal(t, 2, f.count())
 }
 
 func TestAutoConsumeSameVersionOnTwoTopics(t *testing.T) {
@@ -140,7 +245,7 @@ func TestAutoConsumeSameVersionOnTwoTopics(t *testing.T) {
 		return &internal.LookupSchema{SchemaType: internal.INT32}, nil
 	}}
 	ws := newWriterSchemas(f.fetch)
-	version := make([]byte, 8)
+	version := make([]byte, schemaVersionLen)
 	s := AutoConsumeSchema()
 	msg := func(topic string) *Message[*GenericRecord] {
 		v4 := &fakeV4Message{payload: []byte{0, 0, 0, 5}, version: version}
@@ -164,7 +269,7 @@ func TestAutoConsumeFetchErrorIsRetried(t *testing.T) {
 		}
 		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
 	}}
-	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: testVersion})
 	_, err := m.Value()
 	assert.ErrorIs(t, err, ErrTimeout)
 	rec, err := m.Value()
@@ -175,7 +280,7 @@ func TestAutoConsumeFetchErrorIsRetried(t *testing.T) {
 
 func TestAutoConsumeUnsupportedTypeIsCached(t *testing.T) {
 	f := &fetchRecorder{fn: fixedSchema(internal.PROTOBUF)}
-	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: testVersion})
 	for range 2 {
 		_, err := m.Value()
 		assert.ErrorIs(t, err, ErrNotSupported)
@@ -195,13 +300,13 @@ func TestAutoConsumeSeparatedKeyValueUsesMessageKey(t *testing.T) {
 			},
 		}, nil
 	}}
-	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), key: "k", version: []byte{1}})
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), key: "k", version: testVersion})
 	rec, err := m.Value()
 	require.NoError(t, err)
 	assert.Equal(t, KeyValue[any, any]{Key: "k", Value: "v"}, rec.NativeObject())
 
 	// A message without a key has a null key side.
-	m = autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	m = autoMessage(f, &fakeV4Message{payload: []byte("v"), version: testVersion})
 	rec, err = m.Value()
 	require.NoError(t, err)
 	assert.Equal(t, KeyValue[any, any]{Key: nil, Value: "v"}, rec.NativeObject())
