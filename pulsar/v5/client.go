@@ -138,6 +138,8 @@ type Client struct {
 	children map[child]struct{}
 	// txn is the transaction coordinator, made by the first NewTransaction.
 	txn *txnCoordinator
+	// writerSchemas caches the writer schemas that AutoConsumeSchema decodes with.
+	writerSchemas *writerSchemas
 }
 
 // NewClient creates a client. It does not connect eagerly.
@@ -156,6 +158,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 	return &Client{
 		v4: v4, internals: internals, listenerName: opts.ListenerName, children: make(map[child]struct{}),
+		writerSchemas: newWriterSchemas(internals.LookupService.GetSchema),
 	}, nil
 }
 

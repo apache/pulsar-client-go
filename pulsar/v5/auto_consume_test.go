@@ -1,0 +1,208 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package pulsarv5
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+)
+
+// fetchRecorder is a fake schema fetch that counts its calls and records their arguments.
+type fetchRecorder struct {
+	mu     sync.Mutex
+	calls  int
+	topics []string
+	fn     func(call int, topic string, version []byte) (*internal.LookupSchema, error)
+}
+
+func (f *fetchRecorder) fetch(topic string, version []byte) (*internal.LookupSchema, error) {
+	f.mu.Lock()
+	f.calls++
+	call := f.calls
+	f.topics = append(f.topics, topic)
+	f.mu.Unlock()
+	return f.fn(call, topic, version)
+}
+
+func (f *fetchRecorder) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func fixedSchema(typ internal.SchemaType) func(int, string, []byte) (*internal.LookupSchema, error) {
+	return func(int, string, []byte) (*internal.LookupSchema, error) {
+		return &internal.LookupSchema{SchemaType: typ}, nil
+	}
+}
+
+func autoMessage(f *fetchRecorder, v4 *fakeV4Message) *Message[*GenericRecord] {
+	return newMessage(v4, MessageID{}, "topic://t/n/x", AutoConsumeSchema(), newWriterSchemas(f.fetch))
+}
+
+func TestAutoConsumeSchemaSubscribesAsAutoConsume(t *testing.T) {
+	assert.Equal(t, pulsar.SchemaType(pb.Schema_AutoConsume), AutoConsumeSchema().v4Schema().GetSchemaInfo().Type)
+}
+
+func TestNewProducerRejectsAutoConsumeSchema(t *testing.T) {
+	c, err := NewClient(ClientOptions{URL: "pulsar://127.0.0.1:1", Logger: quietLogger()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	p, err := NewProducer(testContext(t), c, AutoConsumeSchema(), ProducerOptions{Topic: "topic://public/default/auto"})
+	assert.Nil(t, p)
+	assert.ErrorIs(t, err, ErrInvalidConfiguration)
+}
+
+func TestAutoConsumeWithoutSchemaVersionIsBytes(t *testing.T) {
+	f := &fetchRecorder{fn: fixedSchema(internal.STRING)}
+	payload := []byte("raw")
+	for _, version := range [][]byte{nil, {}} {
+		m := autoMessage(f, &fakeV4Message{payload: payload, version: version})
+		rec, err := m.Value()
+		require.NoError(t, err)
+		assert.Equal(t, SchemaTypeBytes, rec.SchemaType())
+		assert.Equal(t, []byte("raw"), rec.NativeObject())
+	}
+	// The record does not share the receive buffer.
+	m := autoMessage(f, &fakeV4Message{payload: payload})
+	rec, err := m.Value()
+	require.NoError(t, err)
+	payload[0] = 'X'
+	assert.Equal(t, []byte("raw"), rec.NativeObject())
+	assert.Equal(t, 0, f.count())
+}
+
+func TestAutoConsumeFetchesByTopicName(t *testing.T) {
+	f := &fetchRecorder{fn: fixedSchema(internal.STRING)}
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	rec, err := m.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "v", rec.NativeObject())
+	// The fake's own Topic() is the segment name.
+	assert.Equal(t, []string{"topic://t/n/x"}, f.topics)
+}
+
+func TestAutoConsumeFetchesOncePerTopicAndVersion(t *testing.T) {
+	release := make(chan struct{})
+	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
+		<-release
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	}}
+	ws := newWriterSchemas(f.fetch)
+	var wg sync.WaitGroup
+	var bad atomic.Int32
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m := newMessage(&fakeV4Message{payload: []byte("v"), version: []byte{3}}, MessageID{}, "topic://t/n/x",
+				AutoConsumeSchema(), ws)
+			rec, err := m.Value()
+			if err != nil || rec.NativeObject() != "v" {
+				bad.Add(1)
+			}
+		}()
+	}
+	close(release)
+	wg.Wait()
+	assert.Zero(t, bad.Load())
+	assert.Equal(t, 1, f.count())
+}
+
+func TestAutoConsumeSameVersionOnTwoTopics(t *testing.T) {
+	f := &fetchRecorder{fn: func(_ int, topic string, _ []byte) (*internal.LookupSchema, error) {
+		if topic == "topic://t/n/a" {
+			return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+		}
+		return &internal.LookupSchema{SchemaType: internal.INT32}, nil
+	}}
+	ws := newWriterSchemas(f.fetch)
+	version := make([]byte, 8)
+	s := AutoConsumeSchema()
+	msg := func(topic string) *Message[*GenericRecord] {
+		v4 := &fakeV4Message{payload: []byte{0, 0, 0, 5}, version: version}
+		return newMessage(v4, MessageID{}, topic, s, ws)
+	}
+	a, err := msg("topic://t/n/a").Value()
+	require.NoError(t, err)
+	b, err := msg("topic://t/n/b").Value()
+	require.NoError(t, err)
+	assert.Equal(t, SchemaTypeString, a.SchemaType())
+	assert.Equal(t, "\x00\x00\x00\x05", a.NativeObject())
+	assert.Equal(t, SchemaTypeInt32, b.SchemaType())
+	assert.Equal(t, int32(5), b.NativeObject())
+	assert.Equal(t, 2, f.count())
+}
+
+func TestAutoConsumeFetchErrorIsRetried(t *testing.T) {
+	f := &fetchRecorder{fn: func(call int, _ string, _ []byte) (*internal.LookupSchema, error) {
+		if call == 1 {
+			return nil, internal.ErrRequestTimeOut
+		}
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	}}
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	_, err := m.Value()
+	assert.ErrorIs(t, err, ErrTimeout)
+	rec, err := m.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "v", rec.NativeObject())
+	assert.Equal(t, 2, f.count())
+}
+
+func TestAutoConsumeUnsupportedTypeIsCached(t *testing.T) {
+	f := &fetchRecorder{fn: fixedSchema(internal.PROTOBUF)}
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	for range 2 {
+		_, err := m.Value()
+		assert.ErrorIs(t, err, ErrNotSupported)
+	}
+	assert.Equal(t, 1, f.count())
+}
+
+func TestAutoConsumeSeparatedKeyValueUsesMessageKey(t *testing.T) {
+	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
+		return &internal.LookupSchema{
+			SchemaType: internal.KeyValue,
+			Data:       append(lp(nil), lp(nil)...),
+			Properties: map[string]string{
+				"key.schema.type":   "STRING",
+				"value.schema.type": "STRING",
+				"kv.encoding.type":  "SEPARATED",
+			},
+		}, nil
+	}}
+	m := autoMessage(f, &fakeV4Message{payload: []byte("v"), key: "k", version: []byte{1}})
+	rec, err := m.Value()
+	require.NoError(t, err)
+	assert.Equal(t, KeyValue[any, any]{Key: "k", Value: "v"}, rec.NativeObject())
+
+	// A message without a key has a null key side.
+	m = autoMessage(f, &fakeV4Message{payload: []byte("v"), version: []byte{1}})
+	rec, err = m.Value()
+	require.NoError(t, err)
+	assert.Equal(t, KeyValue[any, any]{Key: nil, Value: "v"}, rec.NativeObject())
+}

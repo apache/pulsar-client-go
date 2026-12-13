@@ -112,7 +112,7 @@ func TestDLQForwardBuildsMessage(t *testing.T) {
 		got = m
 		return nil
 	}
-	src := &fakeV4Message{payload: []byte("payload")}
+	src := &fakeV4Message{payload: []byte("payload"), key: "k"}
 	id := newMessageID(4, pulsar.NewMessageID(1, 2, -1, 0))
 	require.NoError(t, f.forward(context.Background(), src, id))
 

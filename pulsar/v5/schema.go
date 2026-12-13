@@ -40,6 +40,11 @@ type Schema[T any] struct {
 	v4    pulsar.Schema
 	encFn func(T) ([]byte, error)
 	decFn func([]byte) (T, error)
+	// decMsgFn, when set, decodes a received message instead of decFn, for a schema that needs more
+	// than the payload. Only AutoConsumeSchema sets it.
+	decMsgFn func(*Message[T]) (T, error)
+	// consumeOnly marks a schema that NewProducer refuses.
+	consumeOnly bool
 }
 
 func (s *Schema[T]) v4Schema() pulsar.Schema { return s.v4 }

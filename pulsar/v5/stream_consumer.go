@@ -510,7 +510,7 @@ func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[
 	positions, incarnations := s.vectorLocked()
 	mid := newStreamMessageID(sc.seg.id, id, positions)
 	mid.incarnations, mid.sequence, mid.consumer = incarnations, s.enqueued, s.uid
-	return newMessage(m, mid, s.topic, s.schema)
+	return newMessage(m, mid, s.topic, s.schema, s.client.writerSchemas)
 }
 
 // vectorLocked returns a snapshot of the position vector and the incarnation of the segment that

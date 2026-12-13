@@ -98,6 +98,13 @@ type KeyValue[K, V any] struct {
 //   - for KEY_VALUE NativeObject is a KeyValue[any, any]; each side is the primitive value, a
 //     *GenericRecord for a structured side, or nil for a null side;
 //   - for a structured record (AVRO, JSON, PROTOBUF_NATIVE) use Fields and Field.
+//
+// AutoConsumeSchema makes these records. Each one shows the schema version its message was
+// written with, so the records of one topic can differ in their fields. A message with no schema
+// version is a BYTES record. A SEPARATED key/value message takes its key from the message key, which
+// is decoded from base64 when the producer sent it that way. A record holds copies of the payload
+// and the key, never the receive buffer. Value fails with ErrNotSupported for a PROTOBUF writer
+// schema, and for Java's date and time types.
 type GenericRecord struct {
 	typ    SchemaType
 	fields []Field

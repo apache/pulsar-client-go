@@ -605,7 +605,7 @@ func (q *QueueConsumer[T]) receive(sc *segmentConsumer) {
 			}
 			return
 		}
-		msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), q.topic, q.schema)
+		msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), q.topic, q.schema, q.client.writerSchemas)
 		if q.dlq != nil && q.dlq.shouldForward(m.RedeliveryCount()) {
 			if !q.deadLetter(sc, m, msg.id) {
 				return

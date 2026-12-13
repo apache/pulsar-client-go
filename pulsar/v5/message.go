@@ -30,20 +30,29 @@ type Message[T any] struct {
 	id     MessageID
 	topic  string
 	schema *Schema[T]
-	seq    int64
+	// ws caches the writer schemas of the client, for AutoConsumeSchema.
+	ws  *writerSchemas
+	seq int64
 	// source is the segment of a checkpoint consumer that the message was read from, whose
 	// position the message moves once received; nil for the other consumers.
 	source *checkpointSegment
 }
 
-func newMessage[T any](m pulsar.Message, id MessageID, topic string, s *Schema[T]) *Message[T] {
+func newMessage[T any](m pulsar.Message, id MessageID, topic string, s *Schema[T], ws *writerSchemas) *Message[T] {
 	seq, _ := v5bridge.MessageSequenceID(m)
-	return &Message[T]{v4: m, id: id, topic: topic, schema: s, seq: seq}
+	return &Message[T]{v4: m, id: id, topic: topic, schema: s, ws: ws, seq: seq}
 }
 
 // Value decodes the payload with the consumer's schema on every call. A decode
-// error does not affect Payload or the consumer.
-func (m *Message[T]) Value() (T, error) { return m.schema.decode(m.v4.Payload()) }
+// error does not affect Payload or the consumer. With AutoConsumeSchema, the message is decoded
+// with the schema it was written with, and the first call for a schema version of a topic may
+// block while the client fetches it; see AutoConsumeSchema.
+func (m *Message[T]) Value() (T, error) {
+	if m.schema.decMsgFn != nil {
+		return m.schema.decMsgFn(m)
+	}
+	return m.schema.decode(m.v4.Payload())
+}
 
 // Payload returns the raw message payload.
 func (m *Message[T]) Payload() []byte { return m.v4.Payload() }
