@@ -219,7 +219,7 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 		messageCh:                  make(chan ConsumerMessage), // nobody reads it, so the dispatcher keeps its batch locally
 		closeCh:                    make(chan struct{}),
 		connectedCh:                make(chan uint64, 1),
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		compressionProviders:       sync.Map{},
 		options:                    &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000},
 		metrics:                    newTestMetrics(),
@@ -264,7 +264,7 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 
 	// Barrier: the dispatcher handles this event only after the reconnect branch completed, so
 	// whatever the branch drops has been dropped by now.
-	pc.dispatcherSeekingControlCh <- struct{}{}
+	pc.dispatcherSeekingControlCh <- true
 	require.Eventually(t, func() bool { return pc.isSeeking.Load() },
 		time.Second, time.Millisecond)
 
@@ -1816,4 +1816,100 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
+}
+
+// seekFailRPCClient fails every request on a connection with ErrRequestTimeOut, as when the
+// broker does not answer a SEEK within the operation timeout, without the connection being closed.
+// Before failing, it waits until the dispatcher has processed the seek pause signal, so the
+// failure happens while dispatching is paused, like in the real sequence of a failed seek.
+type seekFailRPCClient struct {
+	internal.RPCClient
+	isSeeking *atomic.Bool
+}
+
+func (c *seekFailRPCClient) NewRequestID() uint64 { return 1 }
+
+func (c *seekFailRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection,
+	_ uint64, _ pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for !c.isSeeking.Load() {
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for the dispatcher to pause for the seek")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil, internal.ErrRequestTimeOut
+}
+
+// TestDispatchResumesAfterFailedSeek verifies that when the SEEK request of Seek or SeekByTime
+// fails without the connection being closed, the consumer keeps delivering messages: both the
+// batch the dispatcher held when the seek paused it and the messages that arrive afterwards.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1699
+func TestDispatchResumesAfterFailedSeek(t *testing.T) {
+	t.Run("Seek", func(t *testing.T) {
+		testDispatchResumesAfterFailedSeek(t, false)
+	})
+	t.Run("SeekByTime", func(t *testing.T) {
+		testDispatchResumesAfterFailedSeek(t, true)
+	})
+}
+
+func testDispatchResumesAfterFailedSeek(t *testing.T, byTime bool) {
+	pc := &partitionConsumer{
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		messageCh:                  make(chan ConsumerMessage), // not read until the seek failed
+		closeCh:                    make(chan struct{}),
+		connectedCh:                make(chan uint64, 1),
+		dispatcherSeekingControlCh: make(chan bool),
+		compressionProviders:       sync.Map{},
+		options:                    &partitionConsumerOpts{},
+		metrics:                    newTestMetrics(),
+		decryptor:                  crypto.NewNoopDecryptor(),
+		log:                        log.DefaultNopLogger(),
+		dlq:                        &dlqRouter{},
+	}
+	pc.client = &client{rpcClient: &seekFailRPCClient{isSeeking: &pc.isSeeking}}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	go pc.runEventsLoop()
+	go pc.dispatcher()
+	t.Cleanup(func() { close(pc.closeCh) })
+
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 1),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it holds the batch.
+	pc.queueCh <- []*message{{payLoad: []byte("before-seek")}}
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	// The seek fails: the SEEK request times out and no reconnection follows.
+	var err error
+	if byTime {
+		err = c.SeekByTime(time.Now())
+	} else {
+		err = c.Seek(NewMessageID(1, 2, 0, -1))
+	}
+	require.ErrorContains(t, err, internal.ErrRequestTimeOut.Error())
+
+	receive := func(expected string) {
+		select {
+		case cm := <-pc.messageCh:
+			assert.Equal(t, expected, string(cm.Message.(*message).payLoad))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %q not dispatched after the failed seek (isSeeking=%v)",
+				expected, pc.isSeeking.Load())
+		}
+	}
+	receive("before-seek")
+
+	pc.queueCh <- []*message{{payLoad: []byte("after-seek")}}
+	receive("after-seek")
 }

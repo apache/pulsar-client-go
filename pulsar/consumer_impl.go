@@ -795,7 +795,11 @@ func (c *consumer) Seek(msgID MessageID) error {
 		<-c.messageCh
 	}
 
-	return consumer.Seek(msgID)
+	if err := consumer.Seek(msgID); err != nil {
+		consumer.resumeDispatchMessage()
+		return err
+	}
+	return nil
 }
 
 func (c *consumer) SeekByTime(time time.Time) error {
@@ -813,6 +817,7 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	// run SeekByTime on every partition of topic
 	for _, cons := range consumers {
 		if err := cons.SeekByTime(time); err != nil {
+			cons.resumeDispatchMessage()
 			msg := fmt.Sprintf("unable to SeekByTime for topic=%s subscription=%s", c.topic, c.Subscription())
 			errs = pkgerrors.Wrap(newError(SeekFailed, err.Error()), msg)
 		}

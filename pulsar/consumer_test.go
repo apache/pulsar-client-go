@@ -7183,7 +7183,7 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	pc := &partitionConsumer{
 		topic:                      "persistent://public/default/test-topic",
 		eventsCh:                   eventsCh,
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		log:                        plog.DefaultNopLogger(),
 	}
 	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
