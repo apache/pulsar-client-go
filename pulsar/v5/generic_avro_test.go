@@ -18,6 +18,7 @@
 package pulsarv5
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 	"time"
@@ -220,4 +221,28 @@ func TestGenericDecodeKeyValueWithAvroValue(t *testing.T) {
 	val, ok := kv.Value.(*GenericRecord)
 	require.True(t, ok)
 	assert.Equal(t, int32(9), mustField(t, val, "n"))
+}
+
+// TestGenericDecodeAvroDepthLimit uses a recursive record. Each level is a union and a record, so
+// a payload of n branch-1 bytes and one branch-0 byte walks 2n+2 levels: 4999 levels decode and
+// 5000 exceed the limit of 10000.
+func TestGenericDecodeAvroDepthLimit(t *testing.T) {
+	def := `{"type":"record","name":"Node","fields":[{"name":"next","type":["null","Node"]}]}`
+	dec, err := newAvroDecoder([]byte(def))
+	require.NoError(t, err)
+	payload := func(n int) []byte {
+		return append(bytes.Repeat([]byte{0x02}, n), 0x00)
+	}
+
+	rec, err := dec(payload(4999), nil)
+	require.NoError(t, err)
+	assert.Equal(t, SchemaTypeAvro, rec.SchemaType())
+
+	_, err = dec(payload(5000), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AVRO")
+	assert.Contains(t, err.Error(), "too deep")
+
+	_, err = dec(payload(2_000_000), nil)
+	assert.Error(t, err)
 }

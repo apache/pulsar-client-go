@@ -42,7 +42,7 @@ func newJSONDecoder(def []byte) (genericDecoder, error) {
 	return func(payload, _ []byte) (*GenericRecord, error) {
 		dec := json.NewDecoder(bytes.NewReader(payload))
 		dec.UseNumber()
-		v, err := readJSONValue(dec, defFields)
+		v, err := readJSONValue(dec, defFields, 0)
 		if err != nil {
 			return nil, fmt.Errorf("invalid JSON payload: %w", err)
 		}
@@ -57,20 +57,23 @@ func newJSONDecoder(def []byte) (genericDecoder, error) {
 }
 
 // readJSONValue reads one value. fieldNames, when not nil, are the field names of an object
-// value instead of its keys.
-func readJSONValue(dec *json.Decoder, fieldNames []string) (any, error) {
+// value instead of its keys. depth is the nesting of the value, counting arrays and objects.
+func readJSONValue(dec *json.Decoder, fieldNames []string, depth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
 	switch t := tok.(type) {
 	case json.Delim:
+		if depth++; depth > maxGenericDepth {
+			return nil, fmt.Errorf("nesting deeper than %d levels", maxGenericDepth)
+		}
 		if t == '{' {
-			return readJSONObject(dec, fieldNames)
+			return readJSONObject(dec, fieldNames, depth)
 		}
 		arr := []any{}
 		for dec.More() {
-			v, err := readJSONValue(dec, nil)
+			v, err := readJSONValue(dec, nil, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -96,7 +99,7 @@ func readJSONValue(dec *json.Decoder, fieldNames []string) (any, error) {
 
 // readJSONObject reads the rest of an object whose '{' is consumed. A repeated key keeps its
 // first position and its last value.
-func readJSONObject(dec *json.Decoder, fieldNames []string) (*GenericRecord, error) {
+func readJSONObject(dec *json.Decoder, fieldNames []string, depth int) (*GenericRecord, error) {
 	var keys []string
 	values := map[string]any{}
 	for dec.More() {
@@ -108,7 +111,7 @@ func readJSONObject(dec *json.Decoder, fieldNames []string) (*GenericRecord, err
 		if !ok {
 			return nil, fmt.Errorf("unexpected object key %v", kt)
 		}
-		v, err := readJSONValue(dec, nil)
+		v, err := readJSONValue(dec, nil, depth)
 		if err != nil {
 			return nil, err
 		}

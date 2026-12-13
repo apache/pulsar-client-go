@@ -18,6 +18,7 @@
 package pulsarv5
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
@@ -113,4 +114,26 @@ func TestGenericDecodeKeyValueWithJSONSide(t *testing.T) {
 	kv := rec.NativeObject().(KeyValue[any, any])
 	assert.Equal(t, int64(1), mustField(t, kv.Key.(*GenericRecord), "id"))
 	assert.Equal(t, int32(4), kv.Value)
+}
+
+func TestGenericDecodeJSONDepthLimit(t *testing.T) {
+	nested := func(n int) []byte {
+		return []byte(strings.Repeat("[", n) + strings.Repeat("]", n))
+	}
+	dec, err := newJSONDecoder(nil)
+	require.NoError(t, err)
+
+	rec, err := dec(nested(10000), nil)
+	require.NoError(t, err)
+	assert.Equal(t, SchemaTypeJSON, rec.SchemaType())
+
+	_, err = dec(nested(10001), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "JSON")
+
+	// Unterminated and object nesting are rejected too, without exhausting the stack.
+	_, err = dec([]byte(strings.Repeat("[", 5_000_000)), nil)
+	assert.Error(t, err)
+	_, err = dec([]byte(strings.Repeat(`{"a":`, 10001)), nil)
+	assert.Error(t, err)
 }
