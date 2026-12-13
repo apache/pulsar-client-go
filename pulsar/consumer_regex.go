@@ -103,6 +103,8 @@ func newRegexConsumer(c *client, opts ConsumerOptions, tn *internal.TopicName, p
 		for _, c := range rc.consumers {
 			c.Close()
 		}
+		dlq.close()
+		rlq.close()
 		return nil, errs
 	}
 
