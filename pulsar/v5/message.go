@@ -30,7 +30,7 @@ type Message[T any] struct {
 	id     MessageID
 	topic  string
 	schema *Schema[T]
-	// ws caches the writer schemas of the client, for AutoConsumeSchema.
+	// ws caches the writer schemas of its consumer, for AutoConsumeSchema.
 	ws  *writerSchemas
 	seq int64
 	// source is the segment of a checkpoint consumer that the message was read from, whose

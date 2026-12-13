@@ -174,7 +174,10 @@ func (c v4SegmentConsumer) AckIDCumulativeWithTxn(id pulsar.MessageID, txn pulsa
 // Receive, ReceiveBatch or Messages returns them, or Close drops them. A QueueConsumer is safe for
 // concurrent use.
 type QueueConsumer[T any] struct {
-	client    *Client
+	client *Client
+	// ws caches the writer schemas of the messages, for AutoConsumeSchema. It lives as long as the
+	// consumer, so that a re-created topic does not decode with the schemas of its predecessor.
+	ws        *writerSchemas
 	schema    *Schema[T]
 	opts      QueueConsumerOptions // with the defaults in place
 	topic     string               // the resolved topic, set by start
@@ -292,6 +295,7 @@ func newQueueConsumer[T any](c *Client, s *Schema[T], o QueueConsumerOptions,
 	o = snapshotQueueOptions(o)
 	q := &QueueConsumer[T]{
 		client:      c,
+		ws:          newWriterSchemas(c.fetchWriterSchema),
 		schema:      s,
 		opts:        o,
 		queue:       newReceiveQueue[T](o.ReceiverQueueSize, c.internals.MemLimit),
@@ -605,7 +609,7 @@ func (q *QueueConsumer[T]) receive(sc *segmentConsumer) {
 			}
 			return
 		}
-		msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), q.topic, q.schema, q.client.writerSchemas)
+		msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), q.topic, q.schema, q.ws)
 		if q.dlq != nil && q.dlq.shouldForward(m.RedeliveryCount()) {
 			if !q.deadLetter(sc, m, msg.id) {
 				return

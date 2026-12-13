@@ -139,8 +139,6 @@ type Client struct {
 	children map[child]struct{}
 	// txn is the transaction coordinator, made by the first NewTransaction.
 	txn *txnCoordinator
-	// writerSchemas caches the writer schemas that AutoConsumeSchema decodes with.
-	writerSchemas *writerSchemas
 	// fetches counts the writer schema fetches in flight; Close waits for them. Add is called under
 	// mu while the client is open, so no Add races the Wait that follows closed being set.
 	fetches sync.WaitGroup
@@ -160,11 +158,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		v4.Close()
 		return nil, newError(CategoryUnknown, "cannot access client internals", nil)
 	}
-	c := &Client{
+	return &Client{
 		v4: v4, internals: internals, listenerName: opts.ListenerName, children: make(map[child]struct{}),
-	}
-	c.writerSchemas = newWriterSchemas(c.fetchWriterSchema)
-	return c, nil
+	}, nil
 }
 
 func validServiceURL(s string) bool {

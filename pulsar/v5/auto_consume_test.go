@@ -344,9 +344,10 @@ func TestAutoConsumeValueAfterCloseFailsWithoutFetching(t *testing.T) {
 		calls.Add(1)
 		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
 	})
+	ws := newWriterSchemas(c.fetchWriterSchema)
 	newMsg := func(v byte) *Message[*GenericRecord] {
 		return newMessage(&fakeV4Message{payload: []byte("v"), version: versionOf(v)}, MessageID{}, "topic://t/n/x",
-			AutoConsumeSchema(), c.writerSchemas)
+			AutoConsumeSchema(), ws)
 	}
 	// Version 1 is cached before Close.
 	_, err := newMsg(1).Value()
@@ -373,7 +374,7 @@ func TestClientCloseWaitsForWriterSchemaFetch(t *testing.T) {
 	valueDone := make(chan error, 1)
 	go func() {
 		_, err := newMessage(&fakeV4Message{payload: []byte("v"), version: versionOf(1)}, MessageID{}, "topic://t/n/x",
-			AutoConsumeSchema(), c.writerSchemas).Value()
+			AutoConsumeSchema(), newWriterSchemas(c.fetchWriterSchema)).Value()
 		valueDone <- err
 	}()
 	select {
@@ -447,11 +448,30 @@ func TestAutoConsumeHTTPKeyValueAgainstV4(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 
 	m := newMessage(&fakeV4Message{payload: []byte("v"), version: testVersion}, MessageID{}, "persistent://public/default/kv",
-		AutoConsumeSchema(), c.writerSchemas)
+		AutoConsumeSchema(), newWriterSchemas(c.fetchWriterSchema))
 	for range 2 {
 		_, err = m.Value()
 		require.ErrorIs(t, err, ErrNotSupported)
 		assert.Contains(t, err.Error(), "KEY_VALUE")
 	}
 	assert.EqualValues(t, 1, requests.Load())
+}
+
+// TestConsumersDoNotShareWriterSchemas: the cache belongs to the consumer, so a topic that is
+// deleted and created again does not decode with the schemas of its predecessor.
+func TestConsumersDoNotShareWriterSchemas(t *testing.T) {
+	var calls atomic.Int32
+	c := newLookupClient(t, func(string, []byte) (*internal.LookupSchema, error) {
+		calls.Add(1)
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	})
+	q1 := newQueueConsumer(c, AutoConsumeSchema(), QueueConsumerOptions{Topic: "topic://public/default/x"}, nil)
+	q2 := newQueueConsumer(c, AutoConsumeSchema(), QueueConsumerOptions{Topic: "topic://public/default/x"}, nil)
+	require.NotNil(t, q1.ws)
+	require.NotSame(t, q1.ws, q2.ws)
+	for _, ws := range []*writerSchemas{q1.ws, q1.ws, q2.ws} {
+		_, err := ws.decoder("topic://public/default/x", testVersion)
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 2, calls.Load(), "one fetch per consumer")
 }

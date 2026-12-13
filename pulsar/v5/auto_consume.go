@@ -38,10 +38,13 @@ import (
 // schema registered on the topic. On a topic that has no schema yet, such a consumer does not
 // register one.
 //
-// Value fetches the writer schema of a message from the broker the first time the client sees
-// its schema version on a topic, and keeps it for the lifetime of the client. Value can therefore
-// block, for up to the client's operation timeout, on the first message of each version. Concurrent
-// first calls for one version share a single fetch.
+// Value fetches the writer schema of a message from the broker the first time its consumer sees
+// that schema version on a topic, and keeps it for the lifetime of the consumer. The cache is not
+// shared between consumers, so a topic that is deleted and created again, whose schema versions
+// start from 0 again, is not decoded with the schemas of the old one. Value can block, for up to
+// the client's operation timeout, on the first message of each version. Concurrent first calls for
+// one version share a single fetch. After Client.Close, Value fails with ErrAlreadyClosed for a
+// version that was not fetched before, and still decodes the ones that were.
 //
 // When the fetch fails, the call that made it and every call waiting on it return a *Error that
 // wraps the cause, such as ErrTimeout, and the next call fetches again. A writer schema of an
@@ -139,7 +142,8 @@ func httpUnsupportedSchema(err error) error {
 		"the writer schema type %s cannot be fetched over an HTTP service URL; use a pulsar:// service URL", typ), err)
 }
 
-// writerSchemas caches the decoders of the writer schemas that a client has seen.
+// writerSchemas caches the decoders of the writer schemas that one consumer has seen. It is not
+// shared: schema versions restart from 0 when a topic is deleted and created again.
 type writerSchemas struct {
 	fetch func(topic string, version []byte) (*internal.LookupSchema, error)
 
