@@ -237,6 +237,41 @@
 //	c, err = pulsarv5.NewCheckpointConsumer(ctx, client, pulsarv5.StringSchema(),
 //		pulsarv5.CheckpointConsumerOptions{Topic: "topic://public/default/orders", StartPosition: cp})
 //
+// # Schemas
+//
+// A Schema[T] encodes and decodes the values of a topic, and its constructors cover the primitive
+// types and structured formats: BytesSchema, StringSchema, BoolSchema, Int8Schema, Int16Schema,
+// Int32Schema, Int64Schema, Float32Schema, Float64Schema, JSONSchema, AvroSchema, ProtobufSchema
+// and ProtoNativeSchema.
+//
+// AutoConsumeSchema is for consumers only: it decodes each message into a *GenericRecord with the
+// schema the message was written with, which its consumer fetches from the broker the first time
+// it sees a schema version of a topic, and keeps for as long as the consumer lives. Value can block
+// on that first message, and fails with ErrNotSupported for a writer schema that has no generic
+// form, and for KEY_VALUE and Java's date and time writer types when the service URL is http:// or
+// https://. NewProducer refuses it with ErrInvalidConfiguration.
+//
+//	s, err := pulsarv5.SubscribeStream(ctx, client, pulsarv5.AutoConsumeSchema(),
+//		pulsarv5.StreamConsumerOptions{Topic: "topic://public/default/orders", Subscription: "audit"})
+//	if err != nil {
+//		return err
+//	}
+//	defer s.Close()
+//	m, err := s.Receive(ctx)
+//	if err != nil {
+//		return err
+//	}
+//	rec, err := m.Value()
+//	if err != nil {
+//		return err
+//	}
+//	if rec.SchemaType() == pulsarv5.SchemaTypeAvro {
+//		for _, f := range rec.Fields() {
+//			v, _ := rec.Field(f.Name)
+//			fmt.Println(f.Name, v)
+//		}
+//	}
+//
 // # Transactions
 //
 // A Transaction groups sends and acknowledgments that take effect together when it commits, and

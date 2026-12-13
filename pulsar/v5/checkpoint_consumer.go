@@ -88,7 +88,10 @@ type CheckpointConsumerOptions struct {
 // limit (see ClientOptions.MemoryLimitBytes) until Receive, ReceiveBatch or Messages returns them,
 // or Close drops them. A CheckpointConsumer is safe for concurrent use.
 type CheckpointConsumer[T any] struct {
-	client  *Client
+	client *Client
+	// ws caches the writer schemas of the messages, for AutoConsumeSchema. It lives as long as the
+	// consumer, so that a re-created topic does not decode with the schemas of its predecessor.
+	ws      *writerSchemas
 	schema  *Schema[T]
 	opts    CheckpointConsumerOptions // with the defaults and the effective name in place
 	created time.Time                 // when the consumer was created, which bounds the wait of start
@@ -299,6 +302,7 @@ func newCheckpointConsumer[T any](c *Client, s *Schema[T], o CheckpointConsumerO
 	}
 	cc := &CheckpointConsumer[T]{
 		client:  c,
+		ws:      newWriterSchemas(c.fetchWriterSchema),
 		schema:  s,
 		opts:    o,
 		created: time.Now(),

@@ -164,7 +164,7 @@ func TestV5BridgeKeyBase64EncodedIgnoresOtherTypes(t *testing.T) {
 	assert.False(t, v5bridge.KeyBase64Encoded(nil))
 	assert.False(t, v5bridge.KeyBase64Encoded((*message)(nil)))
 	assert.False(t, v5bridge.KeyBase64Encoded(&message{key: "k"}))
-	assert.True(t, v5bridge.KeyBase64Encoded(&message{key: "k", keyBase64Encoded: true}))
+	assert.True(t, v5bridge.KeyBase64Encoded(&message{key: "k", keyB64Encoded: true}))
 
 	assert.NotPanics(t, func() {
 		v5bridge.SetKeyBase64Encoded(nil)

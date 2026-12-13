@@ -242,6 +242,8 @@ func NewProducer[T any](ctx context.Context, c *Client, s *Schema[T], o Producer
 		return nil, newError(CategoryInvalidConfiguration, "a topic is required", nil)
 	case s == nil:
 		return nil, newError(CategoryInvalidConfiguration, "a schema is required", nil)
+	case s.consumeOnly:
+		return nil, newError(CategoryInvalidConfiguration, "this schema can only be used by consumers", nil)
 	case o.EnableChunking && !o.DisableBatching:
 		return nil, newError(CategoryInvalidConfiguration, "chunking requires batching to be disabled", nil)
 	}

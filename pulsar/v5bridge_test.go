@@ -732,3 +732,27 @@ func TestBridgeAckIDWithTxnRejectsWrongTypes(t *testing.T) {
 	assert.Error(t, v5bridge.AckIDWithTxn(&consumer{}, id, "not a txn", true))
 	assert.Error(t, v5bridge.AckIDWithTxn("x", id, txn, true))
 }
+
+func TestMessageKeyBytesHook(t *testing.T) {
+	tests := []struct {
+		name   string
+		msg    any
+		key    []byte
+		wantOK bool
+	}{
+		{"flagged base64 key", &message{key: "AQI=", keyB64Encoded: true}, []byte{1, 2}, true},
+		{"flagged key that is not base64", &message{key: "%%", keyB64Encoded: true}, []byte("%%"), true},
+		// A Java SEPARATED producer flags every key it sends, an empty one included.
+		{"flagged empty key", &message{key: "", keyB64Encoded: true}, []byte{}, true},
+		{"plain key", &message{key: "k"}, []byte("k"), true},
+		{"no key", &message{}, nil, true},
+		{"not a received message", "x", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			key, ok := v5bridge.MessageKeyBytes(tc.msg)
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Equal(t, tc.key, key)
+		})
+	}
+}

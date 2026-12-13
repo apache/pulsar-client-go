@@ -112,7 +112,7 @@ func TestDLQForwardBuildsMessage(t *testing.T) {
 		got = m
 		return nil
 	}
-	src := &fakeV4Message{payload: []byte("payload")}
+	src := &fakeV4Message{payload: []byte("payload"), key: "k"}
 	id := newMessageID(4, pulsar.NewMessageID(1, 2, -1, 0))
 	require.NoError(t, f.forward(context.Background(), src, id))
 
@@ -132,7 +132,7 @@ func TestDLQForwardBuildsMessage(t *testing.T) {
 }
 
 func TestDLQForwardKeepsBase64EncodedKeyFlag(t *testing.T) {
-	src := &fakeV4Message{payload: []byte("payload")}
+	src := &fakeV4Message{payload: []byte("payload"), key: "k"}
 	hook := v5bridge.KeyBase64Encoded
 	t.Cleanup(func() { v5bridge.KeyBase64Encoded = hook })
 	// Only a message that a v4 consumer received can carry the flag; stand in for the bridge.

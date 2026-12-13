@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"time"
@@ -154,12 +155,29 @@ func init() {
 	}
 	v5bridge.KeyBase64Encoded = func(msg any) bool {
 		m, ok := msg.(*message)
-		return ok && m != nil && m.keyBase64Encoded
+		return ok && m != nil && m.keyB64Encoded
 	}
 	v5bridge.SetKeyBase64Encoded = func(msg any) {
 		if m, ok := msg.(*ProducerMessage); ok && m != nil {
 			m.keyBase64Encoded = true
 		}
+	}
+	v5bridge.MessageKeyBytes = func(msg any) ([]byte, bool) {
+		m, ok := msg.(*message)
+		if !ok || m == nil {
+			return nil, false
+		}
+		// The flag comes first: a Java SEPARATED producer flags every key it sends, so a flagged empty
+		// key is an empty key, which decodes to an empty, non-nil slice, and not a missing one.
+		if m.keyB64Encoded {
+			if decoded, err := base64.StdEncoding.DecodeString(m.key); err == nil {
+				return decoded, true
+			}
+		}
+		if m.key == "" {
+			return nil, true
+		}
+		return []byte(m.key), true
 	}
 	v5bridge.BatchIndexAckID = func(id any) (any, bool) {
 		mid, ok := id.(MessageID)
