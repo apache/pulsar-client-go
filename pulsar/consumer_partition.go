@@ -1607,12 +1607,13 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 			pc.log.Warnf("consuming encrypted message due to error in decryption: %v", err)
 			messages := []*message{
 				{
-					publishTime:  timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
-					eventTime:    timeFromUnixTimestampMillis(msgMeta.GetEventTime()),
-					key:          msgMeta.GetPartitionKey(),
-					producerName: msgMeta.GetProducerName(),
-					properties:   internal.ConvertToStringMap(msgMeta.GetProperties()),
-					topic:        pc.topic,
+					publishTime:      timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
+					eventTime:        timeFromUnixTimestampMillis(msgMeta.GetEventTime()),
+					key:              msgMeta.GetPartitionKey(),
+					keyBase64Encoded: msgMeta.GetPartitionKeyB64Encoded(),
+					producerName:     msgMeta.GetProducerName(),
+					properties:       internal.ConvertToStringMap(msgMeta.GetProperties()),
+					topic:            pc.topic,
 					msgID: newMessageID(
 						int64(pbMsgID.GetLedgerId()),
 						int64(pbMsgID.GetEntryId()),
@@ -1794,6 +1795,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				publishTime:         timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
 				eventTime:           timeFromUnixTimestampMillis(smm.GetEventTime()),
 				key:                 smm.GetPartitionKey(),
+				keyBase64Encoded:    smm.GetPartitionKeyB64Encoded(),
 				producerName:        msgMeta.GetProducerName(),
 				properties:          internal.ConvertToStringMap(smm.GetProperties()),
 				topic:               pc.topic,
@@ -1820,6 +1822,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				publishTime:         timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
 				eventTime:           timeFromUnixTimestampMillis(msgMeta.GetEventTime()),
 				key:                 msgMeta.GetPartitionKey(),
+				keyBase64Encoded:    msgMeta.GetPartitionKeyB64Encoded(),
 				producerName:        msgMeta.GetProducerName(),
 				properties:          internal.ConvertToStringMap(msgMeta.GetProperties()),
 				topic:               pc.topic,

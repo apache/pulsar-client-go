@@ -1124,6 +1124,9 @@ func (p *partitionProducer) genMetadata(msg *ProducerMessage,
 
 	if msg.Key != "" {
 		mm.PartitionKey = proto.String(msg.Key)
+		if msg.keyBase64Encoded {
+			mm.PartitionKeyB64Encoded = proto.Bool(true)
+		}
 	}
 
 	if len(msg.OrderingKey) != 0 {
@@ -1209,6 +1212,9 @@ func (p *partitionProducer) genSingleMessageMetadataInBatch(
 
 	if msg.Key != "" {
 		smm.PartitionKey = proto.String(msg.Key)
+		if msg.keyBase64Encoded {
+			smm.PartitionKeyB64Encoded = proto.Bool(true)
+		}
 	}
 
 	if len(msg.OrderingKey) != 0 {

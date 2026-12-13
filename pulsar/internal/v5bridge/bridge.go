@@ -124,6 +124,12 @@ var (
 	// partition consumer to probe.
 	HasNextOrErr      func(reader any) (bool, error)
 	MessageSequenceID func(msg any) (int64, bool)
+	// KeyBase64Encoded reports whether msg, a pulsar.Message that a consumer received, has a key
+	// that is the base64 text of a binary key (partition_key_b64_encoded); false for anything else.
+	KeyBase64Encoded func(msg any) bool
+	// SetKeyBase64Encoded marks the Key of msg, a *pulsar.ProducerMessage, as the base64 text of a
+	// binary key, so the producer sends the key with partition_key_b64_encoded.
+	SetKeyBase64Encoded func(msg any)
 	// BatchIndexAckID takes a pulsar.MessageID that names one message of a batch, with a batch
 	// index of 0 or more in a batch of more than one message, and that has no batch tracker, as an
 	// id restored from its bytes. It returns a pulsar.MessageID for the same message with a fresh
