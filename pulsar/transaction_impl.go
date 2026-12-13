@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +60,13 @@ type transaction struct {
 	opsCount  atomic.Int32
 	opTimeout time.Duration
 	log       log.Logger
+
+	// endRetryable is set when Commit or Abort got an error from the transaction
+	// coordinator that does not end the transaction. The state then stays
+	// TxnCommitting or TxnAborting, because the coordinator may have processed the
+	// request, so sends and acks stay refused; only Commit or Abort may try again.
+	// It is only true while no Commit or Abort is running.
+	endRetryable atomic.Bool
 }
 
 func newTransaction(id TxnID, tcClient *transactionCoordinatorClient, timeout time.Duration) *transaction {
@@ -87,23 +95,23 @@ func (txn *transaction) GetState() TxnState {
 }
 
 func (txn *transaction) Commit(ctx context.Context) error {
-	if !(txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnCommitting))) {
-		txnState := txn.state.Load()
-		return newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txnState)))
+	from, err := txn.startEndTxn(TxnCommitting, TxnCommitting)
+	if err != nil {
+		return err
 	}
 
 	// Wait for all operations to complete
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.state.Store(int32(TxnOpen))
+		txn.restoreEndTxn(from)
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
 		txn.state.Store(int32(TxnTimeout))
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
 	// Send commit transaction command to transaction coordinator
-	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_COMMIT)
+	err = txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_COMMIT)
 	if err == nil {
 		txn.state.Store(int32(TxnCommitted))
 	} else {
@@ -113,31 +121,31 @@ func (txn *transaction) Commit(ctx context.Context) error {
 			return err
 		}
 		txn.opsFlow <- true
-		// The error is retryable: put the transaction back to TxnOpen so that
-		// the application can commit or abort it again.
-		txn.state.CompareAndSwap(int32(TxnCommitting), int32(TxnOpen))
+		// The error is retryable: keep the state, the coordinator may have
+		// processed the request, and let Commit or Abort try again.
+		txn.endRetryable.Store(true)
 	}
 	return err
 }
 
 func (txn *transaction) Abort(ctx context.Context) error {
-	if !(txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnAborting))) {
-		txnState := txn.state.Load()
-		return newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txnState)))
+	from, err := txn.startEndTxn(TxnAborting, TxnCommitting, TxnAborting)
+	if err != nil {
+		return err
 	}
 
 	// Wait for all operations to complete
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.state.Store(int32(TxnOpen))
+		txn.restoreEndTxn(from)
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
 		txn.state.Store(int32(TxnTimeout))
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
 	// Send abort transaction command to transaction coordinator
-	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_ABORT)
+	err = txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_ABORT)
 	if err == nil {
 		txn.state.Store(int32(TxnAborted))
 	} else {
@@ -147,11 +155,40 @@ func (txn *transaction) Abort(ctx context.Context) error {
 			return err
 		}
 		txn.opsFlow <- true
-		// The error is retryable: put the transaction back to TxnOpen so that
-		// the application can commit or abort it again.
-		txn.state.CompareAndSwap(int32(TxnAborting), int32(TxnOpen))
+		// The error is retryable: keep the state, the coordinator may have
+		// processed the request, and let Commit or Abort try again.
+		txn.endRetryable.Store(true)
 	}
 	return err
+}
+
+// startEndTxn moves the transaction to the state `to` before it is committed or
+// aborted, and returns the state it moved from. It accepts TxnOpen, or one of
+// retryFrom when an earlier Commit or Abort got a retryable error.
+func (txn *transaction) startEndTxn(to TxnState, retryFrom ...TxnState) (TxnState, error) {
+	if txn.state.CompareAndSwap(int32(TxnOpen), int32(to)) {
+		return TxnOpen, nil
+	}
+	// Taking the flag first lets only one retry run, and no other Commit or Abort
+	// can change the state while the flag is taken.
+	if txn.endRetryable.CompareAndSwap(true, false) {
+		from := TxnState(txn.state.Load())
+		if slices.Contains(retryFrom, from) {
+			txn.state.Store(int32(to))
+			return from, nil
+		}
+		txn.endRetryable.Store(true)
+	}
+	return 0, newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txn.state.Load())))
+}
+
+// restoreEndTxn puts back the state that startEndTxn moved from, when Commit or
+// Abort returns before sending the request to the transaction coordinator.
+func (txn *transaction) restoreEndTxn(from TxnState) {
+	txn.state.Store(int32(from))
+	if from != TxnOpen {
+		txn.endRetryable.Store(true)
+	}
 }
 
 func (txn *transaction) registerSendOrAckOp() error {
