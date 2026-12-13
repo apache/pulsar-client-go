@@ -680,16 +680,22 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 	props[SysPropertyReconsumeTimes] = strconv.Itoa(reconsumeTimes)
 	props[SysPropertyDelayTime] = fmt.Sprintf("%d", int64(delay)/1e6)
 
+	keyBase64Encoded := false
+	if m, ok := msg.(*message); ok {
+		keyBase64Encoded = m.keyBase64Encoded
+	}
+
 	consumerMsg := ConsumerMessage{
 		Consumer: c,
 		// Copy msgID so that dlq/rlq router can ack this msg after successfully sent to new topic
 		Message: &message{
-			payLoad:     msg.Payload(),
-			key:         msg.Key(),
-			orderingKey: msg.OrderingKey(),
-			properties:  props,
-			eventTime:   msg.EventTime(),
-			msgID:       msgID,
+			payLoad:          msg.Payload(),
+			key:              msg.Key(),
+			keyBase64Encoded: keyBase64Encoded,
+			orderingKey:      msg.OrderingKey(),
+			properties:       props,
+			eventTime:        msg.EventTime(),
+			msgID:            msgID,
 		},
 	}
 	if uint32(reconsumeTimes) > c.dlq.policy.MaxDeliveries {
@@ -698,12 +704,13 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 		c.rlq.Chan() <- RetryMessage{
 			consumerMsg: consumerMsg,
 			producerMsg: ProducerMessage{
-				Payload:      msg.Payload(),
-				Key:          msg.Key(),
-				OrderingKey:  msg.OrderingKey(),
-				Properties:   props,
-				DeliverAfter: delay,
-				EventTime:    msg.EventTime(),
+				Payload:          msg.Payload(),
+				Key:              msg.Key(),
+				OrderingKey:      msg.OrderingKey(),
+				Properties:       props,
+				DeliverAfter:     delay,
+				EventTime:        msg.EventTime(),
+				keyBase64Encoded: keyBase64Encoded,
 			},
 		}
 	}

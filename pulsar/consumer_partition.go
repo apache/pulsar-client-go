@@ -1485,12 +1485,13 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 			pc.log.Warnf("consuming encrypted message due to error in decryption: %v", err)
 			messages := []*message{
 				{
-					publishTime:  timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
-					eventTime:    timeFromUnixTimestampMillis(msgMeta.GetEventTime()),
-					key:          msgMeta.GetPartitionKey(),
-					producerName: msgMeta.GetProducerName(),
-					properties:   internal.ConvertToStringMap(msgMeta.GetProperties()),
-					topic:        pc.topic,
+					publishTime:      timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
+					eventTime:        timeFromUnixTimestampMillis(msgMeta.GetEventTime()),
+					key:              msgMeta.GetPartitionKey(),
+					keyBase64Encoded: msgMeta.GetPartitionKeyB64Encoded(),
+					producerName:     msgMeta.GetProducerName(),
+					properties:       internal.ConvertToStringMap(msgMeta.GetProperties()),
+					topic:            pc.topic,
 					msgID: newMessageID(
 						int64(pbMsgID.GetLedgerId()),
 						int64(pbMsgID.GetEntryId()),
@@ -1670,6 +1671,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				publishTime:         timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
 				eventTime:           timeFromUnixTimestampMillis(smm.GetEventTime()),
 				key:                 smm.GetPartitionKey(),
+				keyBase64Encoded:    smm.GetPartitionKeyB64Encoded(),
 				producerName:        msgMeta.GetProducerName(),
 				properties:          internal.ConvertToStringMap(smm.GetProperties()),
 				topic:               pc.topic,
@@ -1692,6 +1694,7 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				publishTime:         timeFromUnixTimestampMillis(msgMeta.GetPublishTime()),
 				eventTime:           timeFromUnixTimestampMillis(msgMeta.GetEventTime()),
 				key:                 msgMeta.GetPartitionKey(),
+				keyBase64Encoded:    msgMeta.GetPartitionKeyB64Encoded(),
 				producerName:        msgMeta.GetProducerName(),
 				properties:          internal.ConvertToStringMap(msgMeta.GetProperties()),
 				topic:               pc.topic,
@@ -2244,12 +2247,13 @@ func (pc *partitionConsumer) dispatcher() {
 						Consumer: pc.parentConsumer,
 						// Copy msgID so that dlq/rlq router can ack this msg after successfully sent to new topic
 						Message: &message{
-							payLoad:     messages[0].Payload(),
-							key:         messages[0].Key(),
-							orderingKey: messages[0].OrderingKey(),
-							properties:  properties,
-							eventTime:   messages[0].EventTime(),
-							msgID:       messages[0].msgID,
+							payLoad:          messages[0].Payload(),
+							key:              messages[0].Key(),
+							keyBase64Encoded: messages[0].keyBase64Encoded,
+							orderingKey:      messages[0].OrderingKey(),
+							properties:       properties,
+							eventTime:        messages[0].EventTime(),
+							msgID:            messages[0].msgID,
 						},
 					}
 					pc.metrics.DlqCounter.Inc()
