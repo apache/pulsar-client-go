@@ -1154,3 +1154,43 @@ func TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive(t *testing.T) {
 		})
 	}
 }
+
+// TestZeroQueueConsumerSeekClearsMessageChBeforeReturning verifies that a seek of
+// a zero-queue consumer discards the messages from before the seek on the events
+// loop, before the seek returns. A pending Receive gets its permit again on the
+// reconnect that follows the seek, which runs on the events loop after it. A clear
+// that ran after the seek returned could discard the first message at the new
+// position and leave that Receive waiting.
+func TestZeroQueueConsumerSeekClearsMessageChBeforeReturning(t *testing.T) {
+	tests := []struct {
+		name string
+		seek func(pc *partitionConsumer) error
+	}{
+		{
+			name: "Seek",
+			seek: func(pc *partitionConsumer) error {
+				return pc.Seek(newMessageID(1, 1, -1, -1, 0))
+			},
+		},
+		{
+			name: "SeekByTime",
+			seek: func(pc *partitionConsumer) error {
+				return pc.SeekByTime(time.Now())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zc := newZeroQueueConsumerForTest(t)
+			defer zc.Close()
+
+			// a message from before the seek waits in messageCh
+			zc.messageCh <- ConsumerMessage{Consumer: zc, Message: &message{}}
+
+			require.NoError(t, tt.seek(zc.pc))
+			require.Zero(t, len(zc.messageCh),
+				"%s must discard the messages from before the seek before it returns", tt.name)
+		})
+	}
+}

@@ -298,14 +298,6 @@ func (z *zeroQueueConsumer) Seek(msgID MessageID) error {
 		return err
 	}
 
-	// clear messageCh without blocking: a pending Receive may take a message at the same time
-	for len(z.messageCh) > 0 {
-		select {
-		case <-z.messageCh:
-		default:
-		}
-	}
-
 	return nil
 }
 
@@ -317,14 +309,6 @@ func (z *zeroQueueConsumer) SeekByTime(time time.Time) error {
 	if err := z.pc.SeekByTime(time); err != nil {
 		msg := fmt.Sprintf("unable to SeekByTime for topic=%s subscription=%s", z.topic, z.Subscription())
 		errs = errors.Wrap(newError(SeekFailed, err.Error()), msg)
-	}
-
-	// clear messageCh without blocking: a pending Receive may take a message at the same time
-	for len(z.messageCh) > 0 {
-		select {
-		case <-z.messageCh:
-		default:
-		}
 	}
 
 	return errs
