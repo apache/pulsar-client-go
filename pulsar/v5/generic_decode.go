@@ -80,8 +80,12 @@ func newGenericDecoder(ws writerSchema) (genericDecoder, error) {
 		}), nil
 	case internal.KeyValue:
 		return newKeyValueDecoder(ws)
-	case internal.AVRO, internal.JSON, internal.ProtoNative:
-		// Replaced by newAvroDecoder, newJSONDecoder and newProtoNativeDecoder.
+	case internal.AVRO:
+		return newAvroDecoder(ws.data)
+	case internal.JSON:
+		return newJSONDecoder(ws.data)
+	case internal.ProtoNative:
+		// Replaced by the PROTOBUF_NATIVE decoder in a later task.
 		return nil, unsupportedSchema(ws.typ)
 	default:
 		// Includes PROTOBUF (3, protobuf described by an Avro definition) and Java's date and

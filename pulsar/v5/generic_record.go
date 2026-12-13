@@ -135,6 +135,7 @@ func (r *GenericRecord) Field(name string) (any, bool) {
 }
 
 // NativeObject returns the decoded value: the Go value for a primitive ([]byte, string, bool,
-// int8, int16, int32, int64, float32 or float64), a KeyValue[any, any] for KEY_VALUE, and nil for
-// a structured record, which is read through Fields and Field.
+// int8, int16, int32, int64, float32 or float64), a KeyValue[any, any] for KEY_VALUE, the
+// converted value for an AVRO or JSON root that is not a record, and nil for a structured
+// record, which is read through Fields and Field.
 func (r *GenericRecord) NativeObject() any { return r.native }
