@@ -142,6 +142,25 @@ func mustField(t *testing.T, r *GenericRecord, name string) any {
 	return v
 }
 
+func TestGenericDecodeAvroNullType(t *testing.T) {
+	// A null outside a union reads no bytes and is nil, as a field, an array item or a map value.
+	def := `{"type":"record","name":"R","fields":[
+ {"name":"n","type":"null"},
+ {"name":"s","type":"string"},
+ {"name":"an","type":{"type":"array","items":"null"}},
+ {"name":"mn","type":{"type":"map","values":"null"}}
+]}`
+	payload := marshalAvro(t, def, map[string]any{
+		"n": nil, "s": "after", "an": []any{nil, nil}, "mn": map[string]any{"k": nil},
+	})
+	rec, err := decodeWith(t, writerSchema{typ: internal.AVRO, data: []byte(def)}, payload, nil)
+	require.NoError(t, err)
+	assert.Nil(t, mustField(t, rec, "n"))
+	assert.Equal(t, "after", mustField(t, rec, "s"))
+	assert.Equal(t, []any{nil, nil}, mustField(t, rec, "an"))
+	assert.Equal(t, map[string]any{"k": nil}, mustField(t, rec, "mn"))
+}
+
 func TestGenericDecodeAvroNonRecord(t *testing.T) {
 	payload := marshalAvro(t, `"string"`, "hi")
 	rec, err := decodeWith(t, writerSchema{typ: internal.AVRO, data: []byte(`"string"`)}, payload, nil)

@@ -71,6 +71,9 @@ func readAvro(r *avro.Reader, schema avro.Schema, depth int) any {
 		}
 	}
 	switch s := schema.(type) {
+	case *avro.NullSchema:
+		// A null reads no bytes, inside a union or not; Reader.ReadNext has no case for it.
+		return nil
 	case *avro.RefSchema:
 		return readAvro(r, s.Schema(), depth)
 	case *avro.RecordSchema:
@@ -89,9 +92,6 @@ func readAvro(r *avro.Reader, schema avro.Schema, depth int) any {
 		}
 		if idx < 0 || idx >= len(types) {
 			r.ReportError("Read", "unknown union type")
-			return nil
-		}
-		if types[idx].Type() == avro.Null {
 			return nil
 		}
 		return readAvro(r, types[idx], depth)
