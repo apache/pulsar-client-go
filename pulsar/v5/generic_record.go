@@ -103,8 +103,9 @@ type KeyValue[K, V any] struct {
 // written with, so the records of one topic can differ in their fields. A message with no schema
 // version is a BYTES record. A SEPARATED key/value message takes its key from the message key, which
 // is decoded from base64 when the producer sent it that way. A record holds copies of the payload
-// and the key, never the receive buffer. Value fails with ErrNotSupported for a PROTOBUF writer
-// schema, and for Java's date and time types.
+// and the key, never the receive buffer. Message.Value fails with ErrNotSupported for a PROTOBUF
+// writer schema and for Java's date and time types, and with an http:// or https:// service URL
+// also for KEY_VALUE.
 type GenericRecord struct {
 	typ    SchemaType
 	fields []Field
