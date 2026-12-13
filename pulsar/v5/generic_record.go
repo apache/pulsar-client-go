@@ -137,6 +137,23 @@ func (r *GenericRecord) Fields() []Field {
 
 // Field returns the value of the named field. The boolean is false when the record has no such
 // field, which is always the case for a primitive or a KEY_VALUE.
+//
+// The Go type of a value depends on the writer schema:
+//   - AVRO: boolean is bool, int is int32, long is int64, float is float32, double is float64,
+//     string is string, bytes and fixed are []byte, enum is its symbol as a string, array is
+//     []any, map is map[string]any, record is *GenericRecord, null is nil, and a union is the
+//     value of the branch that was written. The logical types date, timestamp-* and
+//     local-timestamp-* are time.Time, time-* is time.Duration and decimal is *big.Rat.
+//   - JSON: an object is *GenericRecord, an integral number is int64, another number is float64,
+//     a string is string, true and false are bool, an array is []any and null is nil. The fields
+//     of the top-level record are those of the record definition, or the document's keys when the
+//     definition is not a record; a nested object's fields are its keys in document order. Field
+//     reads any key of the object.
+//   - PROTOBUF_NATIVE: int32, sint32 and sfixed32 are int32; int64, sint64 and sfixed64 are
+//     int64; uint32 and fixed32 are uint32; uint64 and fixed64 are uint64; float is float32;
+//     double is float64; bool, string and bytes are bool, string and []byte; an enum is its
+//     value's name, or an int32 for a number the definition does not name; a message is
+//     *GenericRecord, or nil when unset; a repeated field is []any and a map is map[any]any.
 func (r *GenericRecord) Field(name string) (any, bool) {
 	v, ok := r.values[name]
 	return v, ok
