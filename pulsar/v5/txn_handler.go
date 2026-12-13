@@ -55,6 +55,8 @@ type tcHandler struct {
 	wake   chan struct{} // capacity 1: the target moved, or a request dropped the connection
 	done   chan struct{} // closed when the goroutine has exited
 
+	dialing sync.WaitGroup // the connect goroutine in flight, if any
+
 	mu      sync.Mutex
 	target  *internal.LookupResult // guarded by mu: where the coordinator is
 	pub     *tcPublication         // guarded by mu: the published connection, nil while connecting
@@ -171,10 +173,12 @@ func (h *tcHandler) request(ctx context.Context, cmdType pb.BaseCommand_Type,
 	}
 }
 
-// close stops the handler. It is idempotent and returns once the goroutine has exited.
+// close stops the handler. It is idempotent and returns once the goroutine and the connect in
+// flight, if any, have exited, so no connection is taken from the pool after it returns.
 func (h *tcHandler) close() {
 	h.cancel()
 	<-h.done
+	h.dialing.Wait()
 }
 
 // connection waits for a connection published after the publication of generation after.
@@ -273,7 +277,9 @@ func (h *tcHandler) connect() {
 	ctx, cancel := context.WithCancel(h.ctx)
 	a := &tcAttempt{target: target, cancel: cancel, result: make(chan tcDialResult, 1)}
 	h.attempt, h.using = a, target
+	h.dialing.Add(1)
 	go func() {
+		defer h.dialing.Done()
 		cnx, err := h.dial(ctx, target)
 		a.result <- tcDialResult{cnx: cnx, err: err}
 	}()

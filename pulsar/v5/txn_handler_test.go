@@ -320,6 +320,15 @@ func TestTCHandlerConnectsWithScalableFlag(t *testing.T) {
 	assert.Len(t, tcCommands(f.pool.connAt(0), pb.BaseCommand_END_TXN), 1)
 }
 
+func TestTCHandlerCloseWaitsForConnect(t *testing.T) {
+	f := newTCFakes(nil)
+	pool := newHoldPool(f.pool)
+	d := f.deps()
+	d.pool = pool
+	h := newTCHandler(d, 0, tcTarget(tcLeaderA))
+	assertNoConnectionAfterClose(t, pool, h.close)
+}
+
 func TestTCHandlerRetriesOnNewLeader(t *testing.T) {
 	for name, onA := range map[string]tcReply{
 		"coordinatorNotFound": {serverErr: pb.ServerError_TransactionCoordinatorNotFound.Enum()},
