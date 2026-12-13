@@ -46,15 +46,31 @@ const defaultDrainWarnInterval = 10 * time.Second
 
 // StreamConsumerOptions configures a StreamConsumer.
 type StreamConsumerOptions struct {
-	// Topic is the topic to consume. It is required.
+	// Topic is the topic to consume. Exactly one of Topic and Namespace must be set.
 	Topic string
+	// Namespace, when set, subscribes to every scalable topic of a namespace whose properties hold
+	// every pair of its PropertyFilters, as topics join and leave the namespace or start or stop
+	// matching (PIP-468). Exactly one of Topic and Namespace must be set. It requires a pulsar:// or
+	// pulsar+ssl:// service URL.
+	//
+	// The consumer runs a stream consumer of each topic with these options, which never creates its
+	// topic and is named <Name>-<local name of the topic>. They put their messages into the one queue
+	// of the consumer, of ReceiverQueueSize messages, which keeps the order of each key within each
+	// topic. Message.Topic returns the topic of the message, and Topic returns "namespace://"
+	// followed by the name of the namespace. A topic whose subscribe fails is retried with backoff
+	// until it is attached or leaves the set. A topic that leaves the set is detached without
+	// acknowledging anything; the messages that it has already put into the queue are still
+	// received. A namespace that does not exist is not an error: the broker does not check it, and
+	// the consumer starts with no topics.
+	Namespace *NamespaceSelector
 	// Subscription is the name of the subscription, among whose consumers the topic's controller
 	// assigns the segments of the topic. It is required.
 	Subscription string
 	// Name identifies the consumer to the topic's controller, which gives a consumer that
 	// reconnects under the same name its segments back within a grace period. The consumer of
-	// each segment is named <Name>-seg-<segment id>. "" means a generated name: "v5-stream-"
-	// followed by 8 random characters.
+	// each segment is named <Name>-seg-<segment id>, and with Namespace, the consumer of each topic
+	// is named <Name>-<local name of the topic>. "" means a generated name: "v5-stream-" followed by
+	// 8 random characters.
 	Name string
 	// InitialPosition is where the subscription starts when it is new. The default is Latest.
 	InitialPosition SubscriptionInitialPosition
@@ -121,6 +137,8 @@ type StreamConsumer[T any] struct {
 	uid       uint64                // identifies the consumer in the process, from 1; see MessageID.consumer
 	topic     string                // the resolved topic, set by start
 	queue     *receiveQueue[T]
+	child     *nsChildSpec[T]     // set by asChild for the child of a namespace consumer, nil otherwise
+	ns        *streamNamespace[T] // set on a namespace consumer, which has no session and no segments
 	subscribe func(assignedSegment) (streamReceiver, error)
 	session   streamSession // nil until SubscribeStream sets it
 	log       log.Logger
@@ -231,33 +249,67 @@ type streamAck struct {
 	prevTxnAckedBy pulsar.Transaction
 }
 
-// SubscribeStream subscribes a stream consumer to o.Topic and creates the topic if it does not
-// exist. It registers the consumer with the topic's controller, and fails if that fails, then
-// returns once every segment that the controller assigns to the consumer is attached. A subscribe
-// of a segment that fails because something is not found, authentication or authorization fails,
-// the schema is incompatible or the configuration is invalid fails SubscribeStream at once. Other
-// failures, such as a segment still attached to another consumer during a rebalance, are retried
-// with backoff until the client's operation timeout has elapsed since the call began, which fails
-// SubscribeStream with the last failure. Once ctx ends, SubscribeStream fails with ctx's error, but
-// ctx is checked only between the subscribe attempts: a subscribe in flight completes first, which
-// the operation timeout bounds, and so does the wait for the controller's reply to the unsubscribe
-// when it fails, so it may return up to about two operation timeouts after ctx ends.
+// SubscribeStream subscribes a stream consumer to o.Topic, which it creates if it does not exist,
+// or to the topics of o.Namespace (see below). It registers the consumer with the topic's
+// controller, and fails if that fails, then returns once every segment that the controller assigns
+// to the consumer is attached. A subscribe of a segment that fails because something is not found,
+// authentication or authorization fails, the schema is incompatible or the configuration is
+// invalid fails SubscribeStream at once. Other failures, such as a segment still attached to
+// another consumer during a rebalance, are retried with backoff until the client's operation
+// timeout has elapsed since the call began, which fails SubscribeStream with the last failure.
+// Once ctx ends, SubscribeStream fails with ctx's error, but ctx is checked only between the
+// subscribe attempts: a subscribe in flight completes first, which the operation timeout bounds,
+// and so does the wait for the controller's reply to the unsubscribe when it fails, so it may
+// return up to about two operation timeouts after ctx ends.
 // No message is received before SubscribeStream returns.
+//
+// With o.Namespace, SubscribeStream first waits for the set of topics of the namespace, bounded by
+// ctx and, when ctx has no deadline, by the client's operation timeout, whose expiry fails it with
+// ErrTimeout. Any failure to get the set fails it, such as an http:// or https:// service URL with
+// ErrInvalidServiceURL, or a broker without scalable topics with ErrNotSupported. It then
+// subscribes to each topic of the set, as above but without creating the topic, concurrently, and
+// waits for the first attempt of each, bounded by ctx. Once ctx ends, it cancels those subscribes
+// and fails with ctx's error once they have returned: as above, a subscribe checks ctx only between
+// its steps, so when the broker does not answer, SubscribeStream may return up to about two
+// operation timeouts after ctx ends, however many topics are subscribing. A topic whose subscribe
+// fails does not fail SubscribeStream: it is retried with backoff until it is attached or leaves
+// the set.
 func SubscribeStream[T any](ctx context.Context, c *Client, s *Schema[T],
 	o StreamConsumerOptions) (*StreamConsumer[T], error) {
 	switch {
 	case c == nil:
 		return nil, newError(CategoryInvalidConfiguration, "a client is required", nil)
-	case o.Topic == "":
-		return nil, newError(CategoryInvalidConfiguration, "a topic is required", nil)
 	case o.Subscription == "":
 		return nil, newError(CategoryInvalidConfiguration, "a subscription is required", nil)
 	case s == nil:
 		return nil, newError(CategoryInvalidConfiguration, "a schema is required", nil)
 	}
+	if err := checkTarget(o.Topic, o.Namespace); err != nil {
+		return nil, err
+	}
+	if o.Namespace == nil {
+		return subscribeStreamTopic(ctx, c, s, o, nil)
+	}
+	// The options of the consumer of each topic derive from these, including the generated name,
+	// for the topics that join later too.
+	o = snapshotStreamOptions(o)
+	return startNamespaceStream(ctx, c, s, o, topicsWatchDepsFrom(c),
+		func(ctx context.Context, topic string, child *nsChildSpec[T]) (*StreamConsumer[T], error) {
+			return subscribeStreamTopic(ctx, c, s, streamChildOptions(o, topic), child)
+		})
+}
+
+// subscribeStreamTopic is SubscribeStream once the arguments are checked. A non-nil child makes the
+// consumer the child of a namespace consumer, whose controller session does not create the topic.
+func subscribeStreamTopic[T any](ctx context.Context, c *Client, s *Schema[T], o StreamConsumerOptions,
+	child *nsChildSpec[T]) (*StreamConsumer[T], error) {
 	consumer := newStreamConsumer(c, s, o, nil, nil)
+	if child != nil {
+		consumer.asChild(child)
+	}
 	session := newAssignmentSession(c, o.Topic, o.Subscription, consumer.Name(),
 		pb.ScalableConsumerType_STREAM, consumer.onAssignment)
+	session.createIfMissing = child == nil
 	consumer.session = session
 	topic, initial, err := session.start(ctx)
 	if err == nil {
@@ -275,14 +327,7 @@ func SubscribeStream[T any](ctx context.Context, c *Client, s *Schema[T],
 // with v4 consumers.
 func newStreamConsumer[T any](c *Client, s *Schema[T], o StreamConsumerOptions,
 	subscribe func(assignedSegment) (streamReceiver, error), session streamSession) *StreamConsumer[T] {
-	// Snapshot what the caller may change or share: every segment, including those assigned
-	// later, is subscribed with the snapshot.
-	o = withStreamDefaults(o)
-	o.SubscriptionProperties = maps.Clone(o.SubscriptionProperties)
-	if o.Decryption != nil {
-		dec := *o.Decryption
-		o.Decryption = &dec
-	}
+	o = snapshotStreamOptions(o)
 	consumer := &StreamConsumer[T]{
 		client:    c,
 		schema:    s,
@@ -309,6 +354,27 @@ func newStreamConsumer[T any](c *Client, s *Schema[T], o StreamConsumerOptions,
 		consumer.subscribe = consumer.subscribeSegment
 	}
 	return consumer
+}
+
+// asChild makes s the child of a namespace consumer, as spec says: s puts its messages, stamped,
+// into spec.queue, which its Close leaves open, and it is not registered with the Client, which
+// the namespace consumer is. It must be called before start.
+func (s *StreamConsumer[T]) asChild(spec *nsChildSpec[T]) {
+	s.child = spec
+	s.queue = spec.queue
+}
+
+// snapshotStreamOptions returns o with the defaults in place, and with copies of what the caller
+// may change or share: every segment, including those assigned later, is subscribed with the
+// snapshot.
+func snapshotStreamOptions(o StreamConsumerOptions) StreamConsumerOptions {
+	o = withStreamDefaults(o)
+	o.SubscriptionProperties = maps.Clone(o.SubscriptionProperties)
+	if o.Decryption != nil {
+		dec := *o.Decryption
+		o.Decryption = &dec
+	}
+	return o
 }
 
 // withStreamDefaults returns o with the defaults in place of the settings that are not set,
@@ -366,6 +432,9 @@ func (s *StreamConsumer[T]) start(ctx context.Context, topic string, initial *as
 	close(s.started)
 	s.running.Store(true)
 	go s.run()
+	if s.child != nil {
+		return nil // the namespace consumer is registered with the Client
+	}
 	if err := s.client.addChild(s); err != nil {
 		_ = s.Close()
 		return err
@@ -375,7 +444,7 @@ func (s *StreamConsumer[T]) start(ctx context.Context, topic string, initial *as
 
 // receive is the receive loop of a segment. Once start has succeeded, it moves the messages of
 // the segment's consumer to the queue until delivery from the segment stops or the segment's
-// consumer closes, which loses the segment.
+// consumer closes, which loses the segment. A child stamps each message as it enters the queue.
 func (s *StreamConsumer[T]) receive(sc *streamSegment) {
 	defer s.tasks.Done()
 	select {
@@ -392,7 +461,15 @@ func (s *StreamConsumer[T]) receive(sc *streamSegment) {
 			}
 			return
 		}
-		ok, err := s.queue.pushWith(sc.ctx, func() *Message[T] { return s.build(sc, m) })
+		ok, err := s.queue.pushWith(sc.ctx, func() *Message[T] {
+			msg := s.build(sc, m)
+			if msg != nil && s.child != nil {
+				// With the queue's lock held, as the namespace consumer's order is the queue's, and
+				// after build has released mu.
+				msg = s.child.stamp(msg)
+			}
+			return msg
+		})
 		if err != nil || !ok {
 			return
 		}
@@ -581,6 +658,17 @@ func (s *StreamConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T],
 // has recorded them. AckCumulative fails with ctx's error if ctx has ended, with ErrAlreadyClosed
 // once the consumer is closed, and otherwise with the first failure to acknowledge on a segment,
 // after trying every segment.
+//
+// With StreamConsumerOptions.Namespace, the id holds, for each topic, the position vector of the
+// latest message that the topic had put into the queue up to the message with id, and
+// AckCumulative acknowledges each topic's part on the consumer of the topic, as above. The part of
+// a topic acknowledges as an id of that consumer, except in an id restored by ParseMessageID, or
+// when the topic's consumer was replaced since, as when the topic left the set and joined it
+// again: then it acknowledges as a restored id. A topic without a consumer is skipped: one that
+// left the set, also while AckCumulative runs, or whose subscribe has not succeeded yet. An id that
+// does not come from a namespace consumer, such as the zero id, a sentinel or an id of a consumer
+// of one topic, fails with ErrInvalidConfiguration. AckCumulative fails with the first failure on a
+// topic, after trying every topic.
 func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) error {
 	return s.ackCumulative(ctx, id, nil)
 }
@@ -635,6 +723,16 @@ func (s *StreamConsumer[T]) AckCumulative(ctx context.Context, id MessageID) err
 // for each acknowledgment, which bounds both adding the subscription to txn and the broker's
 // answer. It sends the acknowledgments one after the other: one for each segment owned alone, and
 // one for each message on a shared segment.
+//
+// With StreamConsumerOptions.Namespace, AckCumulativeWithTxn acknowledges in txn on every topic of
+// the id, as AckCumulative does, one topic after the other, and skips a topic that left the set,
+// before or during the call. A topic that is still in the set but whose subscribe has not succeeded
+// yet fails the call with ErrNotConnected before anything is sent on any topic, since its messages
+// will be redelivered. The other failures above apply to each topic on its own: a position that
+// cannot be acknowledged fails the call before anything is sent on its topic, but the
+// acknowledgments of other topics may have been sent in txn already, and the call still tries every
+// topic. A topic that left the set and joined it again during the call fails it with
+// ErrNotConnected too. Abort txn on any such failure, as above.
 func (s *StreamConsumer[T]) AckCumulativeWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	if err := checkTransaction(txn); err != nil {
 		return err
@@ -656,10 +754,13 @@ func (s *StreamConsumer[T]) ackCumulative(ctx context.Context, id MessageID, txn
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	positions := id.positions
-	if len(positions) == 0 && id.v4ID() != nil && id.segment() != noSegment {
-		positions = map[int64]pulsar.MessageID{id.segment(): id.v4ID()}
+	if s.ns != nil {
+		if s.ns.isClosed() {
+			return errStreamConsumerClosed
+		}
+		return s.ns.ackCumulative(ctx, id, txn)
 	}
+	positions := id.positionVector()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -907,7 +1008,8 @@ func isDone(ch <-chan struct{}) bool {
 	}
 }
 
-// Topic returns the canonical name of the topic, as resolved by the broker.
+// Topic returns the canonical name of the topic, as resolved by the broker, or, with
+// StreamConsumerOptions.Namespace, "namespace://" followed by the name of the namespace.
 func (s *StreamConsumer[T]) Topic() string { return s.topic }
 
 // Subscription returns the name of the subscription.
@@ -926,8 +1028,18 @@ func (s *StreamConsumer[T]) Name() string { return s.opts.Name }
 // can take up to the subscribe's own timeout, and the consumer's registration with the controller,
 // as after the connection to the controller was lost, which can take up to the operation timeout.
 // Afterwards Receive fails with ErrAlreadyClosed. Close is idempotent.
+//
+// With StreamConsumerOptions.Namespace, Close stops watching the namespace and drops the messages
+// in the queue, then closes the consumer of each topic as above, concurrently, and cancels the
+// subscribes of topics in flight, which it waits for. A subscribe checks the cancellation only
+// between its steps (see SubscribeStream), so when the broker does not answer, Close may wait for
+// the subscribes in flight up to about two operation timeouts, for all the topics concurrently.
 func (s *StreamConsumer[T]) Close() error {
 	s.closeOnce.Do(func() {
+		if s.ns != nil {
+			s.ns.close()
+			return
+		}
 		s.mu.Lock()
 		// The segments stay in segs and draining: closed keeps anything from acting on them.
 		s.closed = true
@@ -940,7 +1052,12 @@ func (s *StreamConsumer[T]) Close() error {
 		}
 		s.mu.Unlock()
 		close(s.closing) // ends the drains, each of which closes the consumer of its segment
-		s.queue.close()  // releases the receive loops waiting in pushWith, and the callers of Receive
+		if s.child == nil {
+			// Releases the receive loops waiting in pushWith, and the callers of Receive. Those loops
+			// of a child, which leaves the namespace consumer's queue open, end through their
+			// segments' contexts, cancelled above or once their segments stopped delivering.
+			s.queue.close()
+		}
 		if s.running.Load() {
 			<-s.done
 		}
@@ -958,7 +1075,9 @@ func (s *StreamConsumer[T]) Close() error {
 		if s.session != nil {
 			s.session.close()
 		}
-		s.client.removeChild(s)
+		if s.child == nil {
+			s.client.removeChild(s)
+		}
 	})
 	return nil
 }

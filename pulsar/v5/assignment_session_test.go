@@ -957,6 +957,91 @@ func TestLocateController(t *testing.T) {
 	}
 }
 
+// TestAssignmentSessionLocatesWithoutCreating covers the session of a namespace consumer's child,
+// whose lookups never create the topic, so that a topic deleted while the child is attached stays
+// deleted: each locate, as after every reconnect, sends create_if_missing = false. A default
+// session, as SubscribeStream's, creates a missing topic.
+func TestAssignmentSessionLocatesWithoutCreating(t *testing.T) {
+	// setup returns the session fakes on a client whose DAG watches use the returned fakes.
+	setup := func() (*sessionFakes, *dagWatchFakes) {
+		f, w := newSessionFakes(dagWatchWait), newDagWatchFakes(true)
+		f.client.internals.LookupService, f.client.internals.CnxPool = w.lookup, w.pool
+		return f, w
+	}
+	// locate runs a locate of s, answers its lookup, sent on the i-th connection of w, with a
+	// layout without a controller URL, and returns that lookup.
+	locate := func(t *testing.T, w *dagWatchFakes, s *assignmentSession, i int) *pb.CommandScalableTopicLookup {
+		t.Helper()
+		res := make(chan error, 1)
+		go func() {
+			_, err := s.locateController(context.Background())
+			res <- err
+		}()
+		c, lookup := w.awaitLookup(t, i)
+		id := lookup.GetSessionId()
+		c.handler(id).HandleScalableCommand(layoutUpdate(id, 1))
+		select {
+		case err := <-res:
+			require.NoError(t, err)
+		case <-time.After(dagWatchWait):
+			require.FailNow(t, "locateController did not return")
+		}
+		return lookup
+	}
+
+	t.Run("default", func(t *testing.T) {
+		f, w := setup()
+		s := f.newSession(t)
+		assert.True(t, s.createIfMissing)
+		assert.True(t, locate(t, w, s, 0).GetCreateIfMissing())
+	})
+	t.Run("without creating", func(t *testing.T) {
+		f, w := setup()
+		s := f.newSession(t)
+		s.createIfMissing = false
+		for i := range 2 {
+			lookup := locate(t, w, s, i)
+			require.NotNil(t, lookup.CreateIfMissing, "the broker's default is to create")
+			assert.False(t, *lookup.CreateIfMissing, "locate %d", i)
+		}
+	})
+	// subscribeStreamTopic gives the session of a child createIfMissing false, and leaves it true
+	// for SubscribeStream.
+	for _, tc := range []struct {
+		name  string
+		child *nsChildSpec[string]
+		want  bool
+	}{
+		{name: "stream", want: true},
+		{name: "stream child", child: &nsChildSpec[string]{
+			queue: newReceiveQueue[string](1, nil),
+			stamp: func(m *Message[string]) *Message[string] { return m },
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, w := setup()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			res := make(chan error, 1)
+			go func() {
+				_, err := subscribeStreamTopic(ctx, f.client, StringSchema(),
+					StreamConsumerOptions{Topic: "orders", Subscription: ctrlTestSub}, tc.child)
+				res <- err
+			}()
+			_, lookup := w.awaitLookup(t, 0)
+			require.NotNil(t, lookup.CreateIfMissing)
+			assert.Equal(t, tc.want, *lookup.CreateIfMissing)
+			cancel()
+			select {
+			case err := <-res:
+				assert.ErrorIs(t, err, context.Canceled)
+			case <-time.After(dagWatchWait):
+				require.FailNow(t, "subscribeStreamTopic did not return")
+			}
+		})
+	}
+}
+
 // blockingPool is a fakePool whose GetConnection for blockURL blocks until release is closed.
 type blockingPool struct {
 	*fakePool

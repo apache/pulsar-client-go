@@ -76,13 +76,29 @@ var errQueueConsumerClosed = newError(CategoryAlreadyClosed, "the consumer is cl
 
 // QueueConsumerOptions configures a QueueConsumer.
 type QueueConsumerOptions struct {
-	// Topic is the topic to consume. It is required.
+	// Topic is the topic to consume. Exactly one of Topic and Namespace must be set.
 	Topic string
+	// Namespace, when set, subscribes to every scalable topic of a namespace whose properties hold
+	// every pair of its PropertyFilters, as topics join and leave the namespace or start or stop
+	// matching (PIP-468). Exactly one of Topic and Namespace must be set. It requires a pulsar:// or
+	// pulsar+ssl:// service URL, and cannot be used with DeadLetter.
+	//
+	// The consumer runs a queue consumer of each topic with these options, which never creates its
+	// topic and, when Name is set, is named <Name>-<local name of the topic>. They put their
+	// messages into the one queue of the consumer, of ReceiverQueueSize messages. Message.Topic
+	// returns the topic of the message, and Topic returns "namespace://" followed by the name of the
+	// namespace. Ack, AckWithTxn and Nack go to the consumer of the topic of the message, which its
+	// id names. A topic whose subscribe fails is retried with backoff until it is attached or leaves
+	// the set. A topic that leaves the set is detached without acknowledging anything; the messages
+	// that it has already put into the queue are still received. A namespace that does not exist is
+	// not an error: the broker does not check it, and the consumer starts with no topics.
+	Namespace *NamespaceSelector
 	// Subscription is the name of the subscription, whose consumers share its messages. It is
 	// required.
 	Subscription string
 	// Name is the consumer name. When it is set, the consumer of each segment is named
-	// <Name>-seg-<segment id>.
+	// <Name>-seg-<segment id>, and with Namespace, the consumer of each topic is named
+	// <Name>-<local name of the topic>.
 	Name string
 	// InitialPosition is where the subscription starts when it is new. The default is Latest.
 	InitialPosition SubscriptionInitialPosition
@@ -114,7 +130,9 @@ type QueueConsumerOptions struct {
 	Decryption *MessageDecryptionInfo
 	// DeadLetter, when set, forwards the messages redelivered more than its MaxRedeliveries times
 	// to a dead-letter topic instead of delivering them to the application. When nil, a message
-	// is redelivered for as long as it is negatively acknowledged.
+	// is redelivered for as long as it is negatively acknowledged. It cannot be used with
+	// Namespace: the default dead-letter topic of each topic would be created in the namespace,
+	// whose consumer would then receive its own dead letters.
 	DeadLetter *DeadLetterPolicy
 }
 
@@ -162,6 +180,8 @@ type QueueConsumer[T any] struct {
 	topic     string               // the resolved topic, set by start
 	watch     *dagWatch
 	queue     *receiveQueue[T]
+	child     *nsChildSpec[T]    // set by asChild for the child of a namespace consumer, nil otherwise
+	ns        *queueNamespace[T] // set on a namespace consumer, which has no segments of its own
 	subscribe func(segment) (segmentReceiver, error)
 	log       log.Logger
 	dlq       *dlqForwarder // nil without a dead-letter policy; set by start
@@ -198,19 +218,30 @@ type segmentConsumer struct {
 	failed bool            // the subscribe failed, or the consumer closed on its own: retry it
 }
 
-// SubscribeQueue subscribes a queue consumer to o.Topic and creates the topic if it does not
-// exist. It returns once the topic is resolved and the subscribe of each segment has completed. A
-// subscribe that fails because something is not found, authentication or authorization fails, the
-// schema is incompatible or the configuration is invalid fails SubscribeQueue; the other failures
-// are retried in the background. ctx bounds the call; when it has no deadline, the client's
-// operation timeout bounds the resolution of the topic.
+// SubscribeQueue subscribes a queue consumer to o.Topic, which it creates if it does not exist,
+// or to the topics of o.Namespace (see below). It returns once the topic is resolved and the
+// subscribe of each segment has completed. A subscribe that fails because something is not found,
+// authentication or authorization fails, the schema is incompatible or the configuration is
+// invalid fails SubscribeQueue; the other failures are retried in the background. ctx bounds the
+// call; when it has no deadline, the client's operation timeout bounds the resolution of the topic.
+//
+// With o.Namespace, SubscribeQueue first waits for the set of topics of the namespace, bounded by
+// ctx and, when ctx has no deadline, by the client's operation timeout, whose expiry fails it with
+// ErrTimeout. Any failure to get the set fails it, such as an http:// or https:// service URL with
+// ErrInvalidServiceURL, or a broker without scalable topics with ErrNotSupported. It then
+// subscribes to each topic of the set, as above but without creating the topic, concurrently, and
+// waits for the first attempt of each, bounded by ctx. Once ctx ends, it cancels those subscribes
+// and fails with ctx's error once they have returned. A cancelled subscribe returns once it has
+// closed the consumers of the segments that it subscribed, so when the broker does not answer,
+// SubscribeQueue may return up to about the client's operation timeout after ctx ends, however
+// many topics are subscribing. A topic whose subscribe fails does not fail SubscribeQueue: it is
+// retried with backoff until it is attached or leaves the set. A DeadLetter policy fails
+// SubscribeQueue with ErrInvalidConfiguration.
 func SubscribeQueue[T any](ctx context.Context, c *Client, s *Schema[T],
 	o QueueConsumerOptions) (*QueueConsumer[T], error) {
 	switch {
 	case c == nil:
 		return nil, newError(CategoryInvalidConfiguration, "a client is required", nil)
-	case o.Topic == "":
-		return nil, newError(CategoryInvalidConfiguration, "a topic is required", nil)
 	case o.Subscription == "":
 		return nil, newError(CategoryInvalidConfiguration, "a subscription is required", nil)
 	case s == nil:
@@ -218,7 +249,32 @@ func SubscribeQueue[T any](ctx context.Context, c *Client, s *Schema[T],
 	case o.NackRedeliveryDelay < 0:
 		return nil, newError(CategoryInvalidConfiguration, "the nack redelivery delay must not be negative", nil)
 	}
+	if err := checkTarget(o.Topic, o.Namespace); err != nil {
+		return nil, err
+	}
+	if o.Namespace == nil {
+		return subscribeQueueTopic(ctx, c, s, o, nil)
+	}
+	if o.DeadLetter != nil {
+		return nil, newError(CategoryInvalidConfiguration, "a dead-letter policy cannot be used with a namespace", nil)
+	}
+	// The options of the consumer of each topic derive from these, for the topics that join later
+	// too.
+	o = snapshotQueueOptions(o)
+	return startNamespaceQueue(ctx, c, s, o, topicsWatchDepsFrom(c),
+		func(ctx context.Context, topic string, child *nsChildSpec[T]) (*QueueConsumer[T], error) {
+			return subscribeQueueTopic(ctx, c, s, queueChildOptions(o, topic), child)
+		})
+}
+
+// subscribeQueueTopic is SubscribeQueue once the arguments are checked. A non-nil child makes the
+// consumer the child of a namespace consumer, whose DAG watch does not create the topic.
+func subscribeQueueTopic[T any](ctx context.Context, c *Client, s *Schema[T], o QueueConsumerOptions,
+	child *nsChildSpec[T]) (*QueueConsumer[T], error) {
 	q := newQueueConsumer(c, s, o, nil)
+	if child != nil {
+		q.asChild(child)
+	}
 	l, err := startWatch(ctx, q.watch, c.internals.OperationTimeout)
 	if err != nil {
 		return nil, err
@@ -233,18 +289,7 @@ func SubscribeQueue[T any](ctx context.Context, c *Client, s *Schema[T],
 // creates. A nil subscribe subscribes to the segments with v4 consumers.
 func newQueueConsumer[T any](c *Client, s *Schema[T], o QueueConsumerOptions,
 	subscribe func(segment) (segmentReceiver, error)) *QueueConsumer[T] {
-	// Snapshot what the caller may change or share: every segment, including those created after
-	// a split, is subscribed with the snapshot.
-	o = withQueueDefaults(o)
-	o.SubscriptionProperties = maps.Clone(o.SubscriptionProperties)
-	if o.Decryption != nil {
-		dec := *o.Decryption
-		o.Decryption = &dec
-	}
-	if o.DeadLetter != nil {
-		dl := *o.DeadLetter
-		o.DeadLetter = &dl
-	}
+	o = snapshotQueueOptions(o)
 	q := &QueueConsumer[T]{
 		client:      c,
 		schema:      s,
@@ -266,6 +311,33 @@ func newQueueConsumer[T any](c *Client, s *Schema[T], o QueueConsumerOptions,
 	return q
 }
 
+// asChild makes q the child of a namespace consumer, as spec says: q puts its messages, stamped,
+// into spec.queue, which its Close leaves open, it is not registered with the Client, which the
+// namespace consumer is, it has no dead-letter forwarder, and its DAG watch does not create the
+// topic. It must be called before the DAG watch starts, and so before start.
+func (q *QueueConsumer[T]) asChild(spec *nsChildSpec[T]) {
+	q.child = spec
+	q.queue = spec.queue
+	q.watch.createIfMissing = false
+}
+
+// snapshotQueueOptions returns o with the defaults in place, and with copies of what the caller
+// may change or share: every segment, including those created after a split, is subscribed with
+// the snapshot.
+func snapshotQueueOptions(o QueueConsumerOptions) QueueConsumerOptions {
+	o = withQueueDefaults(o)
+	o.SubscriptionProperties = maps.Clone(o.SubscriptionProperties)
+	if o.Decryption != nil {
+		dec := *o.Decryption
+		o.Decryption = &dec
+	}
+	if o.DeadLetter != nil {
+		dl := *o.DeadLetter
+		o.DeadLetter = &dl
+	}
+	return o
+}
+
 // withQueueDefaults returns o with the defaults in place of the settings that are not set.
 func withQueueDefaults(o QueueConsumerOptions) QueueConsumerOptions {
 	if o.ReceiverQueueSize <= 0 {
@@ -285,8 +357,9 @@ func withQueueDefaults(o QueueConsumerOptions) QueueConsumerOptions {
 // a way that retrying cannot fix, it closes the consumer and returns the failure.
 func (q *QueueConsumer[T]) start(ctx context.Context, l *segmentLayout) error {
 	q.topic = l.topic
-	// A test may have set the forwarder already.
-	if dl := q.opts.DeadLetter; dl != nil && q.dlq == nil {
+	// A test may have set the forwarder already. A child has none: the namespace consumer rejects a
+	// dead-letter policy.
+	if dl := q.opts.DeadLetter; dl != nil && q.dlq == nil && q.child == nil {
 		if dl.Topic == "" {
 			t, err := defaultDLQTopic(q.topic)
 			if err != nil {
@@ -302,9 +375,11 @@ func (q *QueueConsumer[T]) start(ctx context.Context, l *segmentLayout) error {
 	initial := q.reconcile(false)
 	q.running.Store(true)
 	go q.run()
-	if err := q.client.addChild(q); err != nil {
-		_ = q.Close()
-		return err
+	if q.child == nil { // the namespace consumer of a child is registered with the Client
+		if err := q.client.addChild(q); err != nil {
+			_ = q.Close()
+			return err
+		}
 	}
 	for _, sc := range initial {
 		select {
@@ -519,6 +594,7 @@ func (q *QueueConsumer[T]) allAttachedLocked() bool {
 
 // receive is the receive loop of a segment: it moves the messages of the segment's consumer to the
 // queue until the segment is detached, the QueueConsumer closes, or the segment's consumer closes.
+// A child stamps each message before it puts it into the queue.
 func (q *QueueConsumer[T]) receive(sc *segmentConsumer) {
 	defer q.loops.Done()
 	for {
@@ -535,6 +611,9 @@ func (q *QueueConsumer[T]) receive(sc *segmentConsumer) {
 				return
 			}
 			continue
+		}
+		if q.child != nil {
+			msg = q.child.stamp(msg)
 		}
 		if err := q.queue.push(sc.ctx, msg); err != nil {
 			return
@@ -668,9 +747,18 @@ func (q *QueueConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message[T], 
 // whose segment is no longer attached is dropped without an error: the message is either gone or
 // will be redelivered. Ack fails with ctx's error if ctx has ended, and with ErrAlreadyClosed once
 // the consumer is closed.
+//
+// With QueueConsumerOptions.Namespace, Ack acknowledges the message on the consumer of its topic,
+// which the id names, also once restored by ParseMessageID. The id of a message whose topic has no
+// consumer, as when the topic left the set, also while Ack runs, or when its subscribe has not
+// succeeded yet, is dropped without an error. An id that names no topic, such as the zero id, a
+// sentinel or an id of a consumer of one topic, fails with ErrInvalidConfiguration.
 func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if q.ns != nil {
+		return q.ns.ack(ctx, id)
 	}
 	recv, err := q.receiverOf(id)
 	if recv == nil {
@@ -707,6 +795,13 @@ func (q *QueueConsumer[T]) Ack(ctx context.Context, id MessageID) error {
 // ErrAlreadyClosed. ctx is checked only before the acknowledgment is sent: AckWithTxn then waits
 // for the broker whatever ctx does, for up to about twice the client's operation timeout, which
 // bounds both adding the subscription to txn and the broker's answer.
+//
+// With QueueConsumerOptions.Namespace, AckWithTxn acknowledges the message on the consumer of its
+// topic, as Ack does, after the checks above. It returns nil, without acknowledging, when the
+// topic has left the set, before or during the call. While the topic is in the set but has no
+// consumer, as while its subscribe has not succeeded yet, or when the topic left the set and
+// joined it again during the call, it fails with ErrNotConnected, since the message will be
+// redelivered. An id that names no topic fails with ErrInvalidConfiguration.
 func (q *QueueConsumer[T]) AckWithTxn(ctx context.Context, id MessageID, txn *Transaction) error {
 	if err := checkTransaction(txn); err != nil {
 		return err
@@ -719,6 +814,9 @@ func (q *QueueConsumer[T]) AckWithTxn(ctx context.Context, id MessageID, txn *Tr
 	}
 	if err := txn.checkOpen(); err != nil {
 		return err
+	}
+	if q.ns != nil {
+		return q.ns.ackWithTxn(ctx, id, txn)
 	}
 	recv, err := q.txnReceiverOf(id)
 	if recv == nil {
@@ -743,8 +841,14 @@ func (q *QueueConsumer[T]) AckWithTxn(ctx context.Context, id MessageID, txn *Tr
 
 // Nack negatively acknowledges the message with id: the message is redelivered after
 // NackRedeliveryDelay, or the delay of NackBackoffPolicy. The id of a message whose segment is no
-// longer attached is ignored, as is any id once the consumer is closed.
+// longer attached is ignored, as is any id once the consumer is closed. With
+// QueueConsumerOptions.Namespace, Nack goes to the consumer of the topic of the message, and the
+// id of a message whose topic has no consumer, or an id that names no topic, is ignored too.
 func (q *QueueConsumer[T]) Nack(id MessageID) {
+	if q.ns != nil {
+		q.ns.nack(id)
+		return
+	}
 	if recv, _ := q.receiverOf(id); recv != nil {
 		recv.NackID(segmentAckID(id.v4ID()))
 	}
@@ -842,7 +946,8 @@ func (q *QueueConsumer[T]) isClosed() bool {
 // Subscription returns the name of the subscription.
 func (q *QueueConsumer[T]) Subscription() string { return q.opts.Subscription }
 
-// Topic returns the canonical name of the topic, as resolved by the broker.
+// Topic returns the canonical name of the topic, as resolved by the broker, or, with
+// QueueConsumerOptions.Namespace, "namespace://" followed by the name of the namespace.
 func (q *QueueConsumer[T]) Topic() string { return q.topic }
 
 // Name returns the consumer name from the options, which is empty when none was set.
@@ -853,8 +958,19 @@ func (q *QueueConsumer[T]) Name() string { return q.opts.Name }
 // anything on the application's behalf: the messages received but not acknowledged are
 // redelivered to the other consumers of the subscription. Afterwards Receive and Ack fail with
 // ErrAlreadyClosed. Close is idempotent.
+//
+// With QueueConsumerOptions.Namespace, Close stops watching the namespace and drops the messages
+// in the queue, then closes the consumer of each topic as above, concurrently, and cancels the
+// subscribes of topics in flight, which it waits for. A cancelled subscribe returns once it has
+// closed the consumers of the segments that it subscribed, so when the broker does not answer,
+// Close may wait for the subscribes in flight up to about the client's operation timeout, for all
+// the topics concurrently.
 func (q *QueueConsumer[T]) Close() error {
 	q.closeOnce.Do(func() {
+		if q.ns != nil {
+			q.ns.close()
+			return
+		}
 		q.mu.Lock()
 		q.closed = true
 		recvs := make([]segmentReceiver, 0, len(q.segs))
@@ -867,7 +983,12 @@ func (q *QueueConsumer[T]) Close() error {
 		q.segs = nil
 		q.mu.Unlock()
 		close(q.closing)
-		q.queue.close() // releases the receive loops blocked in push, and the callers of Receive
+		if q.child == nil {
+			// Releases the receive loops blocked in push, and the callers of Receive. Those loops of a
+			// child, which leaves the namespace consumer's queue open, end through their segments'
+			// contexts, cancelled above or as the segments were detached.
+			q.queue.close()
+		}
 		q.watch.close()
 		if q.running.Load() {
 			<-q.done
@@ -887,7 +1008,9 @@ func (q *QueueConsumer[T]) Close() error {
 		}
 		wg.Wait()
 		q.closers.Wait()
-		q.client.removeChild(q)
+		if q.child == nil {
+			q.client.removeChild(q)
+		}
 	})
 	return nil
 }

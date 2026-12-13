@@ -349,6 +349,106 @@ func TestStreamConsumerClose(t *testing.T) {
 	})
 }
 
+// TestStreamChildSharesQueueAndStamps covers a stream consumer that runs as the child of a
+// namespace consumer: stamp sees each message it puts into the namespace consumer's queue, in the
+// queue's order and with its position vector set, and the child's Close leaves that queue open.
+// The child is not registered with the client.
+func TestStreamChildSharesQueueAndStamps(t *testing.T) {
+	const perSegment = 5
+	fr := newFakeReceivers()
+	c := newFakeQueueClient()
+	shared := newReceiveQueue[string](2*perSegment, nil)
+	// stamped records each message that stamp saw, with its position vector at that time.
+	type stampedMessage struct {
+		m         *Message[string]
+		positions map[int64]pulsar.MessageID
+	}
+	var mu sync.Mutex
+	var stamped []stampedMessage
+	s := newFakeStreamConsumer(c, fr, StreamConsumerOptions{})
+	s.asChild(&nsChildSpec[string]{queue: shared, stamp: func(m *Message[string]) *Message[string] {
+		mu.Lock()
+		defer mu.Unlock()
+		stamped = append(stamped, stampedMessage{m: m, positions: m.id.positions})
+		topic := "topic://t/ns/a"
+		m.id.parentTopic = &topic
+		return m
+	}})
+	require.NoError(t, s.start(testContext(t), streamTestTopic, streamAssignment(1, 1, 2)))
+	t.Cleanup(func() { _ = s.Close() })
+	assert.Zero(t, childCount(c), "a child is not registered with the client")
+
+	// The receive loops of both segments push concurrently.
+	for i := range perSegment {
+		fr.receiver(1).deliver(pulsar.NewMessageID(11, int64(i), -1, 0), fmt.Sprintf("a%d", i))
+		fr.receiver(2).deliver(pulsar.NewMessageID(22, int64(i), -1, 0), fmt.Sprintf("b%d", i))
+	}
+	ctx := testContext(t)
+	var popped []*Message[string]
+	for len(popped) < 2*perSegment {
+		b, err := shared.popBatch(ctx, 2*perSegment)
+		require.NoError(t, err)
+		popped = append(popped, b...)
+	}
+	mu.Lock()
+	got := slices.Clone(stamped)
+	mu.Unlock()
+	require.Len(t, got, len(popped), "every message is stamped")
+	for i, m := range popped {
+		assert.Same(t, got[i].m, m, "stamp sees the messages in queue order")
+		assert.Equal(t, uint64(i+1), m.ID().sequence, "the messages are numbered in queue order")
+		assert.Equal(t, m.ID().v4ID(), got[i].positions[m.ID().segment()], "stamp sees the position vector")
+		require.NotNil(t, m.ID().parentTopic, "the message is the one stamp returned")
+		assert.Equal(t, "topic://t/ns/a", *m.ID().parentTopic)
+		assert.Equal(t, streamTestTopic, m.Topic(), "the message keeps its own topic")
+	}
+
+	require.NoError(t, s.Close())
+	for _, r := range fr.all() {
+		assert.Equal(t, 1, r.closeCount())
+	}
+	assert.Equal(t, 1, streamSessionOf(s).closeCalls())
+	require.NoError(t, shared.push(ctx, &Message[string]{}), "the child's Close leaves the shared queue open")
+	assert.Zero(t, childCount(c))
+}
+
+// TestStreamChildCloseWithFullSharedQueue covers the Close of a child whose receive loop is
+// blocked pushing into the namespace consumer's queue, which is full: Close does not close that
+// queue, so the receive loop ends through its segment's context.
+func TestStreamChildCloseWithFullSharedQueue(t *testing.T) {
+	fr := newFakeReceivers()
+	shared := newReceiveQueue[string](1, nil)
+	ctx := testContext(t)
+	other := &Message[string]{} // a message of another child
+	require.NoError(t, shared.push(ctx, other))
+	s := newFakeStreamConsumer(newFakeQueueClient(), fr, StreamConsumerOptions{})
+	s.asChild(&nsChildSpec[string]{queue: shared, stamp: func(m *Message[string]) *Message[string] { return m }})
+	require.NoError(t, s.start(ctx, streamTestTopic, streamAssignment(1, 1)))
+	t.Cleanup(func() { _ = s.Close() })
+
+	fr.receiver(1).deliver(pulsar.NewMessageID(11, 1, -1, 0), "m1")
+	fr.receiver(1).deliver(pulsar.NewMessageID(11, 2, -1, 0), "m2")
+	// The receive loop holds m1, waiting for room in the shared queue.
+	require.Eventually(t, func() bool { return fr.receiver(1).undelivered() == 1 }, queueTestWait, time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "Close hangs on the receive loop blocked in the full shared queue")
+	}
+	assert.Equal(t, 1, fr.receiver(1).closeCount())
+	m, err := shared.pop(ctx)
+	require.NoError(t, err, "the shared queue stays open")
+	assert.Same(t, other, m)
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err = shared.pop(short)
+	assert.ErrorIs(t, err, context.DeadlineExceeded, "the closed child put nothing more into the queue")
+}
+
 func TestStreamAckCumulativeExclusive(t *testing.T) {
 	fr := newFakeReceivers()
 	s := startFakeStreamConsumer(t, fr, streamAssignment(1, 1, 2), StreamConsumerOptions{})

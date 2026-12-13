@@ -106,6 +106,64 @@
 //	// Process the values of ms in order, then acknowledge them all:
 //	err = s.AckCumulative(ctx, ms[len(ms)-1].ID())
 //
+// # Namespace subscription
+//
+// A queue or a stream consumer can subscribe to a namespace instead of a topic (PIP-468): set the
+// Namespace option of QueueConsumerOptions or StreamConsumerOptions to a NamespaceSelector, instead
+// of Topic. The consumer then receives the messages of every scalable topic of the namespace whose
+// properties hold every pair of the selector's PropertyFilters, or of every scalable topic of the
+// namespace when there are no filters.
+//
+// The set of topics is live: the consumer watches the namespace, subscribes to each topic that is
+// created in it or starts matching the filters, and detaches from each topic that is deleted or
+// stops matching. It runs a consumer of each topic, which never creates the topic, and they all put
+// their messages into the one queue of the consumer. A topic whose subscribe fails is retried in
+// the background until it is attached or leaves the set. Nothing is acknowledged on the
+// application's behalf: a topic that leaves the set is detached without acknowledging anything,
+// though the messages that it has already put into the queue are still received, and Close does
+// not acknowledge anything either.
+//
+// Message.Topic returns the topic of each message, such as topic://public/default/orders, and the
+// consumer's Topic returns "namespace://" followed by the name of the namespace. The
+// acknowledgments follow the topics. AckCumulative of a stream consumer is cross-topic: it
+// acknowledges the message with the given id and every message that the consumer received before
+// it, on every topic, and skips the topics without a consumer, such as those that have left the
+// set. Ack, AckWithTxn and Nack of a queue consumer are per topic: they go to the consumer of the
+// topic of the message, which its id names, also once restored by ParseMessageID. An id that does
+// not come from a namespace consumer, such as one of a consumer of a single topic, fails
+// AckCumulative, Ack and AckWithTxn with ErrInvalidConfiguration, and Nack ignores it.
+//
+// A namespace subscription needs a pulsar:// or pulsar+ssl:// service URL: with an http:// or
+// https:// one, the subscribe fails with ErrInvalidServiceURL. A queue consumer of a namespace has
+// no dead-letter topics: a DeadLetterPolicy fails SubscribeQueue with ErrInvalidConfiguration, since
+// the dead-letter topic of each topic would be created in the namespace and received in turn.
+//
+// The subscription starts at InitialPosition on each topic where it is new, including the topics
+// created after the consumer subscribed. With the default, SubscriptionPositionLatest, the messages
+// published to such a topic before the consumer has attached to it are skipped; use
+// SubscriptionPositionEarliest to read each new topic from its start. A namespace that does not
+// exist is not an error: the broker does not check it, and the consumer subscribes with no topics.
+//
+//	q, err := pulsarv5.SubscribeQueue(ctx, client, pulsarv5.StringSchema(),
+//		pulsarv5.QueueConsumerOptions{
+//			Namespace: &pulsarv5.NamespaceSelector{
+//				Name:            "public/default",
+//				PropertyFilters: map[string]string{"team": "billing"},
+//			},
+//			Subscription:    "audit",
+//			InitialPosition: pulsarv5.SubscriptionPositionEarliest,
+//		})
+//	if err != nil {
+//		return err
+//	}
+//	defer q.Close()
+//	m, err := q.Receive(ctx)
+//	if err != nil {
+//		return err
+//	}
+//	// m.Topic() is the topic of the message; process m.Value(), then:
+//	err = q.Ack(ctx, m.ID())
+//
 // # Checkpoint consumer
 //
 // NewCheckpointConsumer creates a CheckpointConsumer[T], which reads a topic without a subscription:

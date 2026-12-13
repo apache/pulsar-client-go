@@ -723,6 +723,9 @@ func (c *connection) receivedCommand(cmd *pb.BaseCommand, headersAndPayload Buff
 	case pb.BaseCommand_WATCH_TC_ASSIGNMENTS_UPDATE:
 		c.handleWatchTcAssignmentsUpdate(cmd)
 
+	case pb.BaseCommand_WATCH_SCALABLE_TOPICS_UPDATE:
+		c.handleWatchScalableTopicsUpdate(cmd)
+
 	case pb.BaseCommand_SCALABLE_TOPIC_SUBSCRIBE_RESPONSE:
 		c.handleResponse(cmd.GetScalableTopicSubscribeResponse().GetRequestId(), cmd)
 

@@ -123,6 +123,14 @@ func ensureDedupNamespace(t *testing.T) {
 	adminDo(t, http.MethodPost, "/admin/v2/namespaces/"+dedupNamespace+"/deduplication", true, http.StatusNoContent)
 }
 
+// newTestNamespace creates and returns a namespace of its own for a test: "public/v5-<prefix>-<nanos>".
+func newTestNamespace(t *testing.T, prefix string) string {
+	t.Helper()
+	ns := fmt.Sprintf("public/v5-%s-%d", prefix, time.Now().UnixNano())
+	ensureNamespace(t, ns)
+	return ns
+}
+
 // ensureNamespace creates the namespace ns (tenant/namespace) if it does not exist.
 func ensureNamespace(t *testing.T, ns string) {
 	t.Helper()
@@ -211,8 +219,30 @@ func scalableTopicPath(t *testing.T, topic string) string {
 // createScalableTopic creates a scalable topic with n initial segments.
 func createScalableTopic(t *testing.T, topic string, n int) {
 	t.Helper()
+	createScalableTopicWithProperties(t, topic, n, map[string]string{})
+}
+
+// createScalableTopicWithProperties creates a scalable topic with n segments and the properties
+// props (the body of PUT /admin/v2/scalable/{tenant}/{ns}/{topic}). createScalableTopic calls it
+// with an empty map.
+func createScalableTopicWithProperties(t *testing.T, topic string, n int, props map[string]string) {
+	t.Helper()
 	path := fmt.Sprintf("%s?numInitialSegments=%d", scalableTopicPath(t, topic), n)
-	adminDo(t, http.MethodPut, path, map[string]string{}, http.StatusNoContent)
+	adminDo(t, http.MethodPut, path, props, http.StatusNoContent)
+}
+
+// deleteScalableTopic deletes a scalable topic: DELETE …?force=true, 204.
+func deleteScalableTopic(t *testing.T, topic string) {
+	t.Helper()
+	adminDo(t, http.MethodDelete, scalableTopicPath(t, topic)+"?force=true", nil, http.StatusNoContent)
+}
+
+// scalableTopicExists reports whether GET of the topic's metadata answers 200 (false on 404).
+func scalableTopicExists(t *testing.T, topic string) bool {
+	t.Helper()
+	status, body := adminRequest(t, http.MethodGet, scalableTopicPath(t, topic), nil)
+	require.Contains(t, []int{http.StatusOK, http.StatusNotFound}, status, "GET %s: %s", topic, body)
+	return status == http.StatusOK
 }
 
 // scalableTopicMetadata holds the fields of the admin API's ScalableTopicMetadata that tests use.
