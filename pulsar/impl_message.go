@@ -303,6 +303,7 @@ type message struct {
 	publishTime         time.Time
 	eventTime           time.Time
 	key                 string
+	keyB64Encoded       bool
 	orderingKey         string
 	producerName        string
 	payLoad             []byte

@@ -1548,6 +1548,88 @@ func TestMessageSequenceIDFromMetadata(t *testing.T) {
 	assert.Equal(t, int64(42), seq)
 }
 
+// keyFlagFrame builds an entry of one unbatched message, from its metadata and a payload.
+func keyFlagFrame(t *testing.T, meta *pb.MessageMetadata) []byte {
+	t.Helper()
+	metaBytes, err := proto.Marshal(meta)
+	require.NoError(t, err)
+	body := binary.BigEndian.AppendUint32(nil, uint32(len(metaBytes)))
+	body = append(body, metaBytes...)
+	body = append(body, "hello"...)
+	frame := binary.BigEndian.AppendUint16(nil, 0x0e01) // the crc32c magic number
+	frame = binary.BigEndian.AppendUint32(frame, internal.Crc32cCheckSum(body))
+	return append(frame, body...)
+}
+
+// TestPartitionConsumerKeepsKeyB64Flag verifies that the partition consumer keeps the
+// partition_key_b64_encoded flag of the metadata of an unbatched message, and of each single message
+// of a batch, and that it is unset when the metadata does not carry it.
+func TestPartitionConsumerKeepsKeyB64Flag(t *testing.T) {
+	newConsumer := func() *partitionConsumer {
+		pc := &partitionConsumer{
+			queueCh:              make(chan []*message, 1),
+			eventsCh:             make(chan interface{}, 1),
+			compressionProviders: sync.Map{},
+			options:              &partitionConsumerOpts{},
+			metrics:              newTestMetrics(),
+			decryptor:            crypto.NewNoopDecryptor(),
+		}
+		pc._setConn(dummyConnection{})
+		pc.availablePermits = &availablePermits{pc: pc}
+		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+			func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+		return pc
+	}
+	cmd := &pb.CommandMessage{
+		MessageId: &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+	}
+	base := func() *pb.MessageMetadata {
+		return &pb.MessageMetadata{ProducerName: proto.String("p"), SequenceId: proto.Uint64(0),
+			PublishTime: proto.Uint64(1), PartitionKey: proto.String("AQI=")}
+	}
+
+	for _, flagged := range []bool{true, false} {
+		meta := base()
+		if flagged {
+			meta.PartitionKeyB64Encoded = proto.Bool(true)
+		}
+		pc := newConsumer()
+		require.NoError(t, pc.MessageReceived(cmd, internal.NewBufferWrapper(keyFlagFrame(t, meta))))
+		messages := <-pc.queueCh
+		require.Len(t, messages, 1)
+		assert.Equal(t, flagged, messages[0].keyB64Encoded, "unbatched, flagged=%v", flagged)
+	}
+
+	// a batch of two messages: the first flagged, the second not
+	meta := base()
+	meta.NumMessagesInBatch = proto.Int32(2)
+	metaBytes, err := proto.Marshal(meta)
+	require.NoError(t, err)
+	body := binary.BigEndian.AppendUint32(nil, uint32(len(metaBytes)))
+	body = append(body, metaBytes...)
+	for _, flagged := range []bool{true, false} {
+		single := &pb.SingleMessageMetadata{PayloadSize: proto.Int32(2), PartitionKey: proto.String("AQI=")}
+		if flagged {
+			single.PartitionKeyB64Encoded = proto.Bool(true)
+		}
+		singleBytes, err := proto.Marshal(single)
+		require.NoError(t, err)
+		body = binary.BigEndian.AppendUint32(body, uint32(len(singleBytes)))
+		body = append(body, singleBytes...)
+		body = append(body, "m0"...)
+	}
+	frame := binary.BigEndian.AppendUint16(nil, 0x0e01)
+	frame = binary.BigEndian.AppendUint32(frame, internal.Crc32cCheckSum(body))
+	frame = append(frame, body...)
+
+	pc := newConsumer()
+	require.NoError(t, pc.MessageReceived(cmd, internal.NewBufferWrapper(frame)))
+	messages := <-pc.queueCh
+	require.Len(t, messages, 2)
+	assert.True(t, messages[0].keyB64Encoded)
+	assert.False(t, messages[1].keyB64Encoded)
+}
+
 func TestMessageSequenceIDForeignValue(t *testing.T) {
 	seq, ok := v5bridge.MessageSequenceID("x")
 	assert.False(t, ok)
