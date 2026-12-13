@@ -85,8 +85,7 @@ func newGenericDecoder(ws writerSchema) (genericDecoder, error) {
 	case internal.JSON:
 		return newJSONDecoder(ws.data)
 	case internal.ProtoNative:
-		// Replaced by the PROTOBUF_NATIVE decoder in a later task.
-		return nil, unsupportedSchema(ws.typ)
+		return newProtoNativeDecoder(ws.data)
 	default:
 		// Includes PROTOBUF (3, protobuf described by an Avro definition) and Java's date and
 		// time types (12 to 14 and 16 to 19).
