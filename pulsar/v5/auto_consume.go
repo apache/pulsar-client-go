@@ -156,9 +156,9 @@ func newWriterSchemas(fetch func(topic string, version []byte) (*internal.Lookup
 }
 
 // decoder returns the decoder for the schema version of topic. One fetch runs per key at a time:
-// concurrent calls wait for it and share its result. A failed fetch is not kept, unless the schema type
-// cannot be fetched (ErrNotSupported); a decoder that cannot be built is kept, with its error. A version that is not 8 bytes, the size of a broker schema
-// version, fails without a fetch.
+// concurrent calls wait for it and share its result. A failed fetch is not kept, unless the schema
+// type cannot be fetched (ErrNotSupported); a decoder that cannot be built is kept, with its error.
+// A version that is not 8 bytes, the size of a broker schema version, fails without a fetch.
 func (w *writerSchemas) decoder(topic string, version []byte) (genericDecoder, error) {
 	if len(version) != schemaVersionLen {
 		return nil, fmt.Errorf("invalid schema version: %d bytes, want %d", len(version), schemaVersionLen)

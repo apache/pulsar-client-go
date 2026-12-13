@@ -447,8 +447,8 @@ func TestAutoConsumeHTTPKeyValueAgainstV4(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
-	m := newMessage(&fakeV4Message{payload: []byte("v"), version: testVersion}, MessageID{}, "persistent://public/default/kv",
-		AutoConsumeSchema(), newWriterSchemas(c.fetchWriterSchema))
+	m := newMessage(&fakeV4Message{payload: []byte("v"), version: testVersion}, MessageID{},
+		"persistent://public/default/kv", AutoConsumeSchema(), newWriterSchemas(c.fetchWriterSchema))
 	for range 2 {
 		_, err = m.Value()
 		require.ErrorIs(t, err, ErrNotSupported)
