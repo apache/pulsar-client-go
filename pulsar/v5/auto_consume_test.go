@@ -19,6 +19,7 @@ package pulsarv5
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -310,4 +311,88 @@ func TestAutoConsumeSeparatedKeyValueUsesMessageKey(t *testing.T) {
 	rec, err = m.Value()
 	require.NoError(t, err)
 	assert.Equal(t, KeyValue[any, any]{Key: nil, Value: "v"}, rec.NativeObject())
+}
+
+// schemaLookup is a lookup service whose GetSchema is a fake; the rest is not implemented.
+type schemaLookup struct {
+	internal.LookupService
+	fn func(topic string, version []byte) (*internal.LookupSchema, error)
+}
+
+func (l *schemaLookup) GetSchema(topic string, version []byte) (*internal.LookupSchema, error) {
+	return l.fn(topic, version)
+}
+
+// newLookupClient returns a client whose writer schema fetches go to fn.
+func newLookupClient(t *testing.T, fn func(string, []byte) (*internal.LookupSchema, error)) *Client {
+	t.Helper()
+	c, err := NewClient(ClientOptions{URL: "pulsar://127.0.0.1:1", Logger: quietLogger()})
+	require.NoError(t, err)
+	c.internals.LookupService = &schemaLookup{fn: fn}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func versionOf(n byte) []byte { return []byte{0, 0, 0, 0, 0, 0, 0, n} }
+
+func TestAutoConsumeValueAfterCloseFailsWithoutFetching(t *testing.T) {
+	var calls atomic.Int32
+	c := newLookupClient(t, func(string, []byte) (*internal.LookupSchema, error) {
+		calls.Add(1)
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	})
+	newMsg := func(v byte) *Message[*GenericRecord] {
+		return newMessage(&fakeV4Message{payload: []byte("v"), version: versionOf(v)}, MessageID{}, "topic://t/n/x",
+			AutoConsumeSchema(), c.writerSchemas)
+	}
+	// Version 1 is cached before Close.
+	_, err := newMsg(1).Value()
+	require.NoError(t, err)
+	require.NoError(t, c.Close())
+
+	rec, err := newMsg(1).Value()
+	require.NoError(t, err, "a cached version still decodes after Close")
+	assert.Equal(t, "v", rec.NativeObject())
+	for range 2 {
+		_, err = newMsg(2).Value()
+		assert.ErrorIs(t, err, ErrAlreadyClosed)
+	}
+	assert.EqualValues(t, 1, calls.Load(), "no fetch after Close")
+}
+
+func TestClientCloseWaitsForWriterSchemaFetch(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	c := newLookupClient(t, func(string, []byte) (*internal.LookupSchema, error) {
+		close(entered)
+		<-release
+		return &internal.LookupSchema{SchemaType: internal.STRING}, nil
+	})
+	valueDone := make(chan error, 1)
+	go func() {
+		_, err := newMessage(&fakeV4Message{payload: []byte("v"), version: versionOf(1)}, MessageID{}, "topic://t/n/x",
+			AutoConsumeSchema(), c.writerSchemas).Value()
+		valueDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the fetch did not start")
+	}
+	closed := make(chan struct{})
+	go func() {
+		_ = c.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a fetch was in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the fetch ended")
+	}
+	assert.NoError(t, <-valueDone)
 }

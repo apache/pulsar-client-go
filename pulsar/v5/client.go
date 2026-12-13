@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
@@ -140,6 +141,9 @@ type Client struct {
 	txn *txnCoordinator
 	// writerSchemas caches the writer schemas that AutoConsumeSchema decodes with.
 	writerSchemas *writerSchemas
+	// fetches counts the writer schema fetches in flight; Close waits for them. Add is called under
+	// mu while the client is open, so no Add races the Wait that follows closed being set.
+	fetches sync.WaitGroup
 }
 
 // NewClient creates a client. It does not connect eagerly.
@@ -156,10 +160,11 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		v4.Close()
 		return nil, newError(CategoryUnknown, "cannot access client internals", nil)
 	}
-	return &Client{
+	c := &Client{
 		v4: v4, internals: internals, listenerName: opts.ListenerName, children: make(map[child]struct{}),
-		writerSchemas: newWriterSchemas(internals.LookupService.GetSchema),
-	}, nil
+	}
+	c.writerSchemas = newWriterSchemas(c.fetchWriterSchema)
+	return c, nil
 }
 
 func validServiceURL(s string) bool {
@@ -234,8 +239,25 @@ func (c *Client) Close() error {
 	if txn != nil {
 		txn.close()
 	}
+	// A fetch that started before closed was set is still using the pool.
+	c.fetches.Wait()
 	c.v4.Close()
 	return nil
+}
+
+// fetchWriterSchema fetches the writer schema of a schema version of topic from the broker, for
+// AutoConsumeSchema. It fails with ErrAlreadyClosed once the client is closed, so that it takes no
+// connection from the closed pool; Close waits for the fetches that started before.
+func (c *Client) fetchWriterSchema(topic string, version []byte) (*internal.LookupSchema, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, newError(CategoryAlreadyClosed, "client is closed", nil)
+	}
+	c.fetches.Add(1)
+	c.mu.Unlock()
+	defer c.fetches.Done()
+	return c.internals.LookupService.GetSchema(topic, version)
 }
 
 func (c *Client) addChild(ch child) error {
