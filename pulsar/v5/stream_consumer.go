@@ -130,7 +130,10 @@ var _ streamSession = (*assignmentSession)(nil)
 // ClientOptions.MemoryLimitBytes) until Receive, ReceiveBatch or Messages returns them, or Close
 // drops them. A StreamConsumer is safe for concurrent use.
 type StreamConsumer[T any] struct {
-	client    *Client
+	client *Client
+	// ws caches the writer schemas of the messages, for AutoConsumeSchema. It lives as long as the
+	// consumer, so that a re-created topic does not decode with the schemas of its predecessor.
+	ws        *writerSchemas
 	schema    *Schema[T]
 	opts      StreamConsumerOptions // with the defaults and the effective name in place
 	created   time.Time             // when SubscribeStream began, which bounds the retries of start
@@ -330,6 +333,7 @@ func newStreamConsumer[T any](c *Client, s *Schema[T], o StreamConsumerOptions,
 	o = snapshotStreamOptions(o)
 	consumer := &StreamConsumer[T]{
 		client:    c,
+		ws:        newWriterSchemas(c.fetchWriterSchema),
 		schema:    s,
 		opts:      o,
 		created:   time.Now(),
@@ -510,7 +514,7 @@ func (s *StreamConsumer[T]) build(sc *streamSegment, m pulsar.Message) *Message[
 	positions, incarnations := s.vectorLocked()
 	mid := newStreamMessageID(sc.seg.id, id, positions)
 	mid.incarnations, mid.sequence, mid.consumer = incarnations, s.enqueued, s.uid
-	return newMessage(m, mid, s.topic, s.schema)
+	return newMessage(m, mid, s.topic, s.schema, s.ws)
 }
 
 // vectorLocked returns a snapshot of the position vector and the incarnation of the segment that

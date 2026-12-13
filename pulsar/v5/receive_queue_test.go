@@ -30,7 +30,7 @@ import (
 )
 
 func qmsg(b byte) *Message[[]byte] {
-	return newMessage[[]byte](&fakeV4Message{payload: []byte{b}}, MessageID{}, "t", BytesSchema())
+	return newMessage[[]byte](&fakeV4Message{payload: []byte{b}}, MessageID{}, "t", BytesSchema(), nil)
 }
 
 func TestReceiveQueueFIFOAndBackpressure(t *testing.T) {
@@ -96,7 +96,7 @@ func TestReceiveQueuePopBatch(t *testing.T) {
 
 // sizedMsg returns a message whose payload is n bytes.
 func sizedMsg(n int) *Message[[]byte] {
-	return newMessage[[]byte](&fakeV4Message{payload: make([]byte, n)}, MessageID{}, "t", BytesSchema())
+	return newMessage[[]byte](&fakeV4Message{payload: make([]byte, n)}, MessageID{}, "t", BytesSchema(), nil)
 }
 
 // TestReceiveQueueChargesClientMemory covers the memory of the queued messages: each message

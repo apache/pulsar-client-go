@@ -33,10 +33,13 @@ type fakeV4Message struct {
 	payload []byte
 	// epochEvent makes EventTime report the Unix epoch, as v4 does when unset.
 	epochEvent bool
+	key        string
+	version    []byte
 }
 
 func (f *fakeV4Message) Payload() []byte               { return f.payload }
-func (f *fakeV4Message) Key() string                   { return "k" }
+func (f *fakeV4Message) Key() string                   { return f.key }
+func (f *fakeV4Message) SchemaVersion() []byte         { return f.version }
 func (f *fakeV4Message) Properties() map[string]string { return map[string]string{"a": "b"} }
 func (f *fakeV4Message) PublishTime() time.Time        { return time.Unix(100, 0) }
 func (f *fakeV4Message) EventTime() time.Time {
@@ -52,7 +55,7 @@ func (f *fakeV4Message) Topic() string             { return "persistent://t/n/se
 
 func TestMessageAccessors(t *testing.T) {
 	id := newMessageID(7, nil)
-	m := newMessage[int32](&fakeV4Message{payload: []byte{1, 2, 3}}, id, "topic://t/n/x", Int32Schema())
+	m := newMessage[int32](&fakeV4Message{payload: []byte{1, 2, 3}, key: "k"}, id, "topic://t/n/x", Int32Schema(), nil)
 
 	_, err := m.Value()
 	require.Error(t, err)
@@ -70,12 +73,12 @@ func TestMessageAccessors(t *testing.T) {
 	// A fake is not a real v4 message, so the bridge reports no sequence id.
 	assert.Equal(t, int64(0), m.SequenceID())
 
-	unset := newMessage[int32](&fakeV4Message{epochEvent: true}, id, "t", Int32Schema())
+	unset := newMessage[int32](&fakeV4Message{epochEvent: true}, id, "t", Int32Schema(), nil)
 	assert.True(t, unset.EventTime().IsZero())
 
 	enc, err := Int32Schema().encode(9)
 	require.NoError(t, err)
-	ok := newMessage[int32](&fakeV4Message{payload: enc}, id, "t", Int32Schema())
+	ok := newMessage[int32](&fakeV4Message{payload: enc}, id, "t", Int32Schema(), nil)
 	v, err := ok.Value()
 	require.NoError(t, err)
 	assert.Equal(t, int32(9), v)

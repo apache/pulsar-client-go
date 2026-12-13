@@ -124,6 +124,12 @@ var (
 	// partition consumer to probe.
 	HasNextOrErr      func(reader any) (bool, error)
 	MessageSequenceID func(msg any) (int64, bool)
+	// MessageKeyBytes returns the key of a pulsar.Message that a v4 consumer received, as bytes. It
+	// reports false for anything else. The key is nil when the message has none. When the message
+	// carries the partition_key_b64_encoded flag, as a Java SEPARATED key/value message does, the
+	// key is the standard base64 decoding of the key, or the key as it is when that fails; a flagged
+	// empty key is an empty, non-nil slice.
+	MessageKeyBytes func(msg any) (key []byte, ok bool)
 	// BatchIndexAckID takes a pulsar.MessageID that names one message of a batch, with a batch
 	// index of 0 or more in a batch of more than one message, and that has no batch tracker, as an
 	// id restored from its bytes. It returns a pulsar.MessageID for the same message with a fresh

@@ -228,7 +228,7 @@ func (c *CheckpointConsumer[T]) build(sc *checkpointSegment, m pulsar.Message) *
 		return nil
 	}
 	sc.resume = m.ID()
-	msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), c.topic, c.schema)
+	msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), c.topic, c.schema, c.ws)
 	msg.source = sc
 	return msg
 }

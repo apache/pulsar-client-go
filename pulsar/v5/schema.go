@@ -40,6 +40,11 @@ type Schema[T any] struct {
 	v4    pulsar.Schema
 	encFn func(T) ([]byte, error)
 	decFn func([]byte) (T, error)
+	// decMsgFn, when set, decodes a received message instead of decFn, for a schema that needs more
+	// than the payload. Only AutoConsumeSchema sets it.
+	decMsgFn func(*Message[T]) (T, error)
+	// consumeOnly marks a schema that NewProducer refuses.
+	consumeOnly bool
 }
 
 func (s *Schema[T]) v4Schema() pulsar.Schema { return s.v4 }
@@ -86,17 +91,44 @@ func StringSchema() *Schema[string] {
 	}
 }
 
+// BoolSchema encodes bool values as a single byte, like Java's BooleanSchema.
+func BoolSchema() *Schema[bool] {
+	return &Schema[bool]{
+		v4:    newV4InfoSchema("Boolean", pulsar.BOOLEAN),
+		encFn: func(v bool) ([]byte, error) { return encodeBool(v), nil },
+		decFn: decodeBool,
+	}
+}
+
 // Int8Schema encodes int8 values.
 func Int8Schema() *Schema[int8] { return newReflectSchema[int8](pulsar.NewInt8Schema(nil)) }
 
-// Int16Schema encodes int16 values.
-func Int16Schema() *Schema[int16] { return newReflectSchema[int16](pulsar.NewInt16Schema(nil)) }
+// Int16Schema encodes int16 values as 2 big-endian bytes, like Java.
+func Int16Schema() *Schema[int16] {
+	return &Schema[int16]{
+		v4:    pulsar.NewInt16Schema(nil),
+		encFn: func(v int16) ([]byte, error) { return encodeInt16(v), nil },
+		decFn: decodeInt16,
+	}
+}
 
-// Int32Schema encodes int32 values.
-func Int32Schema() *Schema[int32] { return newReflectSchema[int32](pulsar.NewInt32Schema(nil)) }
+// Int32Schema encodes int32 values as 4 big-endian bytes, like Java.
+func Int32Schema() *Schema[int32] {
+	return &Schema[int32]{
+		v4:    pulsar.NewInt32Schema(nil),
+		encFn: func(v int32) ([]byte, error) { return encodeInt32(v), nil },
+		decFn: decodeInt32,
+	}
+}
 
-// Int64Schema encodes int64 values.
-func Int64Schema() *Schema[int64] { return newReflectSchema[int64](pulsar.NewInt64Schema(nil)) }
+// Int64Schema encodes int64 values as 8 big-endian bytes, like Java.
+func Int64Schema() *Schema[int64] {
+	return &Schema[int64]{
+		v4:    pulsar.NewInt64Schema(nil),
+		encFn: func(v int64) ([]byte, error) { return encodeInt64(v), nil },
+		decFn: decodeInt64,
+	}
+}
 
 // Float32Schema encodes float32 values.
 func Float32Schema() *Schema[float32] { return newReflectSchema[float32](pulsar.NewFloatSchema(nil)) }
