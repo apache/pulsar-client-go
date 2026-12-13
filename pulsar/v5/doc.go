@@ -247,7 +247,8 @@
 // AutoConsumeSchema is for consumers only: it decodes each message into a *GenericRecord with the
 // schema the message was written with, which the client fetches from the broker the first time it
 // sees a schema version of a topic. Value can block on that first message, and fails with
-// ErrNotSupported for a writer schema that has no generic form. NewProducer refuses it with
+// ErrNotSupported for a writer schema that has no generic form, and for KEY_VALUE and Java's date
+// and time writer types when the service URL is http:// or https://. NewProducer refuses it with
 // ErrInvalidConfiguration.
 //
 //	s, err := pulsarv5.SubscribeStream(ctx, client, pulsarv5.AutoConsumeSchema(),

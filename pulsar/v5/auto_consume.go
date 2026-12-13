@@ -19,7 +19,9 @@ package pulsarv5
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/apache/pulsar-client-go/pulsar"
@@ -47,6 +49,10 @@ import (
 // of Java's date and time types, makes Value fail with ErrNotSupported; one whose definition cannot
 // be parsed gives a plain error. Both outcomes are kept for that topic and version. A schema
 // version that is not 8 bytes, the size of a broker's, fails without a fetch.
+//
+// With an http:// or https:// service URL, a KEY_VALUE writer schema and Java's date and time
+// writer types also fail with ErrNotSupported, which is kept the same way: use a pulsar:// service
+// URL to decode them.
 //
 // A message that has no schema version, as one from a BYTES producer, decodes as a BYTES record of
 // its payload, without a fetch. The record never shares memory with the receive buffer.
@@ -107,6 +113,32 @@ type writerSchemaEntry struct {
 	err  error
 }
 
+// httpUnsupportedSchema turns the error of v4's HTTP lookup service for a writer schema type that
+// it cannot map into a CategoryNotSupported error, and returns any other error unchanged.
+//
+// With an http(s):// service URL, v4 maps the type name of the REST response through a table that
+// lacks KEY_VALUE (it has KEYVALUE, but the broker says KEY_VALUE) and Java's date and time types,
+// and fails with a plain error that has no type or sentinel. That is a v4 limitation, and v4 is
+// not changed here, so the error is recognized by the prefix of its message. The REST API also
+// returns the data of a KEY_VALUE schema as JSON, which would not decode even with the table fixed.
+func httpUnsupportedSchema(err error) error {
+	const prefix = "unsupported schema type ["
+	var v5err *Error
+	if errors.As(err, &v5err) {
+		return err
+	}
+	rest, ok := strings.CutPrefix(err.Error(), prefix)
+	if !ok {
+		return err
+	}
+	typ, _, ok := strings.Cut(rest, "]")
+	if !ok {
+		return err
+	}
+	return newError(CategoryNotSupported, fmt.Sprintf(
+		"the writer schema type %s cannot be fetched over an HTTP service URL; use a pulsar:// service URL", typ), err)
+}
+
 // writerSchemas caches the decoders of the writer schemas that a client has seen.
 type writerSchemas struct {
 	fetch func(topic string, version []byte) (*internal.LookupSchema, error)
@@ -120,8 +152,8 @@ func newWriterSchemas(fetch func(topic string, version []byte) (*internal.Lookup
 }
 
 // decoder returns the decoder for the schema version of topic. One fetch runs per key at a time:
-// concurrent calls wait for it and share its result. A failed fetch is not kept; a decoder that
-// cannot be built is, with its error. A version that is not 8 bytes, the size of a broker schema
+// concurrent calls wait for it and share its result. A failed fetch is not kept, unless the schema type
+// cannot be fetched (ErrNotSupported); a decoder that cannot be built is kept, with its error. A version that is not 8 bytes, the size of a broker schema
 // version, fails without a fetch.
 func (w *writerSchemas) decoder(topic string, version []byte) (genericDecoder, error) {
 	if len(version) != schemaVersionLen {
@@ -159,7 +191,11 @@ func (w *writerSchemas) decoder(topic string, version []byte) (genericDecoder, e
 	lookup, err := w.fetch(topic, version)
 	switch {
 	case err != nil:
+		err = httpUnsupportedSchema(err)
 		e.err = fromV4Error(err)
+		// A schema type that cannot be fetched stays so: keep the error, as for a decoder that
+		// cannot be built, instead of asking the broker again on every call.
+		keep = errors.Is(e.err, ErrNotSupported)
 	case lookup == nil:
 		e.err = newError(CategoryUnknown, "the broker returned no schema", nil)
 	default:

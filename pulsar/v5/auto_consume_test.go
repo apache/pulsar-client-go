@@ -18,6 +18,9 @@
 package pulsarv5
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -395,4 +398,60 @@ func TestClientCloseWaitsForWriterSchemaFetch(t *testing.T) {
 		t.Fatal("Close did not return after the fetch ended")
 	}
 	assert.NoError(t, <-valueDone)
+}
+
+// v4HTTPUnsupported is the error of v4's HTTP lookup service for a type it cannot map.
+func v4HTTPUnsupported(typ string) error {
+	return fmt.Errorf("unsupported schema type [%s] for topic: [ t ], schema version : [ 1 ]", typ)
+}
+
+func TestAutoConsumeHTTPUnsupportedTypeIsCachedAsNotSupported(t *testing.T) {
+	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
+		return nil, v4HTTPUnsupported("KEY_VALUE")
+	}}
+	ws := newWriterSchemas(f.fetch)
+	for range 2 {
+		_, err := ws.decoder("topic://t/n/x", testVersion)
+		require.ErrorIs(t, err, ErrNotSupported)
+		assert.Contains(t, err.Error(), "KEY_VALUE")
+		assert.Contains(t, err.Error(), "pulsar://")
+	}
+	assert.Equal(t, 1, f.count())
+}
+
+func TestAutoConsumeOtherFetchErrorsAreStillRetried(t *testing.T) {
+	f := &fetchRecorder{fn: func(int, string, []byte) (*internal.LookupSchema, error) {
+		return nil, fmt.Errorf("schema not found for topic: [ t ]")
+	}}
+	ws := newWriterSchemas(f.fetch)
+	for range 2 {
+		_, err := ws.decoder("topic://t/n/x", testVersion)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrNotSupported)
+	}
+	assert.Equal(t, 2, f.count())
+}
+
+// TestAutoConsumeHTTPKeyValueAgainstV4 pins the message of v4's HTTP lookup service that
+// httpUnsupportedSchema relies on, with the REST type name of a KEY_VALUE schema.
+func TestAutoConsumeHTTPKeyValueAgainstV4(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":1,"type":"KEY_VALUE","timestamp":0,"data":"{}","properties":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewClient(ClientOptions{URL: srv.URL, Logger: quietLogger()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	m := newMessage(&fakeV4Message{payload: []byte("v"), version: testVersion}, MessageID{}, "persistent://public/default/kv",
+		AutoConsumeSchema(), c.writerSchemas)
+	for range 2 {
+		_, err = m.Value()
+		require.ErrorIs(t, err, ErrNotSupported)
+		assert.Contains(t, err.Error(), "KEY_VALUE")
+	}
+	assert.EqualValues(t, 1, requests.Load())
 }
