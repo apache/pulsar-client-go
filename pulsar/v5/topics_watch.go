@@ -84,6 +84,9 @@ type topicsWatch struct {
 
 	events *sessionEvents[topicsWatchEvent]
 	dialed chan dialResult // capacity 1: the result of the dial in flight
+	// dialing tracks the dial goroutine, which close waits for. The event goroutine calls Add
+	// before it exits, so close calls Wait only after the last Add.
+	dialing sync.WaitGroup
 
 	initOnce sync.Once
 	initDone chan struct{} // closed once start's outcome is known
@@ -188,12 +191,14 @@ func (w *topicsWatch) start(ctx context.Context, timeout time.Duration) ([]strin
 }
 
 // close unregisters the session, sends CommandWatchScalableTopicsClose without waiting for the
-// broker and stops the event goroutine. It is idempotent and returns once the goroutine has
-// exited, so no callback runs after it returns.
+// broker and stops the event goroutine. It is idempotent and returns once the event goroutine
+// and the dial goroutine have exited, so no callback runs and no connection is taken from the
+// pool after it returns.
 func (w *topicsWatch) close() {
 	w.closeOnce.Do(func() { close(w.closing) })
 	if w.running.Load() {
 		<-w.done
+		w.dialing.Wait()
 	}
 }
 
@@ -229,7 +234,9 @@ func (w *topicsWatch) run() {
 // dial takes a connection on its own goroutine, because the pool takes no context: the event
 // goroutine stays free to handle close.
 func (w *topicsWatch) dial() {
+	w.dialing.Add(1)
 	go func() {
+		defer w.dialing.Done()
 		cnx, err := w.connect()
 		w.dialed <- dialResult{cnx: cnx, err: err}
 	}()
