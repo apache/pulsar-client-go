@@ -101,8 +101,13 @@ func (tv *TableViewImpl) partitionUpdateCheck() error {
 		partitions[partition] = true
 	}
 
+	// readersMu is only held for short bookkeeping steps and never while a new reader is being drained,
+	// so that Close() does not have to wait for the backlog of a new partition to be read.
 	tv.readersMu.Lock()
-	defer tv.readersMu.Unlock()
+	if tv.closed {
+		tv.readersMu.Unlock()
+		return nil
+	}
 
 	for partition, cancelReader := range tv.cancelReaders {
 		if _, ok := partitions[partition]; !ok {
@@ -112,34 +117,55 @@ func (tv *TableViewImpl) partitionUpdateCheck() error {
 		}
 	}
 
+	newPartitions := make([]string, 0, len(partitions))
 	for partition := range partitions {
 		if _, ok := tv.cancelReaders[partition]; !ok {
-			reader, err := newReader(tv.client, ReaderOptions{
-				Topic:          partition,
-				StartMessageID: EarliestMessageID(),
-				ReadCompacted:  true,
-				// TODO: Pooling?
-				Schema: tv.options.Schema,
-			})
-			if err != nil {
-				return fmt.Errorf("create new reader failed for %s: %w", partition, err)
-			}
-			for reader.HasNext() {
-				msg, err := reader.Next(context.Background())
-				if err != nil {
-					tv.logger.Errorf("read next message failed for %s: %v", partition, err)
-				}
-				if msg != nil {
-					tv.handleMessage(msg)
-				}
-			}
-			ctx, cancelFunc := context.WithCancel(context.Background())
-			tv.cancelReaders[partition] = cancelReader{
-				reader:     reader,
-				cancelFunc: cancelFunc,
-			}
-			go tv.watchReaderForNewMessages(ctx, reader)
+			newPartitions = append(newPartitions, partition)
 		}
+	}
+	tv.readersMu.Unlock()
+
+	for _, partition := range newPartitions {
+		reader, err := newReader(tv.client, ReaderOptions{
+			Topic:          partition,
+			StartMessageID: EarliestMessageID(),
+			ReadCompacted:  true,
+			// TODO: Pooling?
+			Schema: tv.options.Schema,
+		})
+		if err != nil {
+			return fmt.Errorf("create new reader failed for %s: %w", partition, err)
+		}
+
+		// Register the reader before draining it, so that Close() can cancel the drain and close the reader.
+		ctx, cancelFunc := context.WithCancel(context.Background())
+		tv.readersMu.Lock()
+		if tv.closed {
+			tv.readersMu.Unlock()
+			cancelFunc()
+			reader.Close()
+			return nil
+		}
+		tv.cancelReaders[partition] = cancelReader{
+			reader:     reader,
+			cancelFunc: cancelFunc,
+		}
+		tv.readersMu.Unlock()
+
+		for reader.HasNext() {
+			msg, err := reader.Next(ctx)
+			if ctx.Err() != nil {
+				// Close() cancelled the context and closes the reader.
+				return nil
+			}
+			if err != nil {
+				tv.logger.Errorf("read next message failed for %s: %v", partition, err)
+			}
+			if msg != nil {
+				tv.handleMessage(msg)
+			}
+		}
+		go tv.watchReaderForNewMessages(ctx, reader)
 	}
 
 	return nil

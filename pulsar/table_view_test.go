@@ -20,7 +20,10 @@ package pulsar
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1021,4 +1024,157 @@ func TestHandleMessageSkipsOnDecodeError(t *testing.T) {
 		"a subsequent successful message must update tv.data normally")
 	assert.Equal(t, 1, listenerCalls,
 		"listener must be called exactly once, only for the successful message")
+}
+
+// TestTableViewCloseDoesNotBlockOnPartitionUpdateCheck verifies that Close() does not wait for the partition update
+// check to drain the backlog of a newly found partition.
+func TestTableViewCloseDoesNotBlockOnPartitionUpdateCheck(t *testing.T) {
+	const (
+		initialPartitions = 3
+		totalPartitions   = 10
+		// All of the backlog goes to one of the new partitions. It has to be large enough that draining it takes
+		// clearly longer than closeBudget.
+		hotPartition  = initialPartitions
+		backlogCount  = 2_000_000
+		backlogCap    = 50_000
+		topUpInFlight = 10_000
+		// It has to be longer than the time needed to build the backlog, otherwise the periodic check would
+		// register the new partitions before the backlog is complete.
+		updateInterval = 30 * time.Second
+		closeBudget    = 3 * time.Second
+	)
+
+	client, err := NewClient(ClientOptions{URL: lookupURL})
+	require.NoError(t, err)
+	defer client.Close()
+
+	topic := newTopicName()
+	partitionsURL := adminURL + "/admin/v2/persistent/public/default/" + topic + "/partitions"
+	makeHTTPCall(t, http.MethodPut, partitionsURL, strconv.Itoa(initialPartitions))
+	t.Cleanup(func() {
+		req, err := http.NewRequest(http.MethodDelete, partitionsURL+"?force=true", nil)
+		if err != nil {
+			return
+		}
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			_ = res.Body.Close()
+		}
+	})
+
+	schema := NewStringSchema(nil)
+	valuePtr := ""
+	tv, err := client.CreateTableView(TableViewOptions{
+		Topic:                        topic,
+		Schema:                       schema,
+		SchemaValueType:              reflect.TypeOf(&valuePtr),
+		AutoUpdatePartitionsInterval: updateInterval,
+	})
+	require.NoError(t, err)
+	// tv.Close() is the subject of the test, so it is not deferred.
+
+	// The periodic check runs once right after the creation. Let it finish before the topic grows, otherwise it
+	// would find the new partitions while they are still empty.
+	time.Sleep(2 * time.Second)
+
+	// The new partitions have no reader until the next periodic check.
+	makeHTTPCall(t, http.MethodPost, partitionsURL, strconv.Itoa(totalPartitions))
+	require.Eventually(t, func() bool {
+		partitions, err := client.TopicPartitions(topic)
+		return err == nil && len(partitions) == totalPartitions
+	}, 10*time.Second, 100*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+
+	// Route every message to the partition encoded in its key ("p<idx>-<seq>").
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic:                           topic,
+		Schema:                          schema,
+		SendTimeout:                     10 * time.Second,
+		BatchingMaxMessages:             5_000,
+		BatchingMaxPublishDelay:         5 * time.Millisecond,
+		PartitionsAutoDiscoveryInterval: 100 * time.Millisecond,
+		MessageRouter: func(msg *ProducerMessage, metadata TopicMetadata) int {
+			idx, err := strconv.Atoi(strings.SplitN(strings.TrimPrefix(msg.Key, "p"), "-", 2)[0])
+			if err != nil {
+				return 0
+			}
+			return idx % int(metadata.NumPartitions())
+		},
+	})
+	require.NoError(t, err)
+	defer producer.Close()
+
+	// Build the backlog on the hot partition. The keys are unique, so nothing is compacted away.
+	var inFlight, sendErrors atomic.Int64
+	buildDeadline := time.Now().Add(updateInterval - 5*time.Second)
+	for i := 0; i < backlogCount; i++ {
+		inFlight.Add(1)
+		producer.SendAsync(context.Background(), &ProducerMessage{
+			Key:   fmt.Sprintf("p%d-%d", hotPartition, i),
+			Value: "value",
+		}, func(_ MessageID, _ *ProducerMessage, err error) {
+			inFlight.Add(-1)
+			if err != nil {
+				sendErrors.Add(1)
+			}
+		})
+		if inFlight.Load() >= backlogCap {
+			time.Sleep(time.Millisecond)
+		}
+		require.True(t, time.Now().Before(buildDeadline), "building the backlog took too long")
+	}
+	require.Eventually(t, func() bool { return inFlight.Load() == 0 }, 60*time.Second, 100*time.Millisecond)
+	require.Zero(t, sendErrors.Load(), "sending the backlog failed")
+	require.Zero(t, tv.Size(), "the partition update check must not have read the backlog yet")
+
+	// Keep writing to the hot partition so the drain cannot run dry while Close() is pending.
+	var stopTopUp atomic.Bool
+	var topUpPending atomic.Int64
+	topUpDone := make(chan struct{})
+	go func() {
+		defer close(topUpDone)
+		for i := 0; !stopTopUp.Load(); i++ {
+			if topUpPending.Load() >= topUpInFlight {
+				time.Sleep(500 * time.Microsecond)
+				continue
+			}
+			topUpPending.Add(1)
+			producer.SendAsync(context.Background(), &ProducerMessage{
+				Key:   fmt.Sprintf("p%d-top-%d", hotPartition, i),
+				Value: "value",
+			}, func(_ MessageID, _ *ProducerMessage, _ error) {
+				topUpPending.Add(-1)
+			})
+		}
+	}()
+
+	closed := make(chan struct{})
+	closeCalled := false
+	defer func() {
+		stopTopUp.Store(true)
+		<-topUpDone
+		if !closeCalled {
+			return
+		}
+		select {
+		case <-closed:
+		case <-time.After(60 * time.Second):
+			t.Log("Close() did not return within 60s after the top-up producer stopped")
+		}
+	}()
+
+	// The next periodic check finds the new partitions and starts draining the hot one.
+	require.Eventually(t, func() bool { return tv.Size() > 0 }, updateInterval+30*time.Second, 10*time.Millisecond,
+		"the partition update check did not start reading the new partitions")
+
+	closeCalled = true
+	go func() {
+		tv.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(closeBudget):
+		t.Fatalf("tv.Close() did not return within %v while the partition update check was draining a new partition",
+			closeBudget)
+	}
 }
