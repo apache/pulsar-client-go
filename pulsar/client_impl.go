@@ -281,6 +281,11 @@ func (c *client) TopicPartitions(topic string) ([]string, error) {
 func (c *client) Close() {
 	c.closeOnce.Do(func() {
 		c.handlers.Close()
+		// Close the transaction handlers before the connection pool, so that they are already
+		// marked as closed when their connection is closed and do not try to reconnect.
+		if c.tcClient != nil {
+			c.tcClient.close()
+		}
 		c.cnxPool.Close()
 		c.lookupService.Close()
 	})
