@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
@@ -201,6 +202,82 @@ func TestBatchMessageReservesMemoryPerMessage(t *testing.T) {
 		memLimit.ReleaseMemory(int64(m.size()))
 	}
 	assert.Zero(t, memLimit.CurrentUsage())
+}
+
+// TestDispatcherReconnectReleasesDroppedBatchMemory verifies that, with the auto-scaled receiver
+// queue, when the consumer reconnects while the dispatcher holds a batch that was not dispatched
+// yet, the memory reserved for the dropped batch is released and incomingMessages is decremented.
+// On the connectedCh (reconnect) event the dispatcher drops its local batch without releasing the
+// reservations of its messages.
+// This is the regression test for the reconnect part of
+// https://github.com/apache/pulsar-client-go/issues/1635
+func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc := &partitionConsumer{
+		client:                     &client{memLimit: memLimit},
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		messageCh:                  make(chan ConsumerMessage), // nobody reads it, so the dispatcher keeps its batch locally
+		closeCh:                    make(chan struct{}),
+		connectedCh:                make(chan uint64, 1),
+		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		compressionProviders:       sync.Map{},
+		options:                    &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000},
+		metrics:                    newTestMetrics(),
+		decryptor:                  crypto.NewNoopDecryptor(),
+		log:                        log.DefaultNopLogger(),
+		dlq:                        &dlqRouter{},
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	// The consumer is paused, so on reconnect the dispatcher only re-adds the initial permits
+	// instead of sending a flow command; the re-added permits signal that the reconnect branch
+	// has run.
+	pc.paused.Store(true)
+	pc.currentQueueSize.Store(1000)
+
+	// Deliver a batch of 10 messages: each message is charged to the memory limit and counted
+	// in incomingMessages.
+	if err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)); err != nil {
+		t.Fatal(err)
+	}
+	assert.Greater(t, memLimit.CurrentUsage(), int64(0))
+	assert.Equal(t, int32(10), pc.incomingMessages.Load())
+
+	dispatcherDone := make(chan struct{})
+	go func() {
+		defer close(dispatcherDone)
+		pc.dispatcher()
+	}()
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it took the batch
+	// into its local batch.
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	// Simulate a reconnect while the batch is held locally.
+	pc.connectedCh <- pc.connectGen.Load()
+	require.Eventually(t, func() bool { return pc.availablePermits.get() == 1000 },
+		time.Second, time.Millisecond)
+
+	// Barrier: the dispatcher handles this event only after the reconnect branch completed, so
+	// whatever the branch drops has been dropped by now.
+	pc.dispatcherSeekingControlCh <- struct{}{}
+	require.Eventually(t, func() bool { return pc.isSeeking.Load() },
+		time.Second, time.Millisecond)
+
+	close(pc.closeCh)
+	<-dispatcherDone
+
+	// The messages of the dropped batch were never handed to the application, so their
+	// reservations must be released.
+	assert.Zero(t, memLimit.CurrentUsage(),
+		"memory reserved for the batch dropped on reconnect is not released")
+	assert.Zero(t, pc.incomingMessages.Load(),
+		"incomingMessages is not decremented for the batch dropped on reconnect")
 }
 
 // TestCloseReleasesMemoryOfBufferedMessages verifies that, with the auto-scaled receiver queue,
@@ -1918,4 +1995,86 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
+}
+
+// TestGetLastMessageIDReturnsErrorWhenEventsLoopExited verifies that
+// getLastMessageIDAndMarkDeletePosition - the function Reader.HasNext, Reader.GetLastMessageID
+// and Consumer.GetLastMessageID all funnel into - returns an error instead of blocking forever
+// when it races with the partition consumer's events loop exiting. The events loop exits when
+// the consumer closes itself (closeCh closed), and the state check at the top of the function
+// has already passed, so the request is sent to the buffered eventsCh and then waits on a
+// doneCh that nobody will ever complete.
+// Regression test for https://github.com/apache/pulsar-client-go/issues/1652
+func TestGetLastMessageIDReturnsErrorWhenEventsLoopExited(t *testing.T) {
+	pc := partitionConsumer{
+		eventsCh:          make(chan interface{}, 10), // same buffer size as in newPartitionConsumer
+		closeCh:           make(chan struct{}),
+		connectClosedCh:   make(chan *connectionClosed),
+		options:           &partitionConsumerOpts{},
+		metrics:           newTestMetrics(),
+		log:               log.DefaultNopLogger(),
+		client:            &client{operationTimeout: 30 * time.Second},
+		backoffPolicyFunc: backoff.NewDefaultBackoff,
+	}
+
+	// Run the real events loop and let it exit, as happens when the consumer closes
+	// itself: after that nobody reads eventsCh anymore.
+	loopExited := make(chan struct{})
+	go func() {
+		defer close(loopExited)
+		pc.runEventsLoop()
+	}()
+	close(pc.closeCh)
+	<-loopExited
+
+	// The state check at the top of getLastMessageIDAndMarkDeletePosition passes because
+	// the state is still consumerReady: the state only turns to closing inside
+	// internalClose, which runs on the events loop that has now exited.
+	pc.setConsumerState(consumerReady)
+
+	// The call must return with an error ("closing or closed consumer") instead of
+	// blocking forever on a request that nobody will complete.
+	done := make(chan error, 1)
+	go func() {
+		_, err := pc.getLastMessageIDAndMarkDeletePosition()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		// it must fail right away, not be retried until the operation timeout
+		assert.ErrorContains(t, err, "closing or closed consumer")
+	case <-time.After(5 * time.Second):
+		t.Fatal("getLastMessageIDAndMarkDeletePosition blocked forever after the events loop " +
+			"exited; HasNext and GetLastMessageID hang the same way")
+	}
+}
+
+// TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest verifies that a request the
+// events loop completed is not reported as closed when closeCh is closed right after it. The
+// caller's wait races with the two closes, so a single run may miss a regression: repeat it.
+func TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		pc := partitionConsumer{
+			eventsCh:          make(chan interface{}),
+			closeCh:           make(chan struct{}),
+			options:           &partitionConsumerOpts{},
+			log:               log.DefaultNopLogger(),
+			client:            &client{operationTimeout: 30 * time.Second},
+			backoffPolicyFunc: backoff.NewDefaultBackoff,
+		}
+		pc.setConsumerState(consumerReady)
+
+		go func() {
+			req := (<-pc.eventsCh).(*getLastMsgIDRequest)
+			req.msgID = &trackingMessageID{messageID: &messageID{ledgerID: 1, entryID: 2}}
+			close(req.doneCh)
+			close(pc.closeCh)
+		}()
+
+		res, err := pc.getLastMessageIDAndMarkDeletePosition()
+		if !assert.NoError(t, err, "iteration %d", i) || !assert.NotNil(t, res, "iteration %d", i) {
+			return
+		}
+		assert.Equal(t, int64(2), res.msgID.entryID)
+	}
 }
