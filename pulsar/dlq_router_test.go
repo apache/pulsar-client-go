@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
@@ -82,13 +83,20 @@ func buildMessageFrame(t *testing.T, meta *pb.MessageMetadata, payload []byte) [
 // receiveFrame passes a wire frame to a partition consumer and returns the decoded messages.
 func receiveFrame(t *testing.T, frame []byte) []*message {
 	t.Helper()
+	return receiveFrameWith(t, frame, &partitionConsumerOpts{}, crypto.NewNoopDecryptor())
+}
+
+// receiveFrameWith is receiveFrame with the options and the decryptor of the partition consumer given.
+func receiveFrameWith(t *testing.T, frame []byte, options *partitionConsumerOpts,
+	decryptor crypto.Decryptor) []*message {
+	t.Helper()
 	pc := partitionConsumer{
 		queueCh:              make(chan []*message, 1),
 		eventsCh:             make(chan interface{}, 1),
 		compressionProviders: sync.Map{},
-		options:              &partitionConsumerOpts{},
+		options:              options,
 		metrics:              newTestMetrics(),
-		decryptor:            crypto.NewNoopDecryptor(),
+		decryptor:            decryptor,
 		log:                  log.DefaultNopLogger(),
 	}
 	pc._setConn(dummyConnection{})
@@ -163,6 +171,28 @@ func TestDlqForwardKeepsBase64EncodedKeyFlag(t *testing.T) {
 	assert.True(t, mm.GetPartitionKeyB64Encoded(),
 		"the forwarded DLQ message must keep partition_key_b64_encoded, but the flag was dropped")
 	assert.Equal(t, "AQID", mm.GetPartitionKey())
+}
+
+// A message that cannot be decrypted and is consumed as it is (ConsumerCryptoFailureActionConsume)
+// keeps the partition_key_b64_encoded flag too.
+func TestUndecryptedMessageKeepsBase64EncodedKeyFlag(t *testing.T) {
+	meta := &pb.MessageMetadata{
+		ProducerName:           proto.String("test-producer"),
+		SequenceId:             proto.Uint64(1),
+		PublishTime:            proto.Uint64(uint64(time.Now().UnixMilli())),
+		PartitionKey:           proto.String("AQID"),
+		PartitionKeyB64Encoded: proto.Bool(true),
+	}
+	options := &partitionConsumerOpts{
+		decryption: &MessageDecryptionInfo{
+			ConsumerCryptoFailureAction: pulsarcrypto.ConsumerCryptoFailureActionConsume,
+		},
+	}
+
+	received := receiveFrameWith(t, buildMessageFrame(t, meta, []byte("hello")), options, &failingDecryptor{})
+	require.Len(t, received, 1)
+	assert.Equal(t, "AQID", received[0].Key())
+	assert.True(t, received[0].keyBase64Encoded)
 }
 
 // A message of a batch keeps the partition_key_b64_encoded flag of its single message metadata.
