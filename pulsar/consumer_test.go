@@ -7226,6 +7226,130 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	assert.Error(t, c.AckIDCumulative(LatestMessageID()))
 }
 
+// ConsumerMessage carries the Consumer that delivered the message, and an
+// application channel may be shared across multiple consumers (see
+// examples/consumer-listener). Seeking one consumer must not silently discard
+// messages that another consumer sharing the channel has already buffered.
+func TestConsumerSeekKeepsMessagesOfOtherConsumersSharingChannel(t *testing.T) {
+	// The application channel shared by the two consumers below.
+	messageCh := make(chan ConsumerMessage, 10)
+
+	// Consumer A with a single partition consumer, built the same way as
+	// TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer.
+	eventsCh := make(chan interface{}, 1)
+	pcA := &partitionConsumer{
+		topic:                      "persistent://public/default/test-topic",
+		eventsCh:                   eventsCh,
+		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		log:                        plog.DefaultNopLogger(),
+	}
+	pcA.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+
+	a := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: messageCh,
+	}
+	pcA.parentConsumer = a
+	a.consumers.Store([]*partitionConsumer{pcA})
+
+	// Consumer B shares the same channel. The stub records messages that are
+	// negatively acknowledged on B's behalf.
+	b := &sharedChannelStubConsumer{}
+
+	// Three messages from B and one from A are buffered in the shared channel.
+	for i := 0; i < 3; i++ {
+		messageCh <- ConsumerMessage{Consumer: b, Message: &message{payLoad: []byte(fmt.Sprintf("b-%d", i))}}
+	}
+	messageCh <- ConsumerMessage{Consumer: a, Message: &message{payLoad: []byte("a-0")}}
+
+	// A.Seek must reach the partition consumer and complete.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- a.Seek(EarliestMessageID())
+	}()
+
+	select {
+	case event := <-eventsCh:
+		req, ok := event.(*seekRequest)
+		require.True(t, ok, "expected a seek request, got %T", event)
+		close(req.doneCh)
+	case err := <-errCh:
+		t.Fatalf("Seek did not reach the partition consumer: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for the seek request")
+	}
+	require.NoError(t, <-errCh)
+
+	// Drain what is left in the shared channel.
+	remaining := make(map[string]ConsumerMessage)
+	for len(messageCh) > 0 {
+		cm := <-messageCh
+		remaining[string(cm.Message.Payload())] = cm
+	}
+
+	// Every message of B must be accounted for: it is either still buffered in
+	// the shared channel or negatively acknowledged on B. It must not be
+	// silently dropped.
+	nacked := b.nackedPayloads()
+	for i := 0; i < 3; i++ {
+		payload := fmt.Sprintf("b-%d", i)
+		if _, kept := remaining[payload]; kept {
+			continue
+		}
+		assert.Containsf(t, nacked, payload,
+			"message %q buffered by consumer B was dropped by consumer A's Seek: "+
+				"it is neither buffered in the shared channel nor negatively acknowledged", payload)
+	}
+
+	// A's own buffered message is what the seek is expected to discard.
+	_, aOwnKept := remaining["a-0"]
+	assert.False(t, aOwnKept, "Seek must discard the seeking consumer's own buffered messages")
+}
+
+func TestDrainMessageChClosedChannel(t *testing.T) {
+	owner := &sharedChannelStubConsumer{}
+	other := &sharedChannelStubConsumer{}
+	ch := make(chan ConsumerMessage, 4)
+	ch <- ConsumerMessage{Consumer: owner, Message: &message{payLoad: []byte("own")}}
+	ch <- ConsumerMessage{Consumer: other, Message: &message{payLoad: []byte("other")}}
+	close(ch)
+
+	// A receive on a closed channel is always ready: drainMessageCh must still return.
+	done := make(chan struct{})
+	go func() {
+		drainMessageCh(ch, owner)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("drainMessageCh did not return on a closed channel")
+	}
+	assert.Empty(t, owner.nackedPayloads())
+	assert.Equal(t, []string{"other"}, other.nackedPayloads())
+}
+
+// sharedChannelStubConsumer is a Consumer that records the payloads of the
+// messages it negatively acknowledges. The other interface methods are not
+// exercised by the seek tests.
+type sharedChannelStubConsumer struct {
+	Consumer
+	mu    sync.Mutex
+	nacks []string
+}
+
+func (s *sharedChannelStubConsumer) Nack(msg Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nacks = append(s.nacks, string(msg.Payload()))
+}
+
+func (s *sharedChannelStubConsumer) nackedPayloads() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.nacks...)
+}
+
 func TestConsumerNonPersistentTopicReceiveAfterAck(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,

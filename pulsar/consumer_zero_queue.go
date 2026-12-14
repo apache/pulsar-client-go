@@ -294,10 +294,7 @@ func (z *zeroQueueConsumer) Seek(msgID MessageID) error {
 		return err
 	}
 
-	// clear messageCh
-	for len(z.messageCh) > 0 {
-		<-z.messageCh
-	}
+	drainMessageCh(z.messageCh, z)
 
 	return nil
 }
@@ -312,10 +309,7 @@ func (z *zeroQueueConsumer) SeekByTime(time time.Time) error {
 		errs = errors.Wrap(newError(SeekFailed, err.Error()), msg)
 	}
 
-	// clear messageCh
-	for len(z.messageCh) > 0 {
-		<-z.messageCh
-	}
+	drainMessageCh(z.messageCh, z)
 
 	return errs
 }
