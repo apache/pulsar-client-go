@@ -7459,6 +7459,42 @@ func TestSeekByTimePartialFailureKeepsMessagesOfFailedPartition(t *testing.T) {
 	assert.Equal(t, []string{"p1-1", "p1-2"}, got)
 }
 
+// nackRecordingConsumer is a Consumer stub that only records the messages passed to Nack.
+type nackRecordingConsumer struct {
+	Consumer
+	nacked []string
+}
+
+func (n *nackRecordingConsumer) Nack(msg Message) {
+	n.nacked = append(n.nacked, string(msg.Payload()))
+}
+
+// TestRestoreMessageChNacksMessagesThatNoLongerFit verifies that when the shared channel was refilled
+// by another consumer while the seek was in flight, the messages that do not fit back are negatively
+// acknowledged instead of being dropped or blocking the caller.
+func TestRestoreMessageChNacksMessagesThatNoLongerFit(t *testing.T) {
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 2),
+	}
+	c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte("pre-existing")}}
+
+	owner := &nackRecordingConsumer{}
+	msgs := make([]ConsumerMessage, 0, 3)
+	for _, payload := range []string{"a", "b", "c"} {
+		msgs = append(msgs, ConsumerMessage{Consumer: owner, Message: &message{payLoad: []byte(payload)}})
+	}
+
+	c.restoreMessageCh(msgs)
+
+	var got []string
+	for len(c.messageCh) > 0 {
+		got = append(got, string((<-c.messageCh).Payload()))
+	}
+	assert.Equal(t, []string{"pre-existing", "a"}, got)
+	assert.Equal(t, []string{"b", "c"}, owner.nacked)
+}
+
 func TestConsumerNonPersistentTopicReceiveAfterAck(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,
