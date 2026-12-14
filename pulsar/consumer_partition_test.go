@@ -905,6 +905,7 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 	pc := newGrabConnTestConsumer(cnx, rpc)
 	pc.eventsCh = make(chan interface{}, 10)
 	pc.closeCh = make(chan struct{})
+	pc.eventsLoopDone = make(chan struct{})
 	pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
 	pc.ackGroupingTracker = newAckGroupingTracker(nil,
 		func(id MessageID) { pc.sendIndividualAck(id) },
@@ -938,6 +939,61 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 
 	// Close after Unsubscribe is a no-op and must not block on the exited events loop.
 	pc.Close()
+}
+
+// TestUnsubscribeWaitsForCloseToReleaseBufferedMessages verifies that unsubscribe does not return before the
+// events loop has finished closing the consumer. internalClose closes closeCh first, so that receivers blocked on
+// queueMu can finish, and only then releases the buffered messages: the caller must wait for that release.
+func TestUnsubscribeWaitsForCloseToReleaseBufferedMessages(t *testing.T) {
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{cnx: cnx}
+	pc := newGrabConnTestConsumer(cnx, rpc)
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc.client.memLimit = memLimit
+	pc.options.autoReceiverQueueSize = true
+	pc.queueCh = make(chan []*message, 1)
+	pc.eventsCh = make(chan interface{}, 10)
+	pc.closeCh = make(chan struct{})
+	pc.eventsLoopDone = make(chan struct{})
+	pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+	pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+	pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+	pc.setConsumerState(consumerReady)
+
+	// a batch that was received but never handed to the application
+	buffered := []*message{{payLoad: []byte("hello")}}
+	memLimit.ForceReserveMemory(int64(buffered[0].size()))
+	pc.incomingMessages.Add(1)
+	pc.queueCh <- buffered
+
+	go pc.runEventsLoop()
+
+	// hold queueMu so that the release of the buffered messages cannot finish
+	pc.queueMu.Lock()
+	unsubscribed := make(chan error, 1)
+	go func() { unsubscribed <- pc.unsubscribe(false) }()
+
+	select {
+	case <-pc.closeCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closeCh was not closed by the events loop")
+	}
+	select {
+	case err := <-unsubscribed:
+		t.Fatalf("unsubscribe returned (%v) before the buffered messages were released", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	pc.queueMu.Unlock()
+	select {
+	case err := <-unsubscribed:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("unsubscribe did not return after the buffered messages were released")
+	}
+	assert.Zero(t, pc.incomingMessages.Load())
+	assert.Zero(t, memLimit.CurrentUsage())
+	assert.Empty(t, pc.queueCh)
 }
 
 // TestRequestsFailFastWhenEventsLoopHasExited verifies that requests sent to
@@ -976,6 +1032,7 @@ func TestRequestsFailFastWhenEventsLoopHasExited(t *testing.T) {
 			pc := newGrabConnTestConsumer(cnx, rpc)
 			pc.eventsCh = make(chan interface{}, 10)
 			pc.closeCh = make(chan struct{})
+			pc.eventsLoopDone = make(chan struct{})
 			pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
 			pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
 			pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
@@ -1019,6 +1076,7 @@ func TestRequestsFailFastWhenEventsLoopHasExited(t *testing.T) {
 		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
 		pc.eventsCh = make(chan interface{}, 10)
 		pc.closeCh = make(chan struct{})
+		pc.eventsLoopDone = make(chan struct{})
 		pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
 		pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
 		pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
@@ -1040,6 +1098,7 @@ func TestRequestsFailFastWhenEventsLoopHasExited(t *testing.T) {
 		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
 		pc.eventsCh = make(chan interface{}, 1)
 		pc.closeCh = make(chan struct{})
+		pc.eventsLoopDone = make(chan struct{})
 		pc.options.interceptors = defaultConsumerInterceptors
 		pc.setConsumerState(consumerReady)
 		pc.eventsCh <- &redeliveryRequest{} // the buffer is full and nobody reads it
@@ -1787,6 +1846,7 @@ func newPermitRegressionConsumer(rpc internal.RPCClient) *partitionConsumer {
 		connectedCh:        make(chan uint64, 1),
 		connectClosedCh:    make(chan *connectionClosed, 1),
 		closeCh:            make(chan struct{}),
+		eventsLoopDone:     make(chan struct{}),
 		flowWakeCh:         make(chan struct{}, 1),
 	}
 	pc.availablePermits = &availablePermits{pc: pc}

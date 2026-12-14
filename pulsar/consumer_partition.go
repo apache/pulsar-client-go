@@ -272,6 +272,9 @@ type partitionConsumer struct {
 	connectedCh     chan uint64
 	connectClosedCh chan *connectionClosed
 	closeCh         chan struct{}
+	// eventsLoopDone is closed when runEventsLoop returns, after internalClose has finished.
+	// closeCh is closed earlier, so that blocked senders and receivers can proceed while internalClose drains.
+	eventsLoopDone chan struct{}
 	// queueMu orders the admission of batches to queueCh against the final drain of the
 	// queue on close. queueClosed is set, under the write lock, by that drain.
 	queueMu      sync.RWMutex
@@ -551,6 +554,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		messageCh:                  messageCh,
 		connectClosedCh:            make(chan *connectionClosed, 1),
 		closeCh:                    make(chan struct{}),
+		eventsLoopDone:             make(chan struct{}),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
 		compressionProviders:       sync.Map{},
 		dlq:                        dlq,
@@ -1256,8 +1260,11 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.chunkedMsgCtxMap.Close()
 
 	req := &closeRequest{doneCh: make(chan struct{}), unsubscribed: unsubscribed}
-	// the error only says that the events loop has already exited, so there is nothing left to wait for
-	_ = pc.sendAndWait(req, req.doneCh)
+	// A send error only says that the events loop is exiting. Either way, wait for the loop itself rather than
+	// for closeCh or req.doneCh: closeCh is closed before internalClose finishes draining the local queue,
+	// and req.doneCh is never closed when the loop exited without handling the request.
+	_ = pc.sendEvent(req)
+	<-pc.eventsLoopDone
 }
 
 // sendEvent hands req to the events loop. It fails when the events loop has exited (closeCh is closed),
@@ -2460,6 +2467,7 @@ type seekByTimeRequest struct {
 }
 
 func (pc *partitionConsumer) runEventsLoop() {
+	defer close(pc.eventsLoopDone)
 	defer func() {
 		pc.log.Debug("exiting events loop")
 	}()
