@@ -73,6 +73,9 @@ type dagWatch struct {
 	cnx internal.Connection
 
 	dialed chan dialResult // capacity 1: the result of the dial in flight
+	// dialing tracks the dial goroutine, which close waits for. The event goroutine calls Add
+	// before it exits, so close calls Wait only after the last Add.
+	dialing sync.WaitGroup
 
 	initOnce sync.Once
 	initDone chan struct{} // closed once start's outcome is known
@@ -178,12 +181,14 @@ func (w *dagWatch) resolvedTopic() string {
 
 // close stops the event goroutine, unregisters the session and sends
 // CommandScalableTopicClose without waiting for the broker. It is idempotent. It returns once
-// the event goroutine has exited, so onLayout is not called after close returns; close must
-// therefore not be called from onLayout, nor while holding a lock that onLayout takes.
+// the event goroutine and the dial goroutine have exited, so onLayout is not called and no
+// connection is taken from the pool after close returns; close must therefore not be called
+// from onLayout, nor while holding a lock that onLayout takes.
 func (w *dagWatch) close() {
 	w.closeOnce.Do(func() { close(w.closing) })
 	if w.running.Load() {
 		<-w.done
+		w.dialing.Wait()
 	}
 }
 
@@ -219,7 +224,9 @@ func (w *dagWatch) run() {
 // dial looks up the topic and takes a pooled connection on its own goroutine, because
 // neither call takes a context: the event goroutine stays free to handle close.
 func (w *dagWatch) dial() {
+	w.dialing.Add(1)
 	go func() {
+		defer w.dialing.Done()
 		r, err := w.deps.lookup.Lookup(w.topic)
 		if err != nil {
 			w.dialed <- dialResult{err: err}

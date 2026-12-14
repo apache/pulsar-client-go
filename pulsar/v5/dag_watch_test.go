@@ -657,3 +657,85 @@ func TestDagWatchCloseSendsClose(t *testing.T) {
 	w.close()
 	assert.Len(t, c.closes(), 1, "close is idempotent")
 }
+
+// holdPool is a fakePool whose GetConnection waits until it is released. It closes held when
+// the first call waits and took when a call has taken its connection, and counts in late the
+// calls that take one after closed was set.
+type holdPool struct {
+	*fakePool
+	held, release, took             chan struct{}
+	heldOnce, releaseOnce, tookOnce sync.Once
+	closed                          atomic.Bool
+	late                            atomic.Int32
+}
+
+func newHoldPool(p *fakePool) *holdPool {
+	return &holdPool{fakePool: p, held: make(chan struct{}), release: make(chan struct{}), took: make(chan struct{})}
+}
+
+func (p *holdPool) GetConnection(logical, physical *url.URL, n int32) (internal.Connection, error) {
+	p.heldOnce.Do(func() { close(p.held) })
+	<-p.release
+	if p.closed.Load() {
+		p.late.Add(1)
+	}
+	defer p.tookOnce.Do(func() { close(p.took) })
+	return p.fakePool.GetConnection(logical, physical, n)
+}
+
+func (p *holdPool) unblock() { p.releaseOnce.Do(func() { close(p.release) }) }
+
+// assertNoConnectionAfterClose waits until a dial is held in pool, runs closeFn while it is held,
+// then releases it and checks that the dial did not take its connection after closeFn returned.
+func assertNoConnectionAfterClose(t *testing.T, pool *holdPool, closeFn func()) {
+	t.Helper()
+	defer pool.unblock()
+	select {
+	case <-pool.held:
+	case <-time.After(dagWatchWait):
+		require.FailNow(t, "the dial did not reach the pool")
+	}
+	closed := make(chan struct{})
+	go func() {
+		closeFn()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		// close returned while the dial is held: the dial takes its connection after close.
+		pool.closed.Store(true)
+	case <-time.After(100 * time.Millisecond):
+		// close waits for the held dial.
+	}
+	pool.unblock()
+	select {
+	case <-pool.took:
+	case <-time.After(dagWatchWait):
+		require.FailNow(t, "the released dial did not take a connection")
+	}
+	select {
+	case <-closed:
+	case <-time.After(dagWatchWait):
+		require.FailNow(t, "close did not return")
+	}
+	assert.Zero(t, pool.late.Load(), "a connection was taken after close returned")
+}
+
+func TestDagWatchCloseWaitsForDial(t *testing.T) {
+	f := newDagWatchFakes(true)
+	pool := newHoldPool(f.pool)
+	w := newDagWatch(dagWatchDeps{
+		lookup: f.lookup,
+		pool:   pool,
+		rpc:    &fakeRPC{},
+		logger: log.DefaultNopLogger(),
+	}, dagWatchTestTopic, true, nil)
+	t.Cleanup(w.close)
+	res := startAsync(w)
+
+	assertNoConnectionAfterClose(t, pool, w.close)
+
+	// The watch is closed once close has returned: start reports the closed watch.
+	r := awaitStart(t, res)
+	assert.ErrorIs(t, r.err, ErrAlreadyClosed, "got %v", r.err)
+}

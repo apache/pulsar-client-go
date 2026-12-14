@@ -450,6 +450,28 @@ func TestTopicsWatchCloseSendsClose(t *testing.T) {
 	assert.Len(t, tcCommands(c2, pb.BaseCommand_WATCH_SCALABLE_TOPICS_CLOSE), 1, "close is idempotent")
 }
 
+func TestTopicsWatchCloseWaitsForDial(t *testing.T) {
+	pool := newHoldPool(&fakePool{scalable: true})
+	w := newTopicsWatch(topicsWatchDeps{
+		pool:        pool,
+		rpc:         &fakeRPC{},
+		serviceHost: func() (*url.URL, error) { return topicsWatchServiceURL, nil },
+		logger:      log.DefaultNopLogger(),
+	}, "public/default", nil, func([]string) {})
+	t.Cleanup(w.close)
+	res := make(chan topicsStartResult, 1)
+	go func() {
+		topics, err := w.start(context.Background(), dagWatchWait)
+		res <- topicsStartResult{topics: topics, err: err}
+	}()
+
+	assertNoConnectionAfterClose(t, pool, w.close)
+
+	// The watch is closed once close has returned: start reports the closed watch.
+	r := awaitTopicsStart(t, res, dagWatchWait)
+	assert.ErrorIs(t, r.err, ErrAlreadyClosed, "got %v", r.err)
+}
+
 func TestTopicsWatchDepsFrom(t *testing.T) {
 	c, err := NewClient(ClientOptions{URL: "pulsar://localhost:6650"})
 	require.NoError(t, err)
