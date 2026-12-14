@@ -790,12 +790,14 @@ func (c *consumer) Seek(msgID MessageID) error {
 		}
 	}
 	consumer.pauseDispatchMessage()
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drained := c.drainMessageCh()
 
-	return consumer.Seek(msgID)
+	err := consumer.Seek(msgID)
+	if err != nil {
+		// The cursor was not moved, so the queued messages are still valid.
+		c.restoreMessageCh(drained)
+	}
+	return err
 }
 
 func (c *consumer) SeekByTime(time time.Time) error {
@@ -805,20 +807,66 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drained := c.drainMessageCh()
 
 	// run SeekByTime on every partition of topic
+	var failed []*partitionConsumer
 	for _, cons := range consumers {
 		if err := cons.SeekByTime(time); err != nil {
+			failed = append(failed, cons)
 			msg := fmt.Sprintf("unable to SeekByTime for topic=%s subscription=%s", c.topic, c.Subscription())
 			errs = pkgerrors.Wrap(newError(SeekFailed, err.Error()), msg)
 		}
 	}
 
+	if len(failed) > 0 {
+		// The cursor of a partition whose seek failed was not moved, so its queued messages are still valid.
+		// The messages of the partitions that were sought belong to the old position and stay discarded.
+		c.restoreMessageCh(queuedMessagesOf(drained, failed, len(consumers)))
+	}
+
 	return errs
+}
+
+// drainMessageCh removes the messages that were already handed to the application channel and returns them.
+func (c *consumer) drainMessageCh() []ConsumerMessage {
+	var drained []ConsumerMessage
+	for len(c.messageCh) > 0 {
+		drained = append(drained, <-c.messageCh)
+	}
+	return drained
+}
+
+// restoreMessageCh puts the messages removed by drainMessageCh back in their original order. The dispatchers
+// are paused, so the channel has room for them unless another consumer sharing it filled it in the meantime;
+// those messages are negatively acknowledged to get them redelivered instead of losing them.
+func (c *consumer) restoreMessageCh(msgs []ConsumerMessage) {
+	for _, cm := range msgs {
+		select {
+		case c.messageCh <- cm:
+		default:
+			if cm.Consumer != nil {
+				cm.Consumer.Nack(cm.Message)
+			}
+		}
+	}
+}
+
+// queuedMessagesOf returns the messages of msgs that were dispatched by one of the given partition consumers.
+func queuedMessagesOf(msgs []ConsumerMessage, partitions []*partitionConsumer, total int) []ConsumerMessage {
+	if len(partitions) == total {
+		return msgs
+	}
+	var kept []ConsumerMessage
+	for _, cm := range msgs {
+		for _, pc := range partitions {
+			if cm.Message.ID().PartitionIdx() == pc.partitionIdx {
+				kept = append(kept, cm)
+				break
+			}
+		}
+	}
+	return kept
 }
 
 func findPartitionConsumer(consumers []*partitionConsumer, msgID MessageID) (*partitionConsumer, error) {
