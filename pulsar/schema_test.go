@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"sync"
@@ -593,6 +594,85 @@ func TestInt64Schema(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, res, int64(1))
 	defer consumer.Close()
+}
+
+// TestIntSchemasEncodeBigEndian checks that Int16Schema, Int32Schema and
+// Int64Schema encode and decode values big-endian, like the Java client's
+// ShortSchema, IntSchema and LongSchema do, so that Go and Java peers agree
+// on the value. See https://github.com/apache/pulsar-client-go/issues/1692.
+func TestIntSchemasEncodeBigEndian(t *testing.T) {
+	t.Run("Int16Schema", func(t *testing.T) {
+		s := NewInt16Schema(nil)
+		b, err := s.Encode(int16(0x0102))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02}, b)
+		var v int16
+		require.NoError(t, s.Decode([]byte{0x01, 0x02}, &v))
+		assert.Equal(t, int16(0x0102), v)
+	})
+	t.Run("Int32Schema", func(t *testing.T) {
+		s := NewInt32Schema(nil)
+		b, err := s.Encode(int32(0x01020304))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04}, b)
+		var v int32
+		require.NoError(t, s.Decode([]byte{0x01, 0x02, 0x03, 0x04}, &v))
+		assert.Equal(t, int32(0x01020304), v)
+	})
+	t.Run("Int64Schema", func(t *testing.T) {
+		s := NewInt64Schema(nil)
+		b, err := s.Encode(int64(0x0102030405060708))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, b)
+		var v int64
+		require.NoError(t, s.Decode([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, &v))
+		assert.Equal(t, int64(0x0102030405060708), v)
+	})
+}
+
+// TestIntSchemasWithByteOrder checks that NewInt{16,32,64}SchemaWithByteOrder keeps the
+// little-endian encoding that earlier versions of the client used, and that a nil byte order
+// falls back to the big-endian default.
+func TestIntSchemasWithByteOrder(t *testing.T) {
+	t.Run("Int16Schema", func(t *testing.T) {
+		s := NewInt16SchemaWithByteOrder(nil, binary.LittleEndian)
+		b, err := s.Encode(int16(0x0102))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x02, 0x01}, b)
+		var v int16
+		require.NoError(t, s.Decode([]byte{0x02, 0x01}, &v))
+		assert.Equal(t, int16(0x0102), v)
+
+		b, err = NewInt16SchemaWithByteOrder(nil, nil).Encode(int16(0x0102))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02}, b)
+	})
+	t.Run("Int32Schema", func(t *testing.T) {
+		s := NewInt32SchemaWithByteOrder(nil, binary.LittleEndian)
+		b, err := s.Encode(int32(0x01020304))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x04, 0x03, 0x02, 0x01}, b)
+		var v int32
+		require.NoError(t, s.Decode([]byte{0x04, 0x03, 0x02, 0x01}, &v))
+		assert.Equal(t, int32(0x01020304), v)
+
+		b, err = NewInt32SchemaWithByteOrder(nil, nil).Encode(int32(0x01020304))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04}, b)
+	})
+	t.Run("Int64Schema", func(t *testing.T) {
+		s := NewInt64SchemaWithByteOrder(nil, binary.LittleEndian)
+		b, err := s.Encode(int64(0x0102030405060708))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}, b)
+		var v int64
+		require.NoError(t, s.Decode([]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}, &v))
+		assert.Equal(t, int64(0x0102030405060708), v)
+
+		b, err = NewInt64SchemaWithByteOrder(nil, nil).Encode(int64(0x0102030405060708))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, b)
+	})
 }
 
 func TestFloatSchema(t *testing.T) {

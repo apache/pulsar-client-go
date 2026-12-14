@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"hash/maphash"
@@ -475,8 +476,12 @@ func (is8 *Int8Schema) GetSchemaInfo() *SchemaInfo {
 
 type Int16Schema struct {
 	SchemaInfo
+	// byteOrder is the byte order of the encoded value; nil means big-endian.
+	byteOrder binary.ByteOrder
 }
 
+// NewInt16Schema creates an Int16Schema that encodes the value as a 2-byte big-endian integer,
+// like the Java client does. Use NewInt16SchemaWithByteOrder to select another byte order.
 func NewInt16Schema(properties map[string]string) *Int16Schema {
 	int16Schema := new(Int16Schema)
 	int16Schema.SchemaInfo.Properties = properties
@@ -486,15 +491,34 @@ func NewInt16Schema(properties map[string]string) *Int16Schema {
 	return int16Schema
 }
 
+// NewInt16SchemaWithByteOrder creates an Int16Schema that encodes and decodes the value
+// with the given byte order. A nil byteOrder means big-endian.
+//
+// NewInt16Schema uses big-endian, as the Java client does. Use
+// binary.LittleEndian here to keep reading and writing the little-endian
+// encoding that earlier versions of this client used.
+func NewInt16SchemaWithByteOrder(properties map[string]string, byteOrder binary.ByteOrder) *Int16Schema {
+	int16Schema := NewInt16Schema(properties)
+	int16Schema.byteOrder = byteOrder
+	return int16Schema
+}
+
 func (is16 *Int16Schema) Encode(value interface{}) ([]byte, error) {
 	var buf bytes.Buffer
-	err := WriteElements(&buf, value.(int16))
+	err := binary.Write(&buf, is16.order(), value.(int16))
 	return buf.Bytes(), err
 }
 
 func (is16 *Int16Schema) Decode(data []byte, v interface{}) error {
 	buf := bytes.NewReader(data)
-	return ReadElements(buf, v)
+	return binary.Read(buf, is16.order(), v)
+}
+
+func (is16 *Int16Schema) order() binary.ByteOrder {
+	if is16.byteOrder == nil {
+		return binary.BigEndian
+	}
+	return is16.byteOrder
 }
 
 func (is16 *Int16Schema) Validate(message []byte) error {
@@ -510,8 +534,12 @@ func (is16 *Int16Schema) GetSchemaInfo() *SchemaInfo {
 
 type Int32Schema struct {
 	SchemaInfo
+	// byteOrder is the byte order of the encoded value; nil means big-endian.
+	byteOrder binary.ByteOrder
 }
 
+// NewInt32Schema creates an Int32Schema that encodes the value as a 4-byte big-endian integer,
+// like the Java client does. Use NewInt32SchemaWithByteOrder to select another byte order.
 func NewInt32Schema(properties map[string]string) *Int32Schema {
 	int32Schema := new(Int32Schema)
 	int32Schema.SchemaInfo.Properties = properties
@@ -521,15 +549,34 @@ func NewInt32Schema(properties map[string]string) *Int32Schema {
 	return int32Schema
 }
 
+// NewInt32SchemaWithByteOrder creates an Int32Schema that encodes and decodes the value
+// with the given byte order. A nil byteOrder means big-endian.
+//
+// NewInt32Schema uses big-endian, as the Java client does. Use
+// binary.LittleEndian here to keep reading and writing the little-endian
+// encoding that earlier versions of this client used.
+func NewInt32SchemaWithByteOrder(properties map[string]string, byteOrder binary.ByteOrder) *Int32Schema {
+	int32Schema := NewInt32Schema(properties)
+	int32Schema.byteOrder = byteOrder
+	return int32Schema
+}
+
 func (is32 *Int32Schema) Encode(value interface{}) ([]byte, error) {
 	var buf bytes.Buffer
-	err := WriteElements(&buf, value.(int32))
+	err := binary.Write(&buf, is32.order(), value.(int32))
 	return buf.Bytes(), err
 }
 
 func (is32 *Int32Schema) Decode(data []byte, v interface{}) error {
 	buf := bytes.NewReader(data)
-	return ReadElements(buf, v)
+	return binary.Read(buf, is32.order(), v)
+}
+
+func (is32 *Int32Schema) order() binary.ByteOrder {
+	if is32.byteOrder == nil {
+		return binary.BigEndian
+	}
+	return is32.byteOrder
 }
 
 func (is32 *Int32Schema) Validate(message []byte) error {
@@ -545,8 +592,12 @@ func (is32 *Int32Schema) GetSchemaInfo() *SchemaInfo {
 
 type Int64Schema struct {
 	SchemaInfo
+	// byteOrder is the byte order of the encoded value; nil means big-endian.
+	byteOrder binary.ByteOrder
 }
 
+// NewInt64Schema creates an Int64Schema that encodes the value as an 8-byte big-endian integer,
+// like the Java client does. Use NewInt64SchemaWithByteOrder to select another byte order.
 func NewInt64Schema(properties map[string]string) *Int64Schema {
 	int64Schema := new(Int64Schema)
 	int64Schema.SchemaInfo.Properties = properties
@@ -556,15 +607,34 @@ func NewInt64Schema(properties map[string]string) *Int64Schema {
 	return int64Schema
 }
 
+// NewInt64SchemaWithByteOrder creates an Int64Schema that encodes and decodes the value
+// with the given byte order. A nil byteOrder means big-endian.
+//
+// NewInt64Schema uses big-endian, as the Java client does. Use
+// binary.LittleEndian here to keep reading and writing the little-endian
+// encoding that earlier versions of this client used.
+func NewInt64SchemaWithByteOrder(properties map[string]string, byteOrder binary.ByteOrder) *Int64Schema {
+	int64Schema := NewInt64Schema(properties)
+	int64Schema.byteOrder = byteOrder
+	return int64Schema
+}
+
 func (is64 *Int64Schema) Encode(value interface{}) ([]byte, error) {
 	var buf bytes.Buffer
-	err := WriteElements(&buf, value.(int64))
+	err := binary.Write(&buf, is64.order(), value.(int64))
 	return buf.Bytes(), err
 }
 
 func (is64 *Int64Schema) Decode(data []byte, v interface{}) error {
 	buf := bytes.NewReader(data)
-	return ReadElements(buf, v)
+	return binary.Read(buf, is64.order(), v)
+}
+
+func (is64 *Int64Schema) order() binary.ByteOrder {
+	if is64.byteOrder == nil {
+		return binary.BigEndian
+	}
+	return is64.byteOrder
 }
 
 func (is64 *Int64Schema) Validate(message []byte) error {
