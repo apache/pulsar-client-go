@@ -2009,6 +2009,7 @@ func TestGetLastMessageIDReturnsErrorWhenEventsLoopExited(t *testing.T) {
 	pc := partitionConsumer{
 		eventsCh:          make(chan interface{}, 10), // same buffer size as in newPartitionConsumer
 		closeCh:           make(chan struct{}),
+		eventsLoopDone:    make(chan struct{}),
 		connectClosedCh:   make(chan *connectionClosed),
 		options:           &partitionConsumerOpts{},
 		metrics:           newTestMetrics(),
