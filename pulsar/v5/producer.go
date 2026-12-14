@@ -197,6 +197,10 @@ type ProducerMessage[T any] struct {
 	Transaction *Transaction
 	// ReplicationClusters, when set, restricts the clusters the message is replicated to.
 	ReplicationClusters []string
+
+	// keyBase64Encoded marks Key as the base64 text of a binary key. Only the dead-letter
+	// forwarding sets it, so the binary key of the original message is kept.
+	keyBase64Encoded bool
 }
 
 // Producer publishes messages of type T to a scalable topic. A message with a key goes to the
@@ -550,6 +554,9 @@ func toV4Message[T any](s *Schema[T], m *ProducerMessage[T]) (*pulsar.ProducerMe
 		DeliverAfter:        m.DeliverAfter,
 		DeliverAt:           m.DeliverAt,
 		ReplicationClusters: slices.Clone(m.ReplicationClusters),
+	}
+	if m.keyBase64Encoded {
+		v5bridge.SetKeyBase64Encoded(v)
 	}
 	if m.Transaction != nil {
 		v.Transaction = m.Transaction.v4

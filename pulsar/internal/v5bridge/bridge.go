@@ -124,6 +124,12 @@ var (
 	// partition consumer to probe.
 	HasNextOrErr      func(reader any) (bool, error)
 	MessageSequenceID func(msg any) (int64, bool)
+	// KeyBase64Encoded reports whether msg, a pulsar.Message that a consumer received, has a key
+	// that is the base64 text of a binary key (partition_key_b64_encoded); false for anything else.
+	KeyBase64Encoded func(msg any) bool
+	// SetKeyBase64Encoded marks the Key of msg, a *pulsar.ProducerMessage, as the base64 text of a
+	// binary key, so the producer sends the key with partition_key_b64_encoded.
+	SetKeyBase64Encoded func(msg any)
 	// MessageKeyBytes returns the key of a pulsar.Message that a v4 consumer received, as bytes. It
 	// reports false for anything else. The key is nil when the message has none. When the message
 	// carries the partition_key_b64_encoded flag, as a Java SEPARATED key/value message does, the

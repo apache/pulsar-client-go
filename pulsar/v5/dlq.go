@@ -26,6 +26,7 @@ import (
 
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 // The properties that a dead-letter message carries, which tell where it came from. They are the
@@ -113,7 +114,12 @@ func (f *dlqForwarder) forward(ctx context.Context, m pulsar.Message, id Message
 	props[dlqPropertyRealTopic] = f.sourceTopic
 	props[dlqPropertyRealSubscription] = f.subscription
 	props[dlqPropertyOriginMessageID] = id.String()
-	msg := &ProducerMessage[[]byte]{Value: m.Payload(), Key: m.Key(), Properties: props}
+	msg := &ProducerMessage[[]byte]{
+		Value:            m.Payload(),
+		Key:              m.Key(),
+		keyBase64Encoded: v5bridge.KeyBase64Encoded(m),
+		Properties:       props,
+	}
 	// v4 reports an unset event time as the Unix epoch.
 	if t := m.EventTime(); t.UnixMilli() != 0 {
 		msg.EventTime = t

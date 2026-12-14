@@ -234,6 +234,20 @@ func TestToV4Message(t *testing.T) {
 	assert.ErrorIs(t, err, boom)
 }
 
+func TestToV4MessageKeepsBase64EncodedKeyFlag(t *testing.T) {
+	plain, err := toV4Message(StringSchema(), &ProducerMessage[string]{Value: "v", Key: "AQID"})
+	require.NoError(t, err)
+	flagged, err := toV4Message(StringSchema(),
+		&ProducerMessage[string]{Value: "v", Key: "AQID", keyBase64Encoded: true})
+	require.NoError(t, err)
+
+	want := &pulsar.ProducerMessage{Payload: []byte("v"), Key: "AQID"}
+	assert.Equal(t, want, plain)
+	v5bridge.SetKeyBase64Encoded(want)
+	assert.Equal(t, want, flagged, "the v4 message carries the flag")
+	assert.NotEqual(t, plain, flagged)
+}
+
 func TestToV4MessageCopiesCallerState(t *testing.T) {
 	seq := int64(42)
 	props := map[string]string{"a": "b"}

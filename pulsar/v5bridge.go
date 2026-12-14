@@ -153,6 +153,15 @@ func init() {
 		}
 		return m.sequenceID, true
 	}
+	v5bridge.KeyBase64Encoded = func(msg any) bool {
+		m, ok := msg.(*message)
+		return ok && m != nil && m.keyB64Encoded
+	}
+	v5bridge.SetKeyBase64Encoded = func(msg any) {
+		if m, ok := msg.(*ProducerMessage); ok && m != nil {
+			m.keyBase64Encoded = true
+		}
+	}
 	v5bridge.MessageKeyBytes = func(msg any) ([]byte, bool) {
 		m, ok := msg.(*message)
 		if !ok || m == nil {

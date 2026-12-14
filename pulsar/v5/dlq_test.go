@@ -131,6 +131,31 @@ func TestDLQForwardBuildsMessage(t *testing.T) {
 	assert.True(t, got.EventTime.IsZero(), "an unset event time is not copied")
 }
 
+func TestDLQForwardKeepsBase64EncodedKeyFlag(t *testing.T) {
+	src := &fakeV4Message{payload: []byte("payload"), key: "k"}
+	hook := v5bridge.KeyBase64Encoded
+	t.Cleanup(func() { v5bridge.KeyBase64Encoded = hook })
+	// Only a message that a v4 consumer received can carry the flag; stand in for the bridge.
+	flagged := false
+	v5bridge.KeyBase64Encoded = func(msg any) bool { return msg == src && flagged }
+
+	f := newDLQForwarder(nil, DeadLetterPolicy{Topic: "dlq"}, "topic://public/default/src", "sub")
+	var got *ProducerMessage[[]byte]
+	f.send = func(_ context.Context, m *ProducerMessage[[]byte]) error {
+		got = m
+		return nil
+	}
+	id := newMessageID(4, pulsar.NewMessageID(1, 2, -1, 0))
+
+	require.NoError(t, f.forward(context.Background(), src, id))
+	assert.False(t, got.keyBase64Encoded, "a plain key stays plain")
+
+	flagged = true
+	require.NoError(t, f.forward(context.Background(), src, id))
+	assert.Equal(t, "k", got.Key)
+	assert.True(t, got.keyBase64Encoded, "the key of the forwarded message keeps its binary-key flag")
+}
+
 func TestDLQForwarderCreationFailureIsNotCached(t *testing.T) {
 	f := newDLQForwarder(nil, DeadLetterPolicy{Topic: "dlq"}, "src", "sub") // a nil client fails the creation
 	for range 2 {
