@@ -27,6 +27,7 @@ import (
 	"time"
 
 	pb "github.com/apache/pulsar-client-go/integration-tests/pb"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -932,4 +933,56 @@ func TestBatchSplitsUntypedAndTypedSchemaWithoutProducerSchema(t *testing.T) {
 			}
 		})
 	}
+}
+
+type schemaLookupService struct {
+	internal.LookupService
+	schema *internal.LookupSchema
+}
+
+func (l *schemaLookupService) GetSchema(_ string, _ []byte) (*internal.LookupSchema, error) {
+	return l.schema, nil
+}
+
+// TestSchemaValueOfVersionedMessageKeepsByteOrder checks that a message that carries a schema
+// version is decoded with the schema configured by the user, so that the byte order selected with
+// NewInt32SchemaWithByteOrder also applies to it, and that a schema of another type is not used.
+func TestSchemaValueOfVersionedMessageKeepsByteOrder(t *testing.T) {
+	newMessage := func(lookupType SchemaType, configured Schema, payload []byte) *message {
+		c := &client{lookupService: &schemaLookupService{
+			schema: &internal.LookupSchema{SchemaType: internal.SchemaType(lookupType)},
+		}}
+		return &message{
+			payLoad:         payload,
+			schema:          configured,
+			schemaVersion:   []byte{1},
+			schemaInfoCache: newSchemaInfoCache(c, "topic", configured),
+		}
+	}
+
+	t.Run("little-endian schema", func(t *testing.T) {
+		msg := newMessage(INT32, NewInt32SchemaWithByteOrder(nil, binary.LittleEndian), []byte{1, 0, 0, 0})
+		var v int32
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int32(1), v)
+	})
+	t.Run("default schema", func(t *testing.T) {
+		msg := newMessage(INT32, NewInt32Schema(nil), []byte{0, 0, 0, 1})
+		var v int32
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int32(1), v)
+	})
+	t.Run("no configured schema", func(t *testing.T) {
+		msg := newMessage(INT32, nil, []byte{0, 0, 0, 1})
+		var v int32
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int32(1), v)
+	})
+	t.Run("other schema type", func(t *testing.T) {
+		msg := newMessage(INT64, NewInt32SchemaWithByteOrder(nil, binary.LittleEndian),
+			[]byte{0, 0, 0, 0, 0, 0, 0, 1})
+		var v int64
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int64(1), v)
+	})
 }

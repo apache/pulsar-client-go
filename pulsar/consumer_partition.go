@@ -466,13 +466,18 @@ type schemaInfoCache struct {
 	cache  map[string]Schema
 	client *client
 	topic  string
+	// schema is the schema configured by the user, if any. It is used for a looked-up schema
+	// version that has the same type and definition, so that options set on it, such as the byte
+	// order of an integer schema, also apply to messages that carry a schema version.
+	schema Schema
 }
 
-func newSchemaInfoCache(client *client, topic string) *schemaInfoCache {
+func newSchemaInfoCache(client *client, topic string, schema Schema) *schemaInfoCache {
 	return &schemaInfoCache{
 		cache:  make(map[string]Schema),
 		client: client,
 		topic:  topic,
+		schema: schema,
 	}
 }
 
@@ -490,19 +495,34 @@ func (s *schemaInfoCache) Get(schemaVersion []byte) (schema Schema, err error) {
 	if err != nil {
 		return nil, err
 	}
-	schema, err = NewSchema(
-		//	lookupSchema.SchemaType is internal package SchemaType type,
-		//	we need to cast it to pulsar.SchemaType as soon as we use it in current pulsar package
-		SchemaType(lookupSchema.SchemaType),
-		lookupSchema.Data,
-		lookupSchema.Properties,
-	)
-	if err != nil {
-		return nil, err
+	if s.matchesConfiguredSchema(lookupSchema) {
+		schema = s.schema
+	} else {
+		schema, err = NewSchema(
+			//	lookupSchema.SchemaType is internal package SchemaType type,
+			//	we need to cast it to pulsar.SchemaType as soon as we use it in current pulsar package
+			SchemaType(lookupSchema.SchemaType),
+			lookupSchema.Data,
+			lookupSchema.Properties,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	s.add(key, schema)
 	return schema, nil
+}
+
+// matchesConfiguredSchema reports whether the looked-up schema has the same type and definition as
+// the schema configured by the user.
+func (s *schemaInfoCache) matchesConfiguredSchema(lookupSchema *internal.LookupSchema) bool {
+	if s.schema == nil {
+		return false
+	}
+	info := s.schema.GetSchemaInfo()
+	return info != nil && info.Type == SchemaType(lookupSchema.SchemaType) &&
+		info.Schema == string(lookupSchema.Data)
 }
 
 func (s *schemaInfoCache) add(schemaVersionHash string, schema Schema) {
@@ -552,7 +572,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		compressionProviders:       sync.Map{},
 		dlq:                        dlq,
 		metrics:                    metrics,
-		schemaInfoCache:            newSchemaInfoCache(client, options.topic),
+		schemaInfoCache:            newSchemaInfoCache(client, options.topic, options.schema),
 		backoffPolicyFunc:          boFunc,
 		dispatcherSeekingControlCh: make(chan struct{}),
 		ctx:                        ctx,
