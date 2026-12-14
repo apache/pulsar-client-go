@@ -55,7 +55,8 @@ type tcWatch struct {
 
 	events *sessionEvents[tcWatchEvent]
 
-	dialed chan tcDialResult // capacity 1: the result of the dial in flight
+	dialed  chan tcDialResult // capacity 1: the result of the dial in flight
+	dialing sync.WaitGroup    // the dial goroutine in flight, if any
 
 	closeOnce sync.Once
 	closing   chan struct{} // closed to stop the event goroutine
@@ -121,11 +122,13 @@ func newTCWatch(d txnDeps, onTargets func(tcTargets), onFailure func(error)) *tc
 }
 
 // close unregisters the session, sends CommandWatchTcAssignmentsClose without waiting for the
-// broker and stops the event goroutine. It is idempotent and returns once the goroutine has
-// exited, so no callback runs after it returns.
+// broker and stops the event goroutine. It is idempotent and returns once the goroutine and the
+// dial in flight, if any, have exited, so no callback runs and no connection is taken from the
+// pool after it returns.
 func (w *tcWatch) close() {
 	w.closeOnce.Do(func() { close(w.closing) })
 	<-w.done
+	w.dialing.Wait()
 }
 
 func (w *tcWatch) isClosing() bool { return isClosed(w.closing) }
@@ -160,7 +163,9 @@ func (w *tcWatch) run() {
 // dial takes a connection that supports TC discovery on its own goroutine, because the pool
 // takes no context: the event goroutine stays free to handle close.
 func (w *tcWatch) dial() {
+	w.dialing.Add(1)
 	go func() {
+		defer w.dialing.Done()
 		cnx, err := w.connect()
 		w.dialed <- tcDialResult{cnx: cnx, err: err}
 	}()
