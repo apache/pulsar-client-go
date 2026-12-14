@@ -985,4 +985,29 @@ func TestSchemaValueOfVersionedMessageKeepsByteOrder(t *testing.T) {
 		require.NoError(t, msg.GetSchemaValue(&v))
 		assert.Equal(t, int64(1), v)
 	})
+	t.Run("same type, other definition", func(t *testing.T) {
+		configuredDef := `{"type":"record","name":"R","fields":[{"name":"a","type":"string"}]}`
+		writerDef := `{"type":"record","name":"R","fields":[` +
+			`{"name":"a","type":"string"},{"name":"b","type":"string"}]}`
+		type writerValue struct {
+			A string `avro:"a"`
+			B string `avro:"b"`
+		}
+		payload, err := NewAvroSchema(writerDef, nil).Encode(writerValue{A: "x", B: "y"})
+		require.NoError(t, err)
+
+		configured := NewAvroSchema(configuredDef, nil)
+		c := &client{lookupService: &schemaLookupService{
+			schema: &internal.LookupSchema{SchemaType: internal.SchemaType(AVRO), Data: []byte(writerDef)},
+		}}
+		msg := &message{
+			payLoad:         payload,
+			schema:          configured,
+			schemaVersion:   []byte{1},
+			schemaInfoCache: newSchemaInfoCache(c, "topic", configured),
+		}
+		var v writerValue
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, writerValue{A: "x", B: "y"}, v)
+	})
 }
