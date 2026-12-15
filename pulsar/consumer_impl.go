@@ -702,10 +702,17 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 			msgID:       msgID,
 		},
 	}
+	// The routers stop reading their channels once the consumer is closed, so
+	// a send must not outlive the consumer, or the caller blocks forever.
 	if uint32(reconsumeTimes) > c.dlq.policy.MaxDeliveries {
-		c.dlq.Chan() <- consumerMsg
+		select {
+		case c.dlq.Chan() <- consumerMsg:
+		case <-c.closeCh:
+			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the DLQ")
+		}
 	} else {
-		c.rlq.Chan() <- RetryMessage{
+		select {
+		case c.rlq.Chan() <- RetryMessage{
 			consumerMsg: consumerMsg,
 			producerMsg: ProducerMessage{
 				Payload:      msg.Payload(),
@@ -715,6 +722,9 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 				DeliverAfter: delay,
 				EventTime:    msg.EventTime(),
 			},
+		}:
+		case <-c.closeCh:
+			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the retry letter topic")
 		}
 	}
 }
