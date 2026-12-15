@@ -5843,6 +5843,87 @@ func TestConsumerUnsubscribeThenCloseReleasesGoroutines(t *testing.T) {
 		"goroutines grew from %d to %d over %d unsubscribe+close cycles", baseline, runtime.NumGoroutine(), cycles)
 }
 
+// TestFailedSubscribeClosesRouterGoroutines verifies that a Subscribe failing
+// after the DLQ and retry routers were created does not leave their run()
+// goroutines behind. newConsumer creates the routers before it knows the
+// consumer can be created, and a failed consumer is never registered in
+// client.handlers, so nothing else ever closes them. The trigger is the topic
+// lookup of client.TopicPartitions failing inside newInternalConsumer for a
+// single-topic consumer.
+func TestFailedSubscribeClosesRouterGoroutines(t *testing.T) {
+	const topic = "persistent://public/default/router-leak-topic"
+	dlqPolicy := func() *DLQPolicy {
+		return &DLQPolicy{
+			MaxDeliveries:    3,
+			DeadLetterTopic:  topic + "-DLQ",
+			RetryLetterTopic: topic + "-RETRY",
+		}
+	}
+
+	tests := []struct {
+		name    string
+		options ConsumerOptions
+	}{
+		{
+			name: "dlq",
+			options: ConsumerOptions{
+				Topic:            topic,
+				SubscriptionName: "router-leak-sub",
+				DLQ:              dlqPolicy(),
+			},
+		},
+		{
+			// RetryEnable turns the single topic into two topics, so this goes through newMultiTopicConsumer
+			// and starts both the DLQ and the retry router.
+			name: "dlq and retry",
+			options: ConsumerOptions{
+				Topic:            topic,
+				SubscriptionName: "router-leak-sub",
+				DLQ:              dlqPolicy(),
+				RetryEnable:      true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The lookup service fails every topic lookup, so the consumer creation fails right after
+			// newConsumer created the routers and started their run() goroutines.
+			c := &client{
+				lookupService: &failingTopicLookup{},
+				log:           plog.DefaultNopLogger(),
+			}
+
+			// Each failed Subscribe must not leak the router goroutines it started.
+			const attempts = 20
+			baseline := runtime.NumGoroutine()
+			for i := 0; i < attempts; i++ {
+				consumer, err := newConsumer(c, tt.options)
+				require.Error(t, err, "Subscribe must fail when the topic lookup fails")
+				require.Nil(t, consumer)
+			}
+
+			// Poll in this goroutine: assert.Eventually runs its condition in goroutines of its own, which
+			// would be counted by runtime.NumGoroutine.
+			deadline := time.Now().Add(5 * time.Second)
+			for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			assert.LessOrEqual(t, runtime.NumGoroutine(), baseline,
+				"failed Subscribe leaked router goroutines over %d attempts", attempts)
+		})
+	}
+}
+
+// failingTopicLookup fails every GetPartitionedTopicMetadata call.
+type failingTopicLookup struct {
+	internal.LookupService
+}
+
+func (l *failingTopicLookup) GetPartitionedTopicMetadata(_ string) (*internal.PartitionedTopicMetadata, error) {
+	return nil, errors.New("topic lookup failed")
+}
+
 func TestConsumerGetLastMessageIDs(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,

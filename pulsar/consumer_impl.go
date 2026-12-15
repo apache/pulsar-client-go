@@ -74,7 +74,7 @@ type consumer struct {
 	metrics *internal.LeveledMetrics
 }
 
-func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
+func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr error) {
 
 	if options.RetryEnable && options.EnableZeroQueueConsumer {
 		return nil, newError(InvalidConfiguration, "ZeroQueueConsumer is not supported with RetryEnable")
@@ -217,8 +217,18 @@ func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
 	}
 	rlq, err := newRetryRouter(client, options.DLQ, options.RetryEnable, options.BackOffPolicyFunc, client.log)
 	if err != nil {
+		dlq.close()
 		return nil, err
 	}
+
+	// The routers run their own goroutines. If the consumer cannot be created, nothing else owns them, so close them
+	// here. Both close() methods are idempotent and non-blocking.
+	defer func() {
+		if retErr != nil {
+			dlq.close()
+			rlq.close()
+		}
+	}()
 
 	// normalize as FQDN topics
 	var tns []*internal.TopicName
