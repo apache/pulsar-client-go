@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -580,4 +581,50 @@ func TestRegexConsumerReconsumeLater(t *testing.T) {
 			}
 		}()
 	}
+}
+
+// lastMessageIDsConsumer is a Consumer that does not talk to a broker; only
+// GetLastMessageIDs can be called on it.
+type lastMessageIDsConsumer struct {
+	Consumer
+}
+
+func (lastMessageIDsConsumer) GetLastMessageIDs() ([]TopicMessageID, error) {
+	return nil, nil
+}
+
+func TestRegexConsumerGetLastMessageIDsConcurrentWithDiscovery(t *testing.T) {
+	rc := &regexConsumer{consumers: make(map[string]Consumer)}
+	const topicCount = 8
+	for i := 0; i < topicCount; i++ {
+		rc.consumers[fmt.Sprintf("topic-%d", i)] = lastMessageIDsConsumer{}
+	}
+
+	deadline := time.Now().Add(time.Second)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Mutate the consumers map under consumersLock like subscribe and unsubscribe do.
+	go func() {
+		defer wg.Done()
+		for i := 0; time.Now().Before(deadline); i++ {
+			key := fmt.Sprintf("topic-%d", i%topicCount)
+			rc.consumersLock.Lock()
+			delete(rc.consumers, key)
+			rc.consumers[key] = lastMessageIDsConsumer{}
+			rc.consumersLock.Unlock()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for time.Now().Before(deadline) {
+			ids, err := rc.GetLastMessageIDs()
+			assert.NoError(t, err)
+			assert.Empty(t, ids)
+		}
+	}()
+
+	wg.Wait()
+	assert.Len(t, cloneConsumers(rc), topicCount)
 }

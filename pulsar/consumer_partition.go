@@ -196,6 +196,9 @@ type inflightAckRequest struct {
 
 var errAckConsumerClosed = errors.New("consumer closed before ack response was received")
 
+// errEventsLoopExited is returned when a request cannot be served because the events loop has exited.
+var errEventsLoopExited = errors.New("failed to send the request to a closing or closed consumer")
+
 type partitionConsumer struct {
 	client *client
 
@@ -269,6 +272,9 @@ type partitionConsumer struct {
 	connectedCh     chan uint64
 	connectClosedCh chan *connectionClosed
 	closeCh         chan struct{}
+	// eventsLoopDone is closed when runEventsLoop returns, after internalClose has finished.
+	// closeCh is closed earlier, so that blocked senders and receivers can proceed while internalClose drains.
+	eventsLoopDone chan struct{}
 	// queueMu orders the admission of batches to queueCh against the final drain of the
 	// queue on close. queueClosed is set, under the write lock, by that drain.
 	queueMu      sync.RWMutex
@@ -553,6 +559,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		messageCh:                  messageCh,
 		connectClosedCh:            make(chan *connectionClosed, 1),
 		closeCh:                    make(chan struct{}),
+		eventsLoopDone:             make(chan struct{}),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
 		compressionProviders:       sync.Map{},
 		dlq:                        dlq,
@@ -581,10 +588,10 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 			func(id MessageID) { pc.sendIndividualAck(id) },
 			func(id MessageID) { pc.sendCumulativeAck(id) },
 			func(ids []*pb.MessageIdData) {
-				pc.eventsCh <- &ackListRequest{
+				_ = pc.sendEvent(&ackListRequest{
 					errCh:  nil, // ignore the error
 					msgIDs: ids,
-				}
+				})
 			})
 	}
 	pc.setConsumerState(consumerInit)
@@ -667,10 +674,9 @@ func (pc *partitionConsumer) unsubscribe(force bool) error {
 	}
 
 	req := &unsubscribeRequest{doneCh: make(chan struct{}), force: force}
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	if req.unsubscribed {
 		// Close() skips a consumer that is no longer ready, so release its resources here.
 		pc.closeAndWait(true)
@@ -716,12 +722,14 @@ func (pc *partitionConsumer) ackIDCommon(msgID MessageID, withResponse bool, txn
 	if withResponse {
 		if txn != nil {
 			ackReq := pc.sendIndividualAckWithTxn(trackingID, txn.(*transaction))
-			<-ackReq.doneCh
-			err = ackReq.err
+			if err = pc.waitEvent(ackReq.doneCh); err == nil {
+				err = ackReq.err
+			}
 		} else {
 			ackReq := pc.sendIndividualAck(trackingID)
-			<-ackReq.doneCh
-			err = ackReq.err
+			if err = pc.waitEvent(ackReq.doneCh); err == nil {
+				err = ackReq.err
+			}
 		}
 	} else {
 		pc.ackGroupingTracker.add(trackingID)
@@ -866,23 +874,45 @@ func (pc *partitionConsumer) getLastMessageID() (*trackingMessageID, error) {
 }
 
 func (pc *partitionConsumer) getLastMessageIDAndMarkDeletePosition() (*getLastMsgIDResult, error) {
+	errClosed := errors.New("failed to getLastMessageID for the closing or closed consumer")
 	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
 		pc.log.WithField("state", state).Error("Failed to getLastMessageID for the closing or closed consumer")
-		return nil, errors.New("failed to getLastMessageID for the closing or closed consumer")
+		return nil, errClosed
 	}
 	bo := pc.backoffPolicyFunc()
+
+	ctx, cancel := context.WithTimeout(context.Background(), pc.client.operationTimeout)
+	defer cancel()
 	request := func() (*getLastMsgIDResult, error) {
 		req := &getLastMsgIDRequest{doneCh: make(chan struct{})}
-		pc.eventsCh <- req
+		// closeCh is closed when the events loop exits, after which nobody reads eventsCh or completes req
+		select {
+		case pc.eventsCh <- req:
+		case <-pc.closeCh:
+			cancel() // a closed consumer is not retriable
+			return nil, errClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 
 		// wait for the request to complete
-		<-req.doneCh
+		select {
+		case <-req.doneCh:
+		case <-pc.closeCh:
+			// prefer the result when the loop completed the request before it exited
+			select {
+			case <-req.doneCh:
+			default:
+				cancel()
+				return nil, errClosed
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		res := &getLastMsgIDResult{req.msgID, req.markDeletePosition}
 		return res, req.err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), pc.client.operationTimeout)
-	defer cancel()
 	res, err := internal.Retry(ctx, request, func(err error) time.Duration {
 		nextDelay := bo.Next()
 		pc.log.WithError(err).Errorf("Failed to get last message id from broker, retrying in %v...", nextDelay)
@@ -933,7 +963,10 @@ func (pc *partitionConsumer) sendIndividualAck(msgID MessageID) *ackRequest {
 		ackType: individualAck,
 		msgID:   *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -944,7 +977,10 @@ func (pc *partitionConsumer) sendIndividualAckWithTxn(msgID MessageID, txn *tran
 		ackType:     individualAck,
 		msgID:       *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -1041,8 +1077,15 @@ func (pc *partitionConsumer) AckIDList(msgIDs []MessageID) error {
 		errCh:  make(chan error),
 		msgIDs: toMsgIDDataList(pendingAcks),
 	}
-	pc.eventsCh <- req
-	if err := <-req.errCh; err != nil {
+	err := pc.sendEvent(req)
+	if err == nil {
+		select {
+		case err = <-req.errCh:
+		case <-pc.closeCh:
+			err = errEventsLoopExited
+		}
+	}
+	if err != nil {
 		return toAckError(map[error][]MessageID{err: validMsgIDs})
 	}
 	for _, id := range chunkedMsgIDs {
@@ -1118,7 +1161,9 @@ func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withRespon
 	var ackReq *ackRequest
 	if withResponse {
 		ackReq = pc.sendCumulativeAck(msgIDToAck)
-		<-ackReq.doneCh
+		if err := pc.waitEvent(ackReq.doneCh); err != nil {
+			return err
+		}
 	} else {
 		pc.ackGroupingTracker.addCumulative(msgIDToAck)
 	}
@@ -1141,7 +1186,10 @@ func (pc *partitionConsumer) sendCumulativeAck(msgID MessageID) *ackRequest {
 		ackType: cumulativeAck,
 		msgID:   *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -1172,7 +1220,10 @@ func (pc *partitionConsumer) Redeliver(msgIDs []messageID) {
 		pc.log.WithField("state", state).Error("Failed to redeliver closing or closed consumer")
 		return
 	}
-	pc.eventsCh <- &redeliveryRequest{msgIDs}
+	if err := pc.sendEvent(&redeliveryRequest{msgIDs}); err != nil {
+		pc.log.WithError(err).Error("Failed to redeliver")
+		return
+	}
 
 	iMsgIDs := make([]MessageID, len(msgIDs))
 	for i := range iMsgIDs {
@@ -1236,10 +1287,45 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.chunkedMsgCtxMap.Close()
 
 	req := &closeRequest{doneCh: make(chan struct{}), unsubscribed: unsubscribed}
-	pc.eventsCh <- req
+	// A send error only says that the events loop is exiting. Either way, wait for the loop itself rather than
+	// for closeCh or req.doneCh: closeCh is closed before internalClose finishes draining the local queue,
+	// and req.doneCh is never closed when the loop exited without handling the request.
+	_ = pc.sendEvent(req)
+	<-pc.eventsLoopDone
+}
 
-	// wait for request to finish
-	<-req.doneCh
+// sendEvent hands req to the events loop. It fails when the events loop has exited (closeCh is closed),
+// because nobody is left to read eventsCh.
+func (pc *partitionConsumer) sendEvent(req interface{}) error {
+	select {
+	case pc.eventsCh <- req:
+		return nil
+	case <-pc.closeCh:
+		return errEventsLoopExited
+	}
+}
+
+// waitEvent waits for doneCh to be closed by the events loop. It fails when the events loop exits first.
+func (pc *partitionConsumer) waitEvent(doneCh <-chan struct{}) error {
+	select {
+	case <-doneCh:
+		return nil
+	case <-pc.closeCh:
+		// prefer the result when the request was completed before the loop exited
+		select {
+		case <-doneCh:
+			return nil
+		default:
+			return errEventsLoopExited
+		}
+	}
+}
+
+func (pc *partitionConsumer) sendAndWait(req interface{}, doneCh <-chan struct{}) error {
+	if err := pc.sendEvent(req); err != nil {
+		return err
+	}
+	return pc.waitEvent(doneCh)
 }
 
 func (pc *partitionConsumer) Seek(msgID MessageID) error {
@@ -1264,10 +1350,9 @@ func (pc *partitionConsumer) Seek(msgID MessageID) error {
 	}
 
 	pc.ackGroupingTracker.flushAndClean()
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	return req.err
 }
 
@@ -1330,10 +1415,9 @@ func (pc *partitionConsumer) SeekByTime(time time.Time) error {
 		publishTime: time,
 	}
 	pc.ackGroupingTracker.flushAndClean()
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	return req.err
 }
 
@@ -1579,7 +1663,6 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	}
 
 	pc.metrics.MessagesReceived.Add(float64(numMsgs))
-	pc.metrics.PrefetchedMessages.Add(float64(numMsgs))
 
 	var skippedMessages int32
 	for i := 0; i < numMsgs; i++ {
@@ -1613,7 +1696,6 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 		}
 
 		pc.metrics.BytesReceived.Add(float64(len(payload)))
-		pc.metrics.PrefetchedBytes.Add(float64(len(payload)))
 
 		trackingMsgID := newTrackingMessageID(
 			int64(pbMsgID.GetLedgerId()),
@@ -1745,15 +1827,23 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 // enqueueMessages hands the messages to the dispatcher. When the consumer has closed, nothing will
 // ever consume them, so their reserved memory is released here instead.
 func (pc *partitionConsumer) enqueueMessages(messages []*message) {
+	// Count the messages as pre-fetched only now that they are queued. Every path that drops them
+	// without dispatching calls releasePrefetched, which subtracts them.
+	for _, m := range messages {
+		pc.metrics.PrefetchedMessages.Inc()
+		pc.metrics.PrefetchedBytes.Add(float64(len(m.payLoad)))
+	}
 	pc.queueMu.RLock()
 	defer pc.queueMu.RUnlock()
 	if pc.queueClosed {
+		pc.releasePrefetched(messages)
 		pc.releaseMessages(messages)
 		return
 	}
 	select {
 	case pc.queueCh <- messages:
 	case <-pc.closeCh:
+		pc.releasePrefetched(messages)
 		pc.releaseMessages(messages)
 	}
 }
@@ -2263,8 +2353,6 @@ func (pc *partitionConsumer) dispatcher() {
 					// pass the message to application channel
 					messageCh = pc.messageCh
 				}
-				pc.metrics.PrefetchedMessages.Dec()
-				pc.metrics.PrefetchedBytes.Sub(float64(len(messages[0].payLoad)))
 			} else {
 				pc.log.Debug("skip dispatching messages when seeking")
 			}
@@ -2274,6 +2362,7 @@ func (pc *partitionConsumer) dispatcher() {
 
 		select {
 		case <-pc.closeCh:
+			pc.releasePrefetched(messages)
 			pc.releaseMessages(messages)
 			return
 
@@ -2283,6 +2372,9 @@ func (pc *partitionConsumer) dispatcher() {
 			}
 			pc.log.Debug("dispatcher received connection event")
 
+			pc.releasePrefetched(messages)
+			// the local batch is dropped, so release what was reserved for it in MessageReceived
+			pc.releaseMessages(messages)
 			messages = nil
 			pc.initializeAvailablePermits(gen)
 
@@ -2302,6 +2394,7 @@ func (pc *partitionConsumer) dispatcher() {
 
 		// if the messageCh is nil or the messageCh is full this will not be selected
 		case messageCh <- nextMessage:
+			pc.releasePrefetched(messages[:1])
 			// allow this message to be garbage collected
 			messages[0] = nil
 			messages = messages[1:]
@@ -2332,11 +2425,13 @@ func (pc *partitionConsumer) dispatcher() {
 				} else if nextMessageInQueue == nil {
 					nextMessageInQueue = toTrackingMessageID(m[0].msgID)
 				}
+				pc.releasePrefetched(m)
 				if pc.options.autoReceiverQueueSize {
 					pc.incomingMessages.Sub(int32(len(m)))
 				}
 			}
 
+			pc.releasePrefetched(messages)
 			messages = nil
 
 			clearQueueCb(nextMessageInQueue)
@@ -2410,6 +2505,7 @@ type seekByTimeRequest struct {
 }
 
 func (pc *partitionConsumer) runEventsLoop() {
+	defer close(pc.eventsLoopDone)
 	defer func() {
 		pc.log.Debug("exiting events loop")
 	}()
@@ -2451,10 +2547,14 @@ func (pc *partitionConsumer) runEventsLoop() {
 
 func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	defer close(req.doneCh)
+	// The buffered messages are released after closeCh is closed: receivers blocked in enqueueMessages
+	// hold queueMu until closeCh is closed.
+	defer pc.releaseBufferedMessages()
+	// The events loop returns right after this function, so closeCh must be closed on every path:
+	// requests waiting on closeCh rely on it to learn that the loop has exited.
+	defer close(pc.closeCh)
 	if req.unsubscribed {
 		pc.closeCompressionProviders()
-		close(pc.closeCh)
-		pc.releaseBufferedMessages()
 		return
 	}
 
@@ -2498,8 +2598,6 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	if pc.nackTracker != nil {
 		pc.nackTracker.Close()
 	}
-	close(pc.closeCh)
-	pc.releaseBufferedMessages()
 }
 
 // releaseBufferedMessages releases the memory reserved for the messages that are still in queueCh
@@ -2509,9 +2607,6 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 	pc.queueMu.Lock()
 	defer pc.queueMu.Unlock()
 	pc.queueClosed = true
-	if !pc.options.autoReceiverQueueSize {
-		return
-	}
 	sawClearQueueMarker := false
 	for {
 		select {
@@ -2521,6 +2616,7 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 				sawClearQueueMarker = true
 				continue
 			}
+			pc.releasePrefetched(msgs)
 			pc.releaseMessages(msgs)
 		default:
 			if sawClearQueueMarker {
@@ -2528,6 +2624,15 @@ func (pc *partitionConsumer) releaseBufferedMessages() {
 			}
 			return
 		}
+	}
+}
+
+// releasePrefetched removes messages that left the pre-fetch queue from the pre-fetch gauges. It must only
+// be called for messages that went through enqueueMessages, which is where they are added.
+func (pc *partitionConsumer) releasePrefetched(messages []*message) {
+	for _, m := range messages {
+		pc.metrics.PrefetchedMessages.Dec()
+		pc.metrics.PrefetchedBytes.Sub(float64(len(m.payLoad)))
 	}
 }
 
@@ -2651,6 +2756,10 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			if pc.options.enableZeroQueueConsumer && pc.options.zeroQueueReconnectedPolicy != nil {
 				pc.options.zeroQueueReconnectedPolicy(pc)
 			}
+			return struct{}{}, nil
+		}
+		if pc.ctx.Err() != nil {
+			// Close() cancelled this attempt; don't count it as a failed reconnect or give up.
 			return struct{}{}, nil
 		}
 		redirectedAfterAttempt := pc.getRedirectedClusterURI()
@@ -2949,9 +3058,15 @@ func (pc *partitionConsumer) clearQueueAndGetNextMessage() *trackingMessageID {
 	wg.Add(1)
 	var msgID *trackingMessageID
 
-	pc.clearQueueCh <- func(id *trackingMessageID) {
+	select {
+	case pc.clearQueueCh <- func(id *trackingMessageID) {
 		msgID = id
 		wg.Done()
+	}:
+	// Close() cancels the context first. Without it, the events loop would wait
+	// forever for a dispatcher that may never have been started.
+	case <-pc.ctx.Done():
+		return nil
 	}
 
 	wg.Wait()

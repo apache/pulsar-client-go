@@ -74,7 +74,7 @@ type consumer struct {
 	metrics *internal.LeveledMetrics
 }
 
-func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
+func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr error) {
 
 	if options.RetryEnable && options.EnableZeroQueueConsumer {
 		return nil, newError(InvalidConfiguration, "ZeroQueueConsumer is not supported with RetryEnable")
@@ -217,8 +217,18 @@ func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
 	}
 	rlq, err := newRetryRouter(client, options.DLQ, options.RetryEnable, options.BackOffPolicyFunc, client.log)
 	if err != nil {
+		dlq.close()
 		return nil, err
 	}
+
+	// The routers run their own goroutines. If the consumer cannot be created, nothing else owns them, so close them
+	// here. Both close() methods are idempotent and non-blocking.
+	defer func() {
+		if retErr != nil {
+			dlq.close()
+			rlq.close()
+		}
+	}()
 
 	// normalize as FQDN topics
 	var tns []*internal.TopicName
@@ -692,10 +702,17 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 			msgID:       msgID,
 		},
 	}
+	// The routers stop reading their channels once the consumer is closed, so
+	// a send must not outlive the consumer, or the caller blocks forever.
 	if uint32(reconsumeTimes) > c.dlq.policy.MaxDeliveries {
-		c.dlq.Chan() <- consumerMsg
+		select {
+		case c.dlq.Chan() <- consumerMsg:
+		case <-c.closeCh:
+			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the DLQ")
+		}
 	} else {
-		c.rlq.Chan() <- RetryMessage{
+		select {
+		case c.rlq.Chan() <- RetryMessage{
 			consumerMsg: consumerMsg,
 			producerMsg: ProducerMessage{
 				Payload:      msg.Payload(),
@@ -705,6 +722,9 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 				DeliverAfter: delay,
 				EventTime:    msg.EventTime(),
 			},
+		}:
+		case <-c.closeCh:
+			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the retry letter topic")
 		}
 	}
 }
@@ -790,10 +810,7 @@ func (c *consumer) Seek(msgID MessageID) error {
 		}
 	}
 	consumer.pauseDispatchMessage()
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drainMessageCh(c.messageCh)
 
 	return consumer.Seek(msgID)
 }
@@ -805,10 +822,7 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	// clear messageCh
-	for len(c.messageCh) > 0 {
-		<-c.messageCh
-	}
+	drainMessageCh(c.messageCh)
 
 	// run SeekByTime on every partition of topic
 	for _, cons := range consumers {
@@ -819,6 +833,19 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	}
 
 	return errs
+}
+
+// drainMessageCh discards the messages buffered at entry without blocking, so it cannot hang when
+// another goroutine receives from the channel at the same time. The count taken at entry bounds
+// the loop, so it also ends on a closed channel, whose receive is always ready.
+func drainMessageCh(ch <-chan ConsumerMessage) {
+	for n := len(ch); n > 0; n-- {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
 }
 
 func findPartitionConsumer(consumers []*partitionConsumer, msgID MessageID) (*partitionConsumer, error) {
