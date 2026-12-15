@@ -153,9 +153,14 @@ func (c *regexConsumer) UnsubscribeForce() error {
 }
 
 func (c *regexConsumer) GetLastMessageIDs() ([]TopicMessageID, error) {
+	// Do not hold consumersLock while the per-topic requests are in flight.
+	c.consumersLock.Lock()
+	consumers := c.snapshotConsumers()
+	c.consumersLock.Unlock()
+
 	ids := make([]TopicMessageID, 0)
-	for _, c := range c.consumers {
-		id, err := c.GetLastMessageIDs()
+	for _, con := range consumers {
+		id, err := con.GetLastMessageIDs()
 		if err != nil {
 			return nil, err
 		}

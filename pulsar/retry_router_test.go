@@ -20,11 +20,14 @@ package pulsar
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/backoff"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	plog "github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -175,4 +178,96 @@ func TestRetryRouterStopsRetryingProducerCreationAfterClose(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		// No further attempts: the router stopped as expected.
 	}
+}
+
+// ReconsumeLater after Close must return: the retry and DLQ routers stop
+// reading their channels once the consumer is closed.
+// See https://github.com/apache/pulsar-client-go/issues/1686.
+func TestReconsumeLaterOnClosedConsumerDoesNotBlock(t *testing.T) {
+	tests := []struct {
+		name  string
+		props map[string]string
+	}{
+		{name: "retry letter topic", props: map[string]string{}},
+		// RECONSUMETIMES is incremented to 4, which exceeds MaxDeliveries.
+		{name: "dead letter topic", props: map[string]string{SysPropertyReconsumeTimes: "3"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseline := countRouterGoroutines()
+			testClient := &client{
+				handlers: internal.NewClientHandlers(),
+				log:      plog.DefaultNopLogger(),
+			}
+			policy := &DLQPolicy{
+				MaxDeliveries:    3,
+				DeadLetterTopic:  "persistent://public/default/test-dlq",
+				RetryLetterTopic: "persistent://public/default/test-retry",
+			}
+			dlq, err := newDlqRouter(testClient, policy, "persistent://public/default/test", "sub",
+				"test-consumer", nil, plog.DefaultNopLogger())
+			require.NoError(t, err)
+			rlq, err := newRetryRouter(testClient, policy, true, nil, plog.DefaultNopLogger())
+			require.NoError(t, err)
+
+			c := &consumer{
+				topic:         "persistent://public/default/test",
+				client:        testClient,
+				options:       ConsumerOptions{Interceptors: defaultConsumerInterceptors},
+				closeCh:       make(chan struct{}),
+				dlq:           dlq,
+				rlq:           rlq,
+				log:           plog.DefaultNopLogger(),
+				metrics:       newTestMetrics(),
+				stopDiscovery: func() {},
+			}
+			// Close skips a partition consumer in the initial state, and messageID
+			// still resolves the message through it after the consumer is closed.
+			c.consumers.Store([]*partitionConsumer{{}})
+
+			c.Close()
+			// Wait until both routers have stopped, so that nothing reads their
+			// channels any more.
+			awaitRouterStopped(t, baseline)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.ReconsumeLater(&message{
+					topic:      "persistent://public/default/test",
+					payLoad:    []byte("hello"),
+					properties: tt.props,
+					msgID:      newTrackingMessageID(10, 20, -1, 0, 0, nil),
+				}, time.Second)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "ReconsumeLater on a closed consumer did not return")
+			}
+		})
+	}
+}
+
+// countRouterGoroutines returns the number of running DLQ and retry router run loops.
+func countRouterGoroutines() int {
+	buf := make([]byte, 4<<20)
+	n := runtime.Stack(buf, true)
+	count := 0
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		if strings.Contains(g, "(*dlqRouter).run") || strings.Contains(g, "(*retryRouter).run") {
+			count++
+		}
+	}
+	return count
+}
+
+// awaitRouterStopped waits until the router run loops are back to the baseline taken
+// before they were created, after which they never read the routers' message
+// channels again.
+func awaitRouterStopped(t *testing.T, baseline int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return countRouterGoroutines() <= baseline }, 5*time.Second,
+		time.Millisecond, "the DLQ and retry routers did not stop")
 }
