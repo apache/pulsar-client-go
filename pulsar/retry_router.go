@@ -57,7 +57,8 @@ type retryRouter struct {
 	producer          Producer
 	policy            *DLQPolicy
 	messageCh         chan RetryMessage
-	closeCh           chan interface{}
+	ctx               context.Context
+	cancel            context.CancelFunc
 	backOffPolicyFunc func() backoff.Policy
 	log               log.Logger
 }
@@ -76,6 +77,7 @@ func newRetryRouter(client Client, policy *DLQPolicy, retryEnabled bool, backOff
 		backOffPolicyFunc: boFunc,
 		log:               logger,
 	}
+	r.ctx, r.cancel = context.WithCancel(context.Background())
 
 	if policy != nil && retryEnabled {
 		if policy.MaxDeliveries <= 0 {
@@ -87,7 +89,6 @@ func newRetryRouter(client Client, policy *DLQPolicy, retryEnabled bool, backOff
 		}
 
 		r.messageCh = make(chan RetryMessage)
-		r.closeCh = make(chan interface{}, 1)
 		r.log = logger.SubLogger(log.Fields{"rlq-topic": policy.RetryLetterTopic})
 		go r.run()
 	}
@@ -104,6 +105,11 @@ func (r *retryRouter) run() {
 		case rm := <-r.messageCh:
 			r.log.WithField("msgID", rm.consumerMsg.ID()).Debug("Got message for RLQ")
 			producer := r.getProducer()
+			if producer == nil {
+				// The router was closed while the producer was being created
+				r.log.Debug("Closed RLQ router before the producer was created")
+				return
+			}
 
 			msgID := rm.consumerMsg.ID()
 			producer.SendAsync(context.Background(), &rm.producerMsg, func(_ MessageID,
@@ -117,7 +123,7 @@ func (r *retryRouter) run() {
 				}
 			})
 
-		case <-r.closeCh:
+		case <-r.ctx.Done():
 			if r.producer != nil {
 				r.producer.Close()
 			}
@@ -128,11 +134,8 @@ func (r *retryRouter) run() {
 }
 
 func (r *retryRouter) close() {
-	// Attempt to write on the close channel, without blocking
-	select {
-	case r.closeCh <- nil:
-	default:
-	}
+	// Cancel the context to stop the router, including a producer creation that is being retried
+	r.cancel()
 }
 
 func (r *retryRouter) getProducer() Producer {
@@ -154,13 +157,15 @@ func (r *retryRouter) getProducer() Producer {
 
 		return r.client.CreateProducer(opt)
 	}
-	res, err := internal.Retry(context.Background(), opFn, func(err error) time.Duration {
+	res, err := internal.Retry(r.ctx, opFn, func(err error) time.Duration {
 		r.log.WithError(err).Error("Failed to create RLQ producer")
 		return bo.Next()
 	})
-	if err == nil {
-		r.producer = res
+	if err != nil {
+		// Only fails when the router is closed
+		return nil
 	}
+	r.producer = res
 
 	return res
 }

@@ -18,9 +18,13 @@
 package pulsar
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	plog "github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,4 +66,113 @@ func TestReconsumeLaterWritesStandardAndLegacyOriginMessageID(t *testing.T) {
 	// older clients read the legacy key, so it must still be written
 	assert.Equal(t, msgID.messageID.String(), props["ORIGIN_MESSAGE_IDY_TIME"])
 	assert.Equal(t, "1", props[SysPropertyReconsumeTimes])
+}
+
+// fixedBackoff is a backoff.Policy with a constant delay, used to make the retry
+// loop in getProducer cycle quickly and deterministically in tests.
+type fixedBackoff struct {
+	d time.Duration
+}
+
+func (b *fixedBackoff) Next() time.Duration       { return b.d }
+func (b *fixedBackoff) IsMaxBackoffReached() bool { return false }
+func (b *fixedBackoff) Reset()                    {}
+
+// noopProducer is a Producer that does nothing. It is returned together with an
+// error by failingProducerClient so that, if a fixed run() proceeds past
+// getProducer, it never dereferences a nil producer.
+type noopProducer struct{}
+
+func (p *noopProducer) Topic() string { return "" }
+func (p *noopProducer) Name() string  { return "" }
+
+func (p *noopProducer) Send(_ context.Context, _ *ProducerMessage) (MessageID, error) {
+	return nil, nil
+}
+
+func (p *noopProducer) SendAsync(_ context.Context, _ *ProducerMessage, _ func(MessageID, *ProducerMessage, error)) {
+}
+
+func (p *noopProducer) LastSequenceID() int64                { return -1 }
+func (p *noopProducer) Flush() error                         { return nil }
+func (p *noopProducer) FlushWithCtx(_ context.Context) error { return nil }
+func (p *noopProducer) Close()                               {}
+
+// failingProducerClient is a Client whose CreateProducer always fails. Every call
+// is counted and its sequence number is published on attempts.
+type failingProducerClient struct {
+	calls    atomic.Int64
+	attempts chan int64
+}
+
+func (c *failingProducerClient) CreateProducer(ProducerOptions) (Producer, error) {
+	n := c.calls.Add(1)
+	select {
+	case c.attempts <- n:
+	default:
+	}
+	// The retry loop in internal.Retry only inspects the error, so returning a
+	// non-nil producer alongside the error does not change the retry behaviour.
+	// It only ensures a fixed run() cannot dereference a nil producer.
+	return &noopProducer{}, errors.New("broker unreachable")
+}
+
+func (c *failingProducerClient) Subscribe(ConsumerOptions) (Consumer, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *failingProducerClient) CreateReader(ReaderOptions) (Reader, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *failingProducerClient) CreateTableView(TableViewOptions) (TableView, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *failingProducerClient) TopicPartitions(string) ([]string, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *failingProducerClient) NewTransaction(time.Duration) (Transaction, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *failingProducerClient) Close() {}
+
+// TestRetryRouterStopsRetryingProducerCreationAfterClose reproduces
+// apache/pulsar-client-go#1723. When the retry producer cannot be created, run()
+// blocks inside getProducer, which retries with a context that close() never
+// cancels, so close() is dropped and the router keeps retrying forever. The router
+// must stop creating producers once it has been closed.
+func TestRetryRouterStopsRetryingProducerCreationAfterClose(t *testing.T) {
+	client := &failingProducerClient{attempts: make(chan int64, 32)}
+	policy := &DLQPolicy{
+		MaxDeliveries:    3,
+		RetryLetterTopic: "persistent://public/default/retry-topic",
+	}
+	// A constant 500ms backoff makes the retry loop cycle predictably.
+	backOff := func() backoff.Policy { return &fixedBackoff{d: 500 * time.Millisecond} }
+
+	rlq, err := newRetryRouter(client, policy, true, backOff, plog.DefaultNopLogger())
+	require.NoError(t, err)
+
+	// Hand a message to the router so that run() enters getProducer.
+	rlq.messageCh <- RetryMessage{consumerMsg: ConsumerMessage{Message: &message{msgID: newMessageID(1, 2, 0, 0, 0)}}}
+
+	// Wait until the router has actually started trying to create the producer.
+	select {
+	case n := <-client.attempts:
+		require.Equal(t, int64(1), n, "expected the first CreateProducer attempt")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "router never tried to create the retry producer")
+	}
+
+	// Close the router while getProducer is still retrying producer creation.
+	rlq.close()
+
+	// Expected behaviour: close() stops the router, so CreateProducer must not be
+	// called again. Bug (apache/pulsar-client-go#1723): run() is stuck inside
+	// getProducer, whose retry uses context.Background() that close() never
+	// cancels, so the loop keeps calling CreateProducer after close().
+	select {
+	case n := <-client.attempts:
+		t.Errorf("retry router kept creating the producer after close (attempt %d): close() did not stop getProducer", n)
+	case <-time.After(2 * time.Second):
+		// No further attempts: the router stopped as expected.
+	}
 }
