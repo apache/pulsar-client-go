@@ -139,6 +139,11 @@ func (z *zeroQueueConsumer) Receive(ctx context.Context) (Message, error) {
 		case <-z.closeCh:
 			z.waitingOnReceive.Store(false)
 			return nil, newError(ConsumerClosed, "consumer closed")
+		case <-z.pc.closeCh:
+			// The partition consumer is closed without the wrapper's Close, for example by a successful
+			// Unsubscribe, so nothing can arrive for this Receive any more.
+			z.waitingOnReceive.Store(false)
+			return nil, newError(ConsumerClosed, "consumer closed")
 		case cm, ok := <-z.messageCh:
 			if !ok {
 				return nil, newError(ConsumerClosed, "consumer closed")
@@ -272,11 +277,13 @@ func (z *zeroQueueConsumer) Close() {
 // with the supplied cause. The hook fires exactly once per consumer.
 func (z *zeroQueueConsumer) closeWithCause(err error) {
 	z.closeOnce.Do(func() {
+		// Close closeCh before taking the mutex: a Receive that is waiting holds
+		// the mutex until closeCh is closed, so it would otherwise block Close forever.
+		close(z.closeCh)
 		z.Lock()
 		defer z.Unlock()
 
 		z.pc.Close()
-		close(z.closeCh)
 		z.client.handlers.Del(z)
 		z.dlq.close()
 		z.rlq.close()

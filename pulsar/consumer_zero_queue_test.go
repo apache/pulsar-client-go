@@ -1155,6 +1155,42 @@ func TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive(t *testing.T) {
 	}
 }
 
+// TestZeroQueueConsumerUnsubscribeReleasesPendingReceive verifies that a Receive that
+// is already waiting returns when Unsubscribe succeeds. Unsubscribe closes the
+// partition consumer but not the wrapper's closeCh, so Receive has to watch the
+// partition consumer too; otherwise it waits forever on a consumer that can no
+// longer deliver messages.
+func TestZeroQueueConsumerUnsubscribeReleasesPendingReceive(t *testing.T) {
+	zc := newZeroQueueConsumerForTest(t)
+	defer zc.Close()
+
+	// No deadline on the context: only the unsubscribe can end the Receive.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	receiveErr := make(chan error, 1)
+	go func() {
+		_, err := zc.Receive(ctx)
+		receiveErr <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		return zc.waitingOnReceive.Load()
+	}, 5*time.Second, 10*time.Millisecond, "Receive did not start waiting")
+
+	require.NoError(t, zc.Unsubscribe())
+
+	select {
+	case err := <-receiveErr:
+		require.Error(t, err)
+		var perr *Error
+		require.ErrorAs(t, err, &perr)
+		assert.Equal(t, ConsumerClosed, perr.Result())
+	case <-time.After(5 * time.Second):
+		t.Fatal("Receive is still waiting after a successful Unsubscribe")
+	}
+	assert.False(t, zc.waitingOnReceive.Load())
+}
+
 // TestZeroQueueConsumerSeekClearsMessageChBeforeReturning verifies that a seek of
 // a zero-queue consumer discards the messages from before the seek on the events
 // loop, before the seek returns. A pending Receive gets its permit again on the
@@ -1192,5 +1228,74 @@ func TestZeroQueueConsumerSeekClearsMessageChBeforeReturning(t *testing.T) {
 			require.Zero(t, len(zc.messageCh),
 				"%s must discard the messages from before the seek before it returns", tt.name)
 		})
+	}
+}
+
+// TestZeroQueueConsumerCloseNotBlockedByWaitingReceive verifies that Close()
+// returns while another goroutine is blocked in Receive with a context that
+// has no deadline. Receive holds the consumer mutex across its select on
+// closeCh, and closeWithCause closes closeCh only after taking that same
+// mutex, so Close() waits for Receive and Receive waits for closeCh, which
+// only Close() closes.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1675
+func TestZeroQueueConsumerCloseNotBlockedByWaitingReceive(t *testing.T) {
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		handlers:  internal.NewClientHandlers(),
+		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+		log:       plog.DefaultNopLogger(),
+	}
+	topic := "persistent://public/default/test"
+	zc, err := newZeroConsumer(c, ConsumerOptions{
+		Name:             "c",
+		SubscriptionName: "s",
+		Topic:            topic,
+	}, topic, make(chan ConsumerMessage, 10), &dlqRouter{}, &retryRouter{}, false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	receiveDone := make(chan error, 1)
+	go func() {
+		_, err := zc.Receive(ctx)
+		receiveDone <- err
+	}()
+
+	// Wait until Receive is parked in its select. Receive stores this flag
+	// while holding the consumer mutex and releases the mutex only when it
+	// returns, so Close() cannot proceed until Receive does.
+	require.Eventually(t, func() bool { return zc.waitingOnReceive.Load() },
+		5*time.Second, 10*time.Millisecond,
+		"Receive did not start waiting for a message")
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		zc.Close()
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not return while another goroutine waits in Receive")
+	}
+
+	// The close must also release the waiting Receive.
+	select {
+	case <-receiveDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Receive did not return after Close() completed")
 	}
 }
