@@ -18,7 +18,9 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -430,11 +432,63 @@ func (h *httpLookupService) GetSchema(topic string, schemaVersion []byte) (*Look
 		)
 		return nil, err
 	}
+	data := []byte(lookupSchema.Data)
+	if schemaType == KeyValue {
+		// The REST API returns the data of a key/value schema as JSON text, while the
+		// binary protocol returns the key and value schemas in a length-prefixed layout.
+		data, err = convertKeyValueSchemaData(data)
+		if err != nil {
+			return nil, fmt.Errorf("invalid KEY_VALUE schema data for topic: [ %v ], schema version : [ %v ]: %w",
+				topic, schemaVersion, err)
+		}
+	}
 	return &LookupSchema{
 		SchemaType: schemaType,
-		Data:       []byte(lookupSchema.Data),
+		Data:       data,
 		Properties: lookupSchema.Properties,
 	}, nil
+}
+
+// convertKeyValueSchemaData converts the JSON data of a key/value schema returned by the
+// REST API, {"key":<key schema>,"value":<value schema>}, into the layout used by the binary
+// protocol: [int32 key length][key schema][int32 value length][value schema].
+// A primitive key or value schema is sent as "" and has no schema data.
+func convertKeyValueSchemaData(data []byte) ([]byte, error) {
+	var kv struct {
+		Key   json.RawMessage `json:"key"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(data, &kv); err != nil {
+		return nil, err
+	}
+	key, err := keyValueSchemaBytes("key", kv.Key)
+	if err != nil {
+		return nil, err
+	}
+	value, err := keyValueSchemaBytes("value", kv.Value)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, 8+len(key)+len(value))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
+	buf = append(buf, key...)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(value)))
+	buf = append(buf, value...)
+	return buf, nil
+}
+
+func keyValueSchemaBytes(field string, raw json.RawMessage) ([]byte, error) {
+	if raw == nil {
+		return nil, fmt.Errorf("missing %q schema", field)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return nil, err
+	}
+	if compact.String() == `""` {
+		return []byte{}, nil
+	}
+	return compact.Bytes(), nil
 }
 
 func (h *httpLookupService) ServiceNameResolver() *ServiceNameResolver {
