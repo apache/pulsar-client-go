@@ -268,11 +268,13 @@ func (z *zeroQueueConsumer) Close() {
 // with the supplied cause. The hook fires exactly once per consumer.
 func (z *zeroQueueConsumer) closeWithCause(err error) {
 	z.closeOnce.Do(func() {
+		// Close closeCh before taking the mutex: a Receive that is waiting holds
+		// the mutex until closeCh is closed, so it would otherwise block Close forever.
+		close(z.closeCh)
 		z.Lock()
 		defer z.Unlock()
 
 		z.pc.Close()
-		close(z.closeCh)
 		z.client.handlers.Del(z)
 		z.dlq.close()
 		z.rlq.close()
