@@ -66,6 +66,7 @@ type consumer struct {
 	dlq           *dlqRouter
 	rlq           *retryRouter
 	closeOnce     sync.Once
+	closeMu       sync.RWMutex // orders sends to messageCh from restoreMessageCh before close(closeCh)
 	closeCh       chan struct{}
 	errorCh       chan error
 	stopDiscovery func()
@@ -74,7 +75,7 @@ type consumer struct {
 	metrics *internal.LeveledMetrics
 }
 
-func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
+func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr error) {
 
 	if options.RetryEnable && options.EnableZeroQueueConsumer {
 		return nil, newError(InvalidConfiguration, "ZeroQueueConsumer is not supported with RetryEnable")
@@ -217,8 +218,18 @@ func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
 	}
 	rlq, err := newRetryRouter(client, options.DLQ, options.RetryEnable, options.BackOffPolicyFunc, client.log)
 	if err != nil {
+		dlq.close()
 		return nil, err
 	}
+
+	// The routers run their own goroutines. If the consumer cannot be created, nothing else owns them, so close them
+	// here. Both close() methods are idempotent and non-blocking.
+	defer func() {
+		if retErr != nil {
+			dlq.close()
+			rlq.close()
+		}
+	}()
 
 	// normalize as FQDN topics
 	var tns []*internal.TopicName
@@ -761,7 +772,9 @@ func (c *consumer) closeWithCause(err error) {
 			}(consumers[i])
 		}
 		wg.Wait()
+		c.closeMu.Lock()
 		close(c.closeCh)
+		c.closeMu.Unlock()
 		c.client.handlers.Del(c)
 		c.dlq.close()
 		c.rlq.close()
@@ -790,7 +803,7 @@ func (c *consumer) Seek(msgID MessageID) error {
 		}
 	}
 	consumer.pauseDispatchMessage()
-	drained := c.drainMessageCh()
+	drained := drainMessageCh(c.messageCh)
 
 	err := consumer.Seek(msgID)
 	if err != nil {
@@ -807,7 +820,7 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	drained := c.drainMessageCh()
+	drained := drainMessageCh(c.messageCh)
 
 	// run SeekByTime on every partition of topic
 	var failed []*partitionConsumer
@@ -828,27 +841,55 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	return errs
 }
 
-// drainMessageCh removes the messages that were already handed to the application channel and returns them.
-func (c *consumer) drainMessageCh() []ConsumerMessage {
+// drainMessageCh removes the messages buffered at entry without blocking and returns them, so it cannot
+// hang when another goroutine receives from the channel at the same time. The count taken at entry bounds
+// the loop, so it also ends on a closed channel, whose receive is always ready.
+func drainMessageCh(ch <-chan ConsumerMessage) []ConsumerMessage {
 	var drained []ConsumerMessage
-	for len(c.messageCh) > 0 {
-		drained = append(drained, <-c.messageCh)
+	for n := len(ch); n > 0; n-- {
+		select {
+		case cm := <-ch:
+			drained = append(drained, cm)
+		default:
+			return drained
+		}
 	}
 	return drained
 }
 
 // restoreMessageCh puts the messages removed by drainMessageCh back in their original order. The dispatchers
 // are paused, so the channel has room for them unless another consumer sharing it filled it in the meantime;
-// those messages are negatively acknowledged to get them redelivered instead of losing them.
+// those messages are negatively acknowledged to get them redelivered instead of losing them. When the consumer
+// was closed in the meantime nothing is sent, as the application may already have closed its own channel; the
+// unacknowledged messages are redelivered to the next consumer of the subscription.
 func (c *consumer) restoreMessageCh(msgs []ConsumerMessage) {
 	for _, cm := range msgs {
-		select {
-		case c.messageCh <- cm:
-		default:
-			if cm.Consumer != nil {
-				cm.Consumer.Nack(cm.Message)
-			}
+		sent, closed := c.trySendToMessageCh(cm)
+		if closed {
+			return
 		}
+		if !sent && cm.Consumer != nil {
+			cm.Consumer.Nack(cm.Message)
+		}
+	}
+}
+
+// trySendToMessageCh sends cm to the application channel without blocking. It reports whether cm was sent and
+// whether the consumer is closed: once Close has returned the application may close its own MessageChannel, so
+// no send may happen after that. closeMu orders every send before the close of closeCh.
+func (c *consumer) trySendToMessageCh(cm ConsumerMessage) (sent, closed bool) {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	select {
+	case <-c.closeCh:
+		return false, true
+	default:
+	}
+	select {
+	case c.messageCh <- cm:
+		return true, false
+	default:
+		return false, false
 	}
 }
 
