@@ -1187,6 +1187,7 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 	pc := newGrabConnTestConsumer(cnx, rpc)
 	pc.eventsCh = make(chan interface{}, 10)
 	pc.closeCh = make(chan struct{})
+	pc.eventsLoopDone = make(chan struct{})
 	pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
 	pc.ackGroupingTracker = newAckGroupingTracker(nil,
 		func(id MessageID) { pc.sendIndividualAck(id) },
@@ -1220,6 +1221,182 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 
 	// Close after Unsubscribe is a no-op and must not block on the exited events loop.
 	pc.Close()
+}
+
+// TestUnsubscribeWaitsForCloseToReleaseBufferedMessages verifies that unsubscribe does not return before the
+// events loop has finished closing the consumer. internalClose closes closeCh first, so that receivers blocked on
+// queueMu can finish, and only then releases the buffered messages: the caller must wait for that release.
+func TestUnsubscribeWaitsForCloseToReleaseBufferedMessages(t *testing.T) {
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{cnx: cnx}
+	pc := newGrabConnTestConsumer(cnx, rpc)
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc.client.memLimit = memLimit
+	pc.options.autoReceiverQueueSize = true
+	pc.queueCh = make(chan []*message, 1)
+	pc.eventsCh = make(chan interface{}, 10)
+	pc.closeCh = make(chan struct{})
+	pc.eventsLoopDone = make(chan struct{})
+	pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+	pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+	pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+	pc.setConsumerState(consumerReady)
+
+	// a batch that was received but never handed to the application
+	buffered := []*message{{payLoad: []byte("hello")}}
+	memLimit.ForceReserveMemory(int64(buffered[0].size()))
+	pc.incomingMessages.Add(1)
+	pc.queueCh <- buffered
+
+	go pc.runEventsLoop()
+
+	// hold queueMu so that the release of the buffered messages cannot finish
+	pc.queueMu.Lock()
+	unsubscribed := make(chan error, 1)
+	go func() { unsubscribed <- pc.unsubscribe(false) }()
+
+	select {
+	case <-pc.closeCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closeCh was not closed by the events loop")
+	}
+	select {
+	case err := <-unsubscribed:
+		t.Fatalf("unsubscribe returned (%v) before the buffered messages were released", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	pc.queueMu.Unlock()
+	select {
+	case err := <-unsubscribed:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("unsubscribe did not return after the buffered messages were released")
+	}
+	assert.Zero(t, pc.incomingMessages.Load())
+	assert.Zero(t, memLimit.CurrentUsage())
+	assert.Empty(t, pc.queueCh)
+}
+
+// TestRequestsFailFastWhenEventsLoopHasExited verifies that requests sent to
+// the events loop do not block forever when they race with the loop exiting.
+// The state check at the top of each request is not atomic with the send to
+// eventsCh: the consumer can close itself (internalClose closes closeCh and the
+// events loop returns) in between, e.g. when reconnectToBroker gives up. The
+// request then sits in the buffered eventsCh with no loop left to complete it.
+// See https://github.com/apache/pulsar-client-go/issues/1652.
+func TestRequestsFailFastWhenEventsLoopHasExited(t *testing.T) {
+	id := &messageID{ledgerID: 1, entryID: 2}
+	tests := map[string]func(pc *partitionConsumer) error{
+		"Seek":        func(pc *partitionConsumer) error { return pc.Seek(id) },
+		"SeekByTime":  func(pc *partitionConsumer) error { return pc.SeekByTime(time.Now()) },
+		"Unsubscribe": func(pc *partitionConsumer) error { return pc.unsubscribe(false) },
+		"AckIDWithResponse": func(pc *partitionConsumer) error {
+			return pc.AckIDWithResponse(id)
+		},
+		"AckIDWithResponseCumulative": func(pc *partitionConsumer) error {
+			return pc.AckIDWithResponseCumulative(id)
+		},
+		"AckIDList": func(pc *partitionConsumer) error {
+			return pc.AckIDList([]MessageID{id})
+		},
+		"AckIDWithResponseFullBuffer": func(pc *partitionConsumer) error {
+			for i := 0; i < cap(pc.eventsCh); i++ {
+				pc.eventsCh <- &redeliveryRequest{}
+			}
+			return pc.AckIDWithResponse(id)
+		},
+	}
+	for name, call := range tests {
+		t.Run(name, func(t *testing.T) {
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{cnx: cnx}
+			pc := newGrabConnTestConsumer(cnx, rpc)
+			pc.eventsCh = make(chan interface{}, 10)
+			pc.closeCh = make(chan struct{})
+			pc.eventsLoopDone = make(chan struct{})
+			pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+			pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+			pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+			pc.options.enableBatchIndexAck = true
+			pc.options.ackWithResponse = true
+			pc.setConsumerState(consumerReady)
+
+			loopExited := make(chan struct{})
+			go func() {
+				pc.runEventsLoop()
+				close(loopExited)
+			}()
+
+			// Terminate the events loop the way a self-closing consumer does.
+			pc.Close()
+			select {
+			case <-loopExited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("events loop did not exit after Close()")
+			}
+
+			// Simulate the racing caller: its state check ran before internalClose
+			// flipped the state, so it still sees the consumer as ready.
+			pc.setConsumerState(consumerReady)
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- call(pc) }()
+			select {
+			case err := <-errCh:
+				assert.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("request blocked forever: the events loop exited but the request was never completed")
+			}
+		})
+	}
+
+	// Close() overlapping Unsubscribe(): the consumer is already closed when the events loop handles
+	// a non-unsubscribed closeRequest, which used to leave closeCh open after the loop exited.
+	t.Run("UnsubscribeAfterEarlyClose", func(t *testing.T) {
+		cnx := newSpyConnection()
+		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
+		pc.eventsCh = make(chan interface{}, 10)
+		pc.closeCh = make(chan struct{})
+		pc.eventsLoopDone = make(chan struct{})
+		pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+		pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+		pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+		pc.setConsumerState(consumerClosed)
+		pc.eventsCh <- &closeRequest{doneCh: make(chan struct{})}
+		pc.runEventsLoop()
+
+		doneCh := make(chan struct{})
+		go func() { pc.closeAndWait(true); close(doneCh) }()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("closeAndWait blocked forever: the events loop exited without closing closeCh")
+		}
+	})
+
+	t.Run("Redeliver", func(t *testing.T) {
+		cnx := newSpyConnection()
+		pc := newGrabConnTestConsumer(cnx, &grabConnSpyRPCClient{cnx: cnx})
+		pc.eventsCh = make(chan interface{}, 1)
+		pc.closeCh = make(chan struct{})
+		pc.eventsLoopDone = make(chan struct{})
+		pc.options.interceptors = defaultConsumerInterceptors
+		pc.setConsumerState(consumerReady)
+		pc.eventsCh <- &redeliveryRequest{} // the buffer is full and nobody reads it
+		close(pc.closeCh)
+
+		done := make(chan struct{})
+		go func() {
+			pc.Redeliver([]messageID{*id})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Redeliver blocked forever on a full eventsCh without an events loop")
+		}
+	})
 }
 
 // --- Helpers
@@ -1951,6 +2128,7 @@ func newPermitRegressionConsumer(rpc internal.RPCClient) *partitionConsumer {
 		connectedCh:        make(chan uint64, 1),
 		connectClosedCh:    make(chan *connectionClosed, 1),
 		closeCh:            make(chan struct{}),
+		eventsLoopDone:     make(chan struct{}),
 		flowWakeCh:         make(chan struct{}, 1),
 	}
 	pc.availablePermits = &availablePermits{pc: pc}
@@ -2085,6 +2263,7 @@ func TestGetLastMessageIDReturnsErrorWhenEventsLoopExited(t *testing.T) {
 	pc := partitionConsumer{
 		eventsCh:          make(chan interface{}, 10), // same buffer size as in newPartitionConsumer
 		closeCh:           make(chan struct{}),
+		eventsLoopDone:    make(chan struct{}),
 		connectClosedCh:   make(chan *connectionClosed),
 		options:           &partitionConsumerOpts{},
 		metrics:           newTestMetrics(),
