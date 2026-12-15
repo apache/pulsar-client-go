@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -265,4 +266,86 @@ func TestClientCloseClosesTransactionCoordinatorHandlers(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// A transaction request made after client.Close() must fail with an error
+// instead of blocking forever: the closed handlers no longer run an event loop
+// that receives requests, and a blocked caller would also keep one permit of
+// the transaction coordinator client's semaphore.
+func TestTransactionRequestsFailAfterClientClose(t *testing.T) {
+	broker := newFakeTCBroker(t)
+	defer broker.shutdown()
+
+	pulsarClient, err := NewClient(ClientOptions{
+		URL:               broker.serviceURL,
+		EnableTransaction: true,
+	})
+	require.NoError(t, err)
+	c, ok := pulsarClient.(*client)
+	require.True(t, ok, "NewClient must return *client")
+	tc := c.tcClient
+	require.NotNil(t, tc)
+
+	pulsarClient.Close()
+
+	txnID := &TxnID{MostSigBits: 0, LeastSigBits: 1}
+	requests := map[string]func() error{
+		"newTransaction": func() error {
+			_, err := tc.newTransaction(time.Minute)
+			return err
+		},
+		"addPublishPartitionToTxn": func() error {
+			return tc.addPublishPartitionToTxn(txnID, []string{"persistent://public/default/t"})
+		},
+		"addSubscriptionToTxn": func() error {
+			return tc.addSubscriptionToTxn(txnID, "persistent://public/default/t", "sub")
+		},
+		"endTxn": func() error {
+			return tc.endTxn(txnID, pb.TxnAction_COMMIT)
+		},
+	}
+	for name, request := range requests {
+		t.Run(name, func(t *testing.T) {
+			errCh := make(chan error, 1)
+			go func() { errCh <- request() }()
+			select {
+			case err := <-errCh:
+				assert.ErrorIs(t, err, errTransactionHandlerClosed)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s blocked after client.Close()", name)
+			}
+		})
+	}
+}
+
+// A request that was queued again after its connection closed must be failed,
+// not left waiting, when the handler is closed before the event loop receives it.
+func TestTransactionRetryFailsWhenHandlerCloses(t *testing.T) {
+	newHandler := func() *transactionHandler {
+		return &transactionHandler{
+			closeCh:   make(chan any),
+			requestCh: make(chan any),
+		}
+	}
+
+	t.Run("closed while queued again", func(t *testing.T) {
+		h := newHandler()
+		op := &endTxnOp{errCh: make(chan error)}
+		require.True(t, h.checkRetriableError(internal.ErrConnectionClosed, op))
+		h.close()
+		select {
+		case err := <-op.errCh:
+			assert.ErrorIs(t, err, errTransactionHandlerClosed)
+		case <-time.After(5 * time.Second):
+			t.Fatal("request was not failed after the handler was closed")
+		}
+	})
+
+	t.Run("already closed", func(t *testing.T) {
+		h := newHandler()
+		h.close()
+		op := &endTxnOp{errCh: make(chan error)}
+		assert.False(t, h.checkRetriableError(internal.ErrConnectionClosed, op),
+			"the error must go to the caller instead of queueing the request again")
+	})
 }
