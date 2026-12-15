@@ -360,6 +360,10 @@ func (tc *transactionCoordinatorClient) start() error {
 		handler, err := tc.newTransactionHandler(uint64(i))
 		if err != nil {
 			tc.log.WithError(err).Errorf("Failed to create transaction handler %d", i)
+			// Close the handlers that were already created, otherwise their goroutines keep running
+			for _, h := range tc.handlers[:i] {
+				h.close()
+			}
 			return err
 		}
 		tc.handlers[uint64(i)] = handler
