@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	plog "github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,4 +63,82 @@ func TestReconsumeLaterWritesStandardAndLegacyOriginMessageID(t *testing.T) {
 	// older clients read the legacy key, so it must still be written
 	assert.Equal(t, msgID.messageID.String(), props["ORIGIN_MESSAGE_IDY_TIME"])
 	assert.Equal(t, "1", props[SysPropertyReconsumeTimes])
+}
+
+// ReconsumeLater after Close must return: the retry and DLQ routers stop
+// reading their channels once the consumer is closed.
+// See https://github.com/apache/pulsar-client-go/issues/1686.
+func TestReconsumeLaterOnClosedConsumerDoesNotBlock(t *testing.T) {
+	tests := []struct {
+		name  string
+		props map[string]string
+	}{
+		{name: "retry letter topic", props: map[string]string{}},
+		// RECONSUMETIMES is incremented to 4, which exceeds MaxDeliveries.
+		{name: "dead letter topic", props: map[string]string{SysPropertyReconsumeTimes: "3"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testClient := &client{
+				handlers: internal.NewClientHandlers(),
+				log:      plog.DefaultNopLogger(),
+			}
+			policy := &DLQPolicy{
+				MaxDeliveries:    3,
+				DeadLetterTopic:  "persistent://public/default/test-dlq",
+				RetryLetterTopic: "persistent://public/default/test-retry",
+			}
+			dlq, err := newDlqRouter(testClient, policy, "persistent://public/default/test", "sub",
+				"test-consumer", nil, plog.DefaultNopLogger())
+			require.NoError(t, err)
+			rlq, err := newRetryRouter(testClient, policy, true, nil, plog.DefaultNopLogger())
+			require.NoError(t, err)
+
+			c := &consumer{
+				topic:         "persistent://public/default/test",
+				client:        testClient,
+				options:       ConsumerOptions{Interceptors: defaultConsumerInterceptors},
+				closeCh:       make(chan struct{}),
+				dlq:           dlq,
+				rlq:           rlq,
+				log:           plog.DefaultNopLogger(),
+				metrics:       newTestMetrics(),
+				stopDiscovery: func() {},
+			}
+			// Close skips a partition consumer in the initial state, and messageID
+			// still resolves the message through it after the consumer is closed.
+			c.consumers.Store([]*partitionConsumer{{}})
+
+			c.Close()
+			// Wait until both routers have stopped, so that nothing reads their
+			// channels any more.
+			awaitRouterStopped(t, "DLQ", dlq.closeCh)
+			awaitRouterStopped(t, "retry", rlq.closeCh)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.ReconsumeLater(&message{
+					topic:      "persistent://public/default/test",
+					payLoad:    []byte("hello"),
+					properties: tt.props,
+					msgID:      newTrackingMessageID(10, 20, -1, 0, 0, nil),
+				}, time.Second)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "ReconsumeLater on a closed consumer did not return")
+			}
+		})
+	}
+}
+
+// awaitRouterStopped waits until the router's run goroutine has taken the close
+// signal, after which it never reads the router's message channel again.
+func awaitRouterStopped(t *testing.T, name string, closeCh chan interface{}) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(closeCh) == 0 }, 5*time.Second, time.Millisecond,
+		"%s router did not stop", name)
 }

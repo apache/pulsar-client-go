@@ -20,6 +20,8 @@ package pulsar
 import (
 	"context"
 	"fmt"
+	"math"
+	"net/url"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -27,9 +29,13 @@ import (
 	"time"
 
 	pb "github.com/apache/pulsar-client-go/integration-tests/pb"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
+	pulsarpb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	gproto "google.golang.org/protobuf/proto"
 )
 
 func TestTableView(t *testing.T) {
@@ -1021,4 +1027,308 @@ func TestHandleMessageSkipsOnDecodeError(t *testing.T) {
 		"a subsequent successful message must update tv.data normally")
 	assert.Equal(t, 1, listenerCalls,
 		"listener must be called exactly once, only for the successful message")
+}
+
+// ---------------------------------------------------------------------------
+// Fakes for apache/pulsar-client-go#1716: they replace the client's lookup
+// service, RPC client and connection pool so that reader creation inside
+// newTableView can be driven without a broker. The first partition's reader
+// subscribes successfully; the next partition's connection fails, exactly
+// like a broker that rejects a subscribe or times out.
+// ---------------------------------------------------------------------------
+
+// tableViewLeakLookupService is a fake internal.LookupService that reports
+// the main topic as partitioned and every other topic as non-partitioned.
+type tableViewLeakLookupService struct {
+	mainTopic  string
+	partitions int
+}
+
+func (l *tableViewLeakLookupService) Lookup(string) (*internal.LookupResult, error) {
+	u, err := url.Parse("pulsar://fake-broker.local:6650")
+	if err != nil {
+		return nil, err
+	}
+	return &internal.LookupResult{LogicalAddr: u, PhysicalAddr: u}, nil
+}
+
+func (l *tableViewLeakLookupService) GetPartitionedTopicMetadata(
+	topic string) (*internal.PartitionedTopicMetadata, error) {
+	if topic == l.mainTopic {
+		return &internal.PartitionedTopicMetadata{Partitions: l.partitions}, nil
+	}
+	return &internal.PartitionedTopicMetadata{}, nil
+}
+
+func (l *tableViewLeakLookupService) GetTopicsOfNamespace(string, internal.GetTopicsOfNamespaceMode) ([]string, error) {
+	return nil, nil
+}
+
+func (l *tableViewLeakLookupService) GetSchema(string, []byte) (*internal.LookupSchema, error) {
+	return nil, fmt.Errorf("schema lookup is not expected")
+}
+
+func (l *tableViewLeakLookupService) GetBrokerAddress(string, bool) (*internal.LookupResult, error) {
+	return l.Lookup("")
+}
+
+func (l *tableViewLeakLookupService) ServiceNameResolver() *internal.ServiceNameResolver {
+	return nil
+}
+
+func (l *tableViewLeakLookupService) Close() {}
+
+// tableViewLeakConnPool is a fake internal.ConnectionPool that hands out at
+// most serveBudget connections; after that every GetConnection fails.
+type tableViewLeakConnPool struct {
+	mu          sync.Mutex
+	serveBudget int
+	conns       []*tableViewLeakConn
+	rrIdx       int32
+}
+
+func (p *tableViewLeakConnPool) GetConnection(_, _ *url.URL, _ int32) (internal.Connection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.serveBudget > 0 {
+		p.serveBudget--
+		c := newTableViewLeakConn()
+		p.conns = append(p.conns, c)
+		return c, nil
+	}
+	return nil, fmt.Errorf("fake broker refused the connection for this partition")
+}
+
+func (p *tableViewLeakConnPool) GetConnections() map[string]internal.Connection {
+	return map[string]internal.Connection{}
+}
+
+func (p *tableViewLeakConnPool) GenerateRoundRobinIndex() int32 {
+	return atomic.AddInt32(&p.rrIdx, 1) - 1
+}
+
+func (p *tableViewLeakConnPool) Close() {}
+
+// tableViewLeakConn is a fake internal.Connection. It records the consumer
+// handlers added to and deleted from it, so a test can tell whether a
+// reader's consumer was closed.
+type tableViewLeakConn struct {
+	mu      sync.Mutex
+	added   map[uint64]bool
+	deleted map[uint64]bool
+	closed  bool
+	closeCh chan struct{}
+}
+
+func newTableViewLeakConn() *tableViewLeakConn {
+	return &tableViewLeakConn{
+		added:   map[uint64]bool{},
+		deleted: map[uint64]bool{},
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (c *tableViewLeakConn) SendRequest(_ context.Context, _ uint64, _ *pulsarpb.BaseCommand,
+	callback func(*pulsarpb.BaseCommand, error)) {
+	callback(nil, fmt.Errorf("unexpected request on the fake connection"))
+}
+
+func (c *tableViewLeakConn) SendRequestNoWait(_ context.Context, _ *pulsarpb.BaseCommand) error {
+	return nil
+}
+
+func (c *tableViewLeakConn) CloseRequest(uint64, error) {}
+
+func (c *tableViewLeakConn) WriteData(_ context.Context, _ internal.Buffer) {}
+
+func (c *tableViewLeakConn) RegisterListener(uint64, internal.ConnectionListener) error {
+	return nil
+}
+
+func (c *tableViewLeakConn) UnregisterListener(uint64) {}
+
+func (c *tableViewLeakConn) AddConsumeHandler(id uint64, _ internal.ConsumerHandler) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.added[id] = true
+	return nil
+}
+
+func (c *tableViewLeakConn) DeleteConsumeHandler(id uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deleted[id] = true
+}
+
+func (c *tableViewLeakConn) ID() string { return "fake-connection" }
+
+func (c *tableViewLeakConn) GetMaxMessageSize() int32 { return 5 * 1024 * 1024 }
+
+func (c *tableViewLeakConn) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		c.closed = true
+		close(c.closeCh)
+	}
+}
+
+func (c *tableViewLeakConn) WaitForClose() <-chan struct{} { return c.closeCh }
+
+func (c *tableViewLeakConn) IsProxied() bool { return false }
+
+// handlerDeleted reports whether DeleteConsumeHandler has been called for id,
+// which happens only when the reader's consumer goes through the close path.
+func (c *tableViewLeakConn) handlerDeleted(id uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deleted[id]
+}
+
+// tableViewLeakRPCClient is a fake internal.RPCClient that answers the
+// SUBSCRIBE, CLOSE_CONSUMER and GET_LAST_MESSAGE_ID requests a reader issues
+// and records which consumers subscribed and which were closed.
+type tableViewLeakRPCClient struct {
+	lookup internal.LookupService
+
+	mu         sync.Mutex
+	requestID  uint64
+	consumerID uint64
+	subscribed []uint64
+	closed     []uint64
+}
+
+func (r *tableViewLeakRPCClient) NewRequestID() uint64 {
+	return atomic.AddUint64(&r.requestID, 1)
+}
+
+func (r *tableViewLeakRPCClient) NewProducerID() uint64 {
+	return atomic.AddUint64(&r.requestID, 1)
+}
+
+func (r *tableViewLeakRPCClient) NewConsumerID() uint64 {
+	return atomic.AddUint64(&r.consumerID, 1)
+}
+
+func (r *tableViewLeakRPCClient) RequestToAnyBroker(uint64, pulsarpb.BaseCommand_Type,
+	gproto.Message) (*internal.RPCResult, error) {
+	return nil, fmt.Errorf("not supported by the fake RPC client")
+}
+
+func (r *tableViewLeakRPCClient) RequestToHost(*internal.ServiceNameResolver, uint64, pulsarpb.BaseCommand_Type,
+	gproto.Message) (*internal.RPCResult, error) {
+	return nil, fmt.Errorf("not supported by the fake RPC client")
+}
+
+func (r *tableViewLeakRPCClient) RequestWithCnxKeySuffix(*url.URL, *url.URL, int32, uint64,
+	pulsarpb.BaseCommand_Type, gproto.Message) (*internal.RPCResult, error) {
+	return nil, fmt.Errorf("not supported by the fake RPC client")
+}
+
+func (r *tableViewLeakRPCClient) Request(*url.URL, *url.URL, uint64, pulsarpb.BaseCommand_Type,
+	gproto.Message) (*internal.RPCResult, error) {
+	return nil, fmt.Errorf("not supported by the fake RPC client")
+}
+
+func (r *tableViewLeakRPCClient) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
+	_ pulsarpb.BaseCommand_Type, _ gproto.Message) error {
+	return nil
+}
+
+func (r *tableViewLeakRPCClient) RequestOnCnx(_ context.Context, cnx internal.Connection, _ uint64,
+	cmdType pulsarpb.BaseCommand_Type, message gproto.Message) (*internal.RPCResult, error) {
+	resp := &pulsarpb.BaseCommand{Type: pulsarpb.BaseCommand_SUCCESS.Enum()}
+	switch cmdType {
+	case pulsarpb.BaseCommand_SUBSCRIBE:
+		if sub, ok := message.(*pulsarpb.CommandSubscribe); ok {
+			r.mu.Lock()
+			r.subscribed = append(r.subscribed, sub.GetConsumerId())
+			r.mu.Unlock()
+		}
+	case pulsarpb.BaseCommand_CLOSE_CONSUMER:
+		if cmd, ok := message.(*pulsarpb.CommandCloseConsumer); ok {
+			r.mu.Lock()
+			r.closed = append(r.closed, cmd.GetConsumerId())
+			r.mu.Unlock()
+		}
+	case pulsarpb.BaseCommand_GET_LAST_MESSAGE_ID:
+		// An empty topic: the last message id converts to entry -1, so the
+		// reader's backlog scan finds nothing and stops immediately.
+		resp.GetLastMessageIdResponse = &pulsarpb.CommandGetLastMessageIdResponse{
+			LastMessageId: &pulsarpb.MessageIdData{
+				LedgerId: tableViewLeakU64(0),
+				EntryId:  tableViewLeakU64(math.MaxUint64), // -1 when read as int64
+			},
+		}
+	}
+	return &internal.RPCResult{Response: resp, Cnx: cnx}, nil
+}
+
+func (r *tableViewLeakRPCClient) LookupService(string) (internal.LookupService, error) {
+	return r.lookup, nil
+}
+
+func tableViewLeakU64(v uint64) *uint64 { return &v }
+
+// TestCreateTableViewClosesOpenedReadersWhenAPartitionFails reproduces
+// apache/pulsar-client-go#1716. When newTableView's initial partition update
+// check fails because newReader fails for one partition, the readers already
+// opened for the earlier partitions must be cancelled and closed - the same
+// cleanup Close() does. Before the fix they were leaked: each opened reader
+// keeps its full consumer (events loop, dispatcher, nack tracker) and its
+// watchReaderForNewMessages goroutine running forever, and the abandoned
+// TableViewImpl is kept alive by those goroutines.
+//
+// The test drives the failure without a broker: the lookup service reports a
+// two-partition topic, and the connection pool serves exactly one
+// subscription, so the second partition's reader creation fails while the
+// first one's reader is already open and watched.
+func TestCreateTableViewClosesOpenedReadersWhenAPartitionFails(t *testing.T) {
+	mainTopic := "persistent://public/default/tableview-issue-1716"
+
+	lookup := &tableViewLeakLookupService{mainTopic: mainTopic, partitions: 2}
+	rpc := &tableViewLeakRPCClient{lookup: lookup}
+	// Only one partition may subscribe successfully; the other one's reader
+	// creation fails, like a broker rejecting a subscribe or timing out.
+	pool := &tableViewLeakConnPool{serveBudget: 1}
+
+	c := &client{
+		cnxPool:       pool,
+		rpcClient:     rpc,
+		handlers:      internal.NewClientHandlers(),
+		lookupService: lookup,
+		metrics: internal.NewMetricsProvider(
+			int(MetricsCardinalityNamespace), map[string]string{}, prometheus.NewRegistry()),
+		memLimit:         internal.NewMemoryLimitController(64*1024*1024, 0.95),
+		operationTimeout: 5 * time.Second,
+		log:              log.DefaultNopLogger(),
+	}
+
+	tv, err := c.CreateTableView(TableViewOptions{Topic: mainTopic})
+	require.Error(t, err, "CreateTableView must fail when newReader fails for one partition")
+	assert.Nil(t, tv)
+	assert.ErrorContains(t, err, "create new reader failed",
+		"creation must fail at the per-partition reader step, not earlier")
+
+	// Trigger condition: exactly one partition's reader was opened before
+	// the failing partition. Map iteration order decides which one, but with
+	// a budget of one connection it is always exactly one.
+	rpc.mu.Lock()
+	subscribed := append([]uint64(nil), rpc.subscribed...)
+	rpc.mu.Unlock()
+	require.Len(t, subscribed, 1, "exactly one reader must have been opened before the failure")
+
+	pool.mu.Lock()
+	conns := append([]*tableViewLeakConn(nil), pool.conns...)
+	pool.mu.Unlock()
+	require.Len(t, conns, 1)
+
+	// Expected behaviour: the opened reader must be cleaned up, i.e. its
+	// consumer closed and its handler removed from the connection. A leaked
+	// reader is never closed, so this condition never becomes true.
+	require.Eventually(t, func() bool {
+		return conns[0].handlerDeleted(subscribed[0])
+	}, 5*time.Second, 50*time.Millisecond,
+		"the reader opened for the first partition was not closed after CreateTableView failed: "+
+			"its consumer %d is still subscribed (leaked reader kept alive by its goroutines)", subscribed[0])
 }
