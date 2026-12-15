@@ -148,8 +148,11 @@ func (r *dlqRouter) run() {
 }
 
 func (r *dlqRouter) close() {
-	// Cancel the context to stop the router, including a producer creation that is being retried
-	r.cancel()
+	// Cancel the context to stop the router, including a producer creation that is being retried.
+	// cancel is nil when the router was not created by the constructor (the router is not running).
+	if r.cancel != nil {
+		r.cancel()
+	}
 }
 
 func (r *dlqRouter) getProducer(schema Schema) Producer {
