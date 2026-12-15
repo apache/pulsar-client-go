@@ -111,8 +111,6 @@ func newMultiTopicConsumer(client *client, options ConsumerOptions, topics []str
 		for _, c := range mtc.consumers {
 			c.Close()
 		}
-		dlq.close()
-		rlq.close()
 		return nil, errs
 	}
 

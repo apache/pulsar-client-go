@@ -186,11 +186,13 @@ func newClient(options ClientOptions) (Client, error) {
 		options.ListenerName, tlsConfig, authProvider, toKeyValues(options.LookupProperties),
 		options.RequestRetryMaxBackoff)
 	if err != nil {
+		c.cnxPool.Close()
 		return nil, err
 	}
 
 	c.lookupService, err = c.rpcClient.LookupService("")
 	if err != nil {
+		c.cnxPool.Close()
 		return nil, err
 	}
 
@@ -200,6 +202,8 @@ func newClient(options ClientOptions) (Client, error) {
 		c.tcClient = newTransactionCoordinatorClientImpl(c)
 		err = c.tcClient.start()
 		if err != nil {
+			c.cnxPool.Close()
+			c.lookupService.Close()
 			return nil, err
 		}
 	}

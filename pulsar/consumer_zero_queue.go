@@ -268,11 +268,13 @@ func (z *zeroQueueConsumer) Close() {
 // with the supplied cause. The hook fires exactly once per consumer.
 func (z *zeroQueueConsumer) closeWithCause(err error) {
 	z.closeOnce.Do(func() {
+		// Close closeCh before taking the mutex: a Receive that is waiting holds
+		// the mutex until closeCh is closed, so it would otherwise block Close forever.
+		close(z.closeCh)
 		z.Lock()
 		defer z.Unlock()
 
 		z.pc.Close()
-		close(z.closeCh)
 		z.client.handlers.Del(z)
 		// The routers of an internal consumer of a multi-topic or regex consumer are
 		// shared with its siblings and closed by the parent consumer.
@@ -298,10 +300,7 @@ func (z *zeroQueueConsumer) Seek(msgID MessageID) error {
 		return err
 	}
 
-	// clear messageCh
-	for len(z.messageCh) > 0 {
-		<-z.messageCh
-	}
+	drainMessageCh(z.messageCh)
 
 	return nil
 }
@@ -316,10 +315,7 @@ func (z *zeroQueueConsumer) SeekByTime(time time.Time) error {
 		errs = errors.Wrap(newError(SeekFailed, err.Error()), msg)
 	}
 
-	// clear messageCh
-	for len(z.messageCh) > 0 {
-		<-z.messageCh
-	}
+	drainMessageCh(z.messageCh)
 
 	return errs
 }
