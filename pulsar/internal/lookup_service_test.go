@@ -657,3 +657,72 @@ func TestHttpGetPartitionedTopicMetadataSuccess(t *testing.T) {
 
 	assert.Equal(t, 1, tMetadata.Partitions)
 }
+
+type mockedSchemaHTTPClient struct {
+	response string
+}
+
+func (c *mockedSchemaHTTPClient) Close() {}
+
+func (c *mockedSchemaHTTPClient) Get(endpoint string, obj interface{}, _ map[string]string) error {
+	if !strings.Contains(endpoint, "/schemas/") {
+		return errors.New("not supported request")
+	}
+	return json.NewDecoder(strings.NewReader(c.response)).Decode(obj)
+}
+
+func httpGetSchema(t *testing.T, response string) (*LookupSchema, error) {
+	serviceNameResolver, err := NewPulsarServiceNameResolver("http://broker-1:8080")
+	require.NoError(t, err)
+	ls := NewHTTPLookupService(&mockedSchemaHTTPClient{response: response}, serviceNameResolver, false,
+		log.DefaultNopLogger(), NewMetricsProvider(4, map[string]string{}, prometheus.DefaultRegisterer))
+	return ls.GetSchema("persistent://public/default/my-topic", nil)
+}
+
+func TestHttpLookupGetSchemaKeyValue(t *testing.T) {
+	valueSchema := `{"type":"record","name":"Foo","fields":[{"name":"a","type":"int"}]}`
+	data, err := json.Marshal(`{"key":"","value":` + valueSchema + `}`)
+	require.NoError(t, err)
+
+	schema, err := httpGetSchema(t, `{"type":"KEY_VALUE","data":`+string(data)+`,`+
+		`"properties":{"key.schema.type":"STRING","value.schema.type":"AVRO"}}`)
+	require.NoError(t, err)
+
+	// The same layout as the schema data returned by the binary protocol.
+	expected := append([]byte{0, 0, 0, 0, 0, 0, 0, byte(len(valueSchema))}, valueSchema...)
+	assert.Equal(t, KeyValue, schema.SchemaType)
+	assert.Equal(t, expected, schema.Data)
+	assert.Equal(t, map[string]string{"key.schema.type": "STRING", "value.schema.type": "AVRO"}, schema.Properties)
+}
+
+func TestHttpLookupGetSchemaKeyValuePrimitive(t *testing.T) {
+	schema, err := httpGetSchema(t, `{"type":"KEY_VALUE","data":"{\"key\":\"\",\"value\":\"\"}"}`)
+	require.NoError(t, err)
+	assert.Equal(t, KeyValue, schema.SchemaType)
+	assert.Equal(t, []byte{0, 0, 0, 0, 0, 0, 0, 0}, schema.Data)
+}
+
+func TestHttpLookupGetSchemaKeyValueInvalidData(t *testing.T) {
+	_, err := httpGetSchema(t, `{"type":"KEY_VALUE","data":"{\"key\":\"\"}"}`)
+	assert.Error(t, err)
+}
+
+func TestHttpLookupGetSchemaDateTimeTypes(t *testing.T) {
+	for name, pbType := range map[string]pb.Schema_Type{
+		"DATE":            pb.Schema_Date,
+		"TIME":            pb.Schema_Time,
+		"TIMESTAMP":       pb.Schema_Timestamp,
+		"INSTANT":         pb.Schema_Instant,
+		"LOCAL_DATE":      pb.Schema_LocalDate,
+		"LOCAL_TIME":      pb.Schema_LocalTime,
+		"LOCAL_DATE_TIME": pb.Schema_LocalDateTime,
+	} {
+		t.Run(name, func(t *testing.T) {
+			schema, err := httpGetSchema(t, `{"type":"`+name+`","data":""}`)
+			require.NoError(t, err)
+			// The binary lookup returns the protocol type number as the schema type.
+			assert.Equal(t, SchemaType(pbType), schema.SchemaType)
+			assert.Empty(t, schema.Data)
+		})
+	}
+}

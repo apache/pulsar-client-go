@@ -97,7 +97,7 @@ func TestTxn_TCClient(t *testing.T) {
 //		1. Register 4 operation but only end 3 operations, the transaction can not be committed or aborted.
 //		2. Register 3 operation and end 3 operation the transaction can be committed and aborted.
 //		3. Register an operation and end the operation with an error,
-//		and then the state of the transaction should be replaced to errored.
+//		and then the transaction can not be committed, but can be aborted.
 //	3. The internal API, registerAckTopic and registerProducerTopic
 //		1. Register ack topic and send topic, and call http request to get the stats of the transaction
 //		to do verification.
@@ -150,11 +150,11 @@ func TestTxn_RegisterOpAndEndOp(t *testing.T) {
 	res = registerOpAndEndOp(t, tc, 3, 3, nil, false)
 	assert.Nil(t, res)
 	//3. Register an operation and end the operation with an error,
-	// and then the state of the transaction should be replaced to errored.
+	// and then the transaction can not be committed, but can be aborted.
 	res = registerOpAndEndOp(t, tc, 4, 4, errors.New(""), true)
 	assert.Equal(t, res.(*Error).Result(), InvalidStatus)
 	res = registerOpAndEndOp(t, tc, 4, 4, errors.New(""), false)
-	assert.Equal(t, res.(*Error).Result(), InvalidStatus)
+	assert.Nil(t, res)
 }
 
 // Test the internal API, registerAckTopic and registerProducerTopic
@@ -756,6 +756,46 @@ func TestTxn_SendAndAckRefusedAfterRetryableEndTxnError(t *testing.T) {
 					fmt.Sprintf("Commit should be refused after a failed Abort, got %v", err))
 				assert.Equal(t, TxnAborting, txn.GetState())
 			}
+		})
+	}
+}
+
+// TestTxn_CanceledRetryDoesNotSendEndTxn verifies that a Commit or Abort retry
+// whose context is already canceled never reaches the coordinator, even though
+// the operations of the transaction are complete, and that a live retry can
+// still end the transaction afterwards.
+// See https://github.com/apache/pulsar-client-go/issues/1687.
+func TestTxn_CanceledRetryDoesNotSendEndTxn(t *testing.T) {
+	for _, end := range []string{"Commit", "Abort"} {
+		t.Run(end, func(t *testing.T) {
+			txn, recorder := newRecordedTxn(t, newError(TimeoutError, "timeout"))
+			endTxn := txn.Commit
+			failed, retried := TxnCommitting, TxnCommitted
+			if end == "Abort" {
+				endTxn = txn.Abort
+				failed, retried = TxnAborting, TxnAborted
+			}
+			require.Error(t, endTxn(context.Background()))
+			require.Equal(t, failed, txn.GetState())
+			require.Len(t, recorder.snapshot(), 1)
+
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			// The wait for the operations picks at random when the context is already
+			// canceled and the operations are complete, so repeat it.
+			for i := 0; i < 100; i++ {
+				err := endTxn(canceled)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, failed, txn.GetState())
+			}
+			require.Len(t, recorder.snapshot(), 1, "a canceled retry must not send END_TXN")
+
+			// The canceled retries left the transaction retryable.
+			recorder.mu.Lock()
+			recorder.endErr = nil
+			recorder.mu.Unlock()
+			require.NoError(t, endTxn(context.Background()))
+			require.Equal(t, retried, txn.GetState())
 		})
 	}
 }

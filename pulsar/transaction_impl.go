@@ -59,14 +59,19 @@ type transaction struct {
 	opsFlow   chan bool
 	opsCount  atomic.Int32
 	opTimeout time.Duration
-	log       log.Logger
-
+	// opFailed records that a send or an acknowledgment of the transaction failed: the transaction
+	// can then be aborted, but not committed.
+	opFailed atomic.Bool
+	// endRejected records that the coordinator answered a commit or an abort of the transaction with
+	// TransactionNotFound or InvalidStatus: the transaction can then be neither committed nor aborted.
+	endRejected atomic.Bool
 	// endRetryable is set when Commit or Abort got an error from the transaction
 	// coordinator that does not end the transaction. The state then stays
 	// TxnCommitting or TxnAborting, because the coordinator may have processed the
 	// request, so sends and acks stay refused; only Commit or Abort may try again.
 	// It is only true while no Commit or Abort is running.
 	endRetryable atomic.Bool
+	log          log.Logger
 }
 
 func newTransaction(id TxnID, tcClient *transactionCoordinatorClient, timeout time.Duration) *transaction {
@@ -94,29 +99,52 @@ func (txn *transaction) GetState() TxnState {
 	return TxnState(txn.state.Load())
 }
 
+// Commit commits the transaction once its operations have completed. If one of them failed, before
+// or while Commit waits, Commit fails with InvalidStatus without asking the coordinator, and leaves
+// the transaction in TxnError, which Abort ends.
+//
+// If the coordinator answers with an error that does not end the transaction, such as a timeout,
+// the transaction stays in TxnCommitting and Commit or Abort can be called again.
 func (txn *transaction) Commit(ctx context.Context) error {
-	from, err := txn.startEndTxn(TxnCommitting, TxnCommitting)
-	if err != nil {
-		return err
+	from, ok := txn.startEndTxn(TxnCommitting, TxnCommitting)
+	if !ok {
+		return newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txn.state.Load())))
 	}
 
 	// Wait for all operations to complete
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.restoreEndTxn(from)
+		txn.restore(TxnCommitting, from)
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
-		txn.state.Store(int32(TxnTimeout))
+		if from == TxnOpen {
+			txn.state.CompareAndSwap(int32(TxnCommitting), int32(TxnTimeout))
+		} else {
+			txn.restore(TxnCommitting, from)
+		}
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
+	if ctx.Err() != nil {
+		// The select picks at random when both cases are ready: a canceled call must not send.
+		txn.opsFlow <- true
+		txn.restore(TxnCommitting, from)
+		return ctx.Err()
+	}
+	if txn.opFailed.Load() {
+		// Committing would leave out what the failed operation did.
+		txn.state.Store(int32(TxnError))
+		txn.opsFlow <- true
+		return newError(InvalidStatus, "A send or an acknowledgment of the transaction failed: abort it")
+	}
 	// Send commit transaction command to transaction coordinator
-	err = txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_COMMIT)
+	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_COMMIT)
 	if err == nil {
 		txn.state.Store(int32(TxnCommitted))
 	} else {
 		var e *Error
 		if errors.As(err, &e) && (e.Result() == TransactionNoFoundError || e.Result() == InvalidStatus) {
+			txn.endRejected.Store(true)
 			txn.state.Store(int32(TxnError))
 			return err
 		}
@@ -128,29 +156,55 @@ func (txn *transaction) Commit(ctx context.Context) error {
 	return err
 }
 
+// Abort aborts the transaction. It also aborts a transaction in TxnError whose send or
+// acknowledgment failed, which Commit refuses: the coordinator then ends it at once rather than when
+// it times out. It refuses a transaction in TxnError that the coordinator refused to end.
+//
+// If the coordinator answers with an error that does not end the transaction, such as a timeout,
+// the transaction stays in TxnAborting and Commit or Abort can be called again.
 func (txn *transaction) Abort(ctx context.Context) error {
-	from, err := txn.startEndTxn(TxnAborting, TxnCommitting, TxnAborting)
-	if err != nil {
-		return err
+	from, ok := txn.startEndTxn(TxnAborting, TxnCommitting, TxnAborting)
+	if !ok {
+		from = TxnError
+		if !txn.state.CompareAndSwap(int32(TxnError), int32(TxnAborting)) {
+			return abortRefusal(TxnState(txn.state.Load()))
+		}
+		// The flags are read once Abort holds the transaction, which no other Commit or Abort can
+		// end meanwhile.
+		if !txn.opFailed.Load() || txn.endRejected.Load() {
+			txn.state.CompareAndSwap(int32(TxnAborting), int32(TxnError))
+			return abortRefusal(TxnError)
+		}
 	}
 
 	// Wait for all operations to complete
 	select {
 	case <-txn.opsFlow:
 	case <-ctx.Done():
-		txn.restoreEndTxn(from)
+		txn.restore(TxnAborting, from)
 		return ctx.Err()
 	case <-time.After(txn.opTimeout):
-		txn.state.Store(int32(TxnTimeout))
+		if from == TxnOpen {
+			txn.state.CompareAndSwap(int32(TxnAborting), int32(TxnTimeout))
+		} else {
+			txn.restore(TxnAborting, from)
+		}
 		return newError(TimeoutError, "There are some operations that are not completed after the timeout.")
 	}
+	if ctx.Err() != nil {
+		// The select picks at random when both cases are ready: a canceled call must not send.
+		txn.opsFlow <- true
+		txn.restore(TxnAborting, from)
+		return ctx.Err()
+	}
 	// Send abort transaction command to transaction coordinator
-	err = txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_ABORT)
+	err := txn.tcClient.endTxn(&txn.txnID, pb.TxnAction_ABORT)
 	if err == nil {
 		txn.state.Store(int32(TxnAborted))
 	} else {
 		var e *Error
 		if errors.As(err, &e) && (e.Result() == TransactionNoFoundError || e.Result() == InvalidStatus) {
+			txn.endRejected.Store(true)
 			txn.state.Store(int32(TxnError))
 			return err
 		}
@@ -164,10 +218,11 @@ func (txn *transaction) Abort(ctx context.Context) error {
 
 // startEndTxn moves the transaction to the state `to` before it is committed or
 // aborted, and returns the state it moved from. It accepts TxnOpen, or one of
-// retryFrom when an earlier Commit or Abort got a retryable error.
-func (txn *transaction) startEndTxn(to TxnState, retryFrom ...TxnState) (TxnState, error) {
+// retryFrom when an earlier Commit or Abort got a retryable error. It reports false
+// and changes nothing if the state does not allow it.
+func (txn *transaction) startEndTxn(to TxnState, retryFrom ...TxnState) (TxnState, bool) {
 	if txn.state.CompareAndSwap(int32(TxnOpen), int32(to)) {
-		return TxnOpen, nil
+		return TxnOpen, true
 	}
 	// Taking the flag first lets only one retry run, and no other Commit or Abort
 	// can change the state while the flag is taken.
@@ -175,20 +230,36 @@ func (txn *transaction) startEndTxn(to TxnState, retryFrom ...TxnState) (TxnStat
 		from := TxnState(txn.state.Load())
 		if slices.Contains(retryFrom, from) {
 			txn.state.Store(int32(to))
-			return from, nil
+			return from, true
 		}
 		txn.endRetryable.Store(true)
 	}
-	return 0, newError(InvalidStatus, txnStateErrorMessage(TxnOpen, TxnState(txn.state.Load())))
+	return 0, false
 }
 
-// restoreEndTxn puts back the state that startEndTxn moved from, when Commit or
-// Abort returns before sending the request to the transaction coordinator.
-func (txn *transaction) restoreEndTxn(from TxnState) {
-	txn.state.Store(int32(from))
-	if from != TxnOpen {
+// restore puts the state of a Commit or an Abort that did not end the transaction back from during
+// to from, the state it came from. A transaction that came from TxnOpen goes to TxnError instead if
+// one of its operations failed meanwhile, which endSendOrAckOp could not record while the state
+// was during. A transaction that came from TxnCommitting or TxnAborting can be retried again.
+func (txn *transaction) restore(during, from TxnState) {
+	if !txn.state.CompareAndSwap(int32(during), int32(from)) {
+		return
+	}
+	switch from {
+	case TxnOpen:
+		if txn.opFailed.Load() {
+			txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnError))
+		}
+	case TxnCommitting, TxnAborting:
 		txn.endRetryable.Store(true)
 	}
+}
+
+// abortRefusal returns the error of an Abort that a transaction in state refuses.
+func abortRefusal(state TxnState) error {
+	return newError(InvalidStatus, fmt.Sprintf(
+		"Expected transaction state: TxnOpen, or TxnError after a failed send or acknowledgment, actual: %s",
+		state))
 }
 
 func (txn *transaction) registerSendOrAckOp() error {
@@ -207,9 +278,12 @@ func (txn *transaction) registerSendOrAckOp() error {
 	return nil
 }
 
+// endSendOrAckOp ends an operation that registerSendOrAckOp registered. An operation that failed
+// moves an open transaction to TxnError; a Commit or an Abort in progress finds it recorded.
 func (txn *transaction) endSendOrAckOp(err error) {
 	if err != nil {
-		txn.state.Store(int32(TxnError))
+		txn.opFailed.Store(true)
+		txn.state.CompareAndSwap(int32(TxnOpen), int32(TxnError))
 	}
 	if txn.opsCount.Add(-1) == 0 {
 		// This means there are no pending send/ack requests
