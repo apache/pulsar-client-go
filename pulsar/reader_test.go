@@ -1081,11 +1081,22 @@ func TestReaderHasNextRetryFailed(t *testing.T) {
 	c := make(chan interface{})
 	defer close(c)
 
-	// Close the consumer events loop and assign a mock eventsCh
+	// Replace the partition consumer by one whose eventsCh is the mock below and whose closeCh stays
+	// open, so that the mock plays a live events loop. The real consumer is closed first; its
+	// goroutines are never written to.
 	pc := r.(*reader).c.partitionConsumers()[0]
 	pc.Close()
-	pc.state.Store(consumerReady)
-	pc.eventsCh = c
+	mock := &partitionConsumer{
+		eventsCh:          c,
+		closeCh:           make(chan struct{}),
+		options:           pc.options,
+		metrics:           pc.metrics,
+		log:               pc.log,
+		client:            pc.client,
+		backoffPolicyFunc: pc.backoffPolicyFunc,
+	}
+	mock.setConsumerState(consumerReady)
+	r.(*reader).c.consumers.Store([]*partitionConsumer{mock})
 
 	go func() {
 		for e := range c {

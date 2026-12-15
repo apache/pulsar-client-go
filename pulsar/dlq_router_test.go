@@ -173,6 +173,32 @@ func TestDlqForwardKeepsBase64EncodedKeyFlag(t *testing.T) {
 	assert.Equal(t, "AQID", mm.GetPartitionKey())
 }
 
+// A zero-length binary key (Java keyBytes(new byte[0])) is a present key: the forwarded message
+// keeps the empty partition_key and the partition_key_b64_encoded flag, while a message without
+// a key stays unkeyed.
+func TestForwardedEmptyBinaryKeyIsKept(t *testing.T) {
+	seqID := uint64(0)
+	producer := &partitionProducer{sequenceIDGenerator: &seqID}
+
+	keyed := &ProducerMessage{Payload: []byte("hello"), keyBase64Encoded: true}
+	smm := producer.genSingleMessageMetadataInBatch(keyed, len(keyed.Payload))
+	assert.NotNil(t, smm.PartitionKey)
+	assert.Equal(t, "", smm.GetPartitionKey())
+	assert.True(t, smm.GetPartitionKeyB64Encoded())
+	mm := producer.genMetadata(keyed, len(keyed.Payload), time.Time{})
+	assert.NotNil(t, mm.PartitionKey)
+	assert.Equal(t, "", mm.GetPartitionKey())
+	assert.True(t, mm.GetPartitionKeyB64Encoded())
+
+	unkeyed := &ProducerMessage{Payload: []byte("hello")}
+	smm = producer.genSingleMessageMetadataInBatch(unkeyed, len(unkeyed.Payload))
+	assert.Nil(t, smm.PartitionKey)
+	assert.False(t, smm.GetPartitionKeyB64Encoded())
+	mm = producer.genMetadata(unkeyed, len(unkeyed.Payload), time.Time{})
+	assert.Nil(t, mm.PartitionKey)
+	assert.False(t, mm.GetPartitionKeyB64Encoded())
+}
+
 // A message that cannot be decrypted and is consumed as it is (ConsumerCryptoFailureActionConsume)
 // keeps the partition_key_b64_encoded flag too.
 func TestUndecryptedMessageKeepsBase64EncodedKeyFlag(t *testing.T) {

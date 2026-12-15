@@ -1092,7 +1092,8 @@ func (p *partitionProducer) genMetadata(msg *ProducerMessage,
 		mm.EventTime = proto.Uint64(internal.TimestampMillis(msg.EventTime))
 	}
 
-	if msg.Key != "" {
+	// A zero-length binary key is base64-encoded to an empty string but is still a present key.
+	if msg.Key != "" || msg.keyBase64Encoded {
 		mm.PartitionKey = proto.String(msg.Key)
 		if msg.keyBase64Encoded {
 			mm.PartitionKeyB64Encoded = proto.Bool(true)
@@ -1180,7 +1181,8 @@ func (p *partitionProducer) genSingleMessageMetadataInBatch(
 		smm.EventTime = proto.Uint64(internal.TimestampMillis(msg.EventTime))
 	}
 
-	if msg.Key != "" {
+	// A zero-length binary key is base64-encoded to an empty string but is still a present key.
+	if msg.Key != "" || msg.keyBase64Encoded {
 		smm.PartitionKey = proto.String(msg.Key)
 		if msg.keyBase64Encoded {
 			smm.PartitionKeyB64Encoded = proto.Bool(true)
