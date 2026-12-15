@@ -83,6 +83,9 @@ func newTableView(client *client, options TableViewOptions) (TableView, error) {
 
 	// Do an initial round of partition update check to make sure we can populate the partition readers
 	if err := tv.partitionUpdateCheck(); err != nil {
+		// Release the readers that were already opened for earlier partitions,
+		// otherwise they and their watcher goroutines leak.
+		tv.Close()
 		return nil, err
 	}
 	go tv.periodicPartitionUpdateCheck()
