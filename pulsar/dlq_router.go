@@ -164,6 +164,11 @@ func (r *dlqRouter) getProducer(schema Schema) Producer {
 	// Retry to create producer indefinitely
 	bo := r.backOffPolicyFunc()
 	opFn := func() (Producer, error) {
+		// Retry calls opFn once before it looks at the context, so a router that was closed
+		// before getting here must not start another producer creation.
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
 		opt := r.policy.ProducerOptions
 		opt.Topic = r.policy.DeadLetterTopic
 		opt.Schema = schema

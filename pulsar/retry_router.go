@@ -150,6 +150,11 @@ func (r *retryRouter) getProducer() Producer {
 	// Retry to create producer indefinitely
 	bo := r.backOffPolicyFunc()
 	opFn := func() (Producer, error) {
+		// Retry calls opFn once before it looks at the context, so a router that was closed
+		// before getting here must not start another producer creation.
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
 		opt := r.policy.ProducerOptions
 		opt.Topic = r.policy.RetryLetterTopic
 		// the origin code sets to LZ4 compression with no options

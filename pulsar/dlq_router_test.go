@@ -62,3 +62,22 @@ func TestDlqRouterStopsRetryingProducerCreationAfterClose(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 }
+
+// TestDlqRouterDoesNotCreateProducerAfterClose verifies that a router that was closed
+// before it reached the producer creation does not start a creation for the message
+// it is holding.
+func TestDlqRouterDoesNotCreateProducerAfterClose(t *testing.T) {
+	client := &failingProducerClient{attempts: make(chan int64, 32)}
+	policy := &DLQPolicy{
+		MaxDeliveries:   3,
+		DeadLetterTopic: "persistent://public/default/dlq-topic",
+	}
+	backOff := func() backoff.Policy { return &fixedBackoff{d: 500 * time.Millisecond} }
+
+	dlq, err := newDlqRouter(client, policy, "topic", "sub", "consumer", backOff, plog.DefaultNopLogger())
+	require.NoError(t, err)
+	dlq.close()
+
+	require.Nil(t, dlq.getProducer(nil))
+	require.Zero(t, client.calls.Load(), "the DLQ router created a producer after it was closed")
+}
