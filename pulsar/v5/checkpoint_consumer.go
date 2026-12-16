@@ -699,7 +699,7 @@ func (c *CheckpointConsumer[T]) Checkpoint() Checkpoint {
 
 // detachedID returns a copy of id that holds no reference to the v4 consumer that returned id.
 func detachedID(id pulsar.MessageID) pulsar.MessageID {
-	if cp, err := pulsar.DeserializeMessageID(id.Serialize()); err == nil {
+	if cp, err := decodeCheckpointID(id.Serialize()); err == nil {
 		return cp
 	}
 	return id // not reached: what Serialize returns deserializes

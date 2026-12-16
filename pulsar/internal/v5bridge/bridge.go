@@ -113,6 +113,9 @@ var (
 	SubscribeSegment      func(client any, options any, seg SegmentConsumerOptions) (any, error)
 	// CreateSegmentReader takes a pulsar.ReaderOptions and returns a pulsar.Reader of one segment.
 	CreateSegmentReader func(client any, options any, seg SegmentConsumerOptions) (any, error)
+	// CheckpointMessageID returns a detached pulsar.MessageID that retains the first chunk of a
+	// chunked message so that the checkpoint can serialize both ends of the message.
+	CheckpointMessageID func(id *pb.MessageIdData) any
 	// ReachedEndOfTopic reports whether the broker told the reader, made by CreateSegmentReader, that
 	// it has read every message of its terminated topic; false for anything else.
 	ReachedEndOfTopic func(reader any) bool

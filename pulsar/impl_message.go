@@ -206,14 +206,17 @@ func deserializeMessageID(data []byte) (MessageID, error) {
 	if err != nil {
 		return nil, err
 	}
-	id := newMessageID(
-		int64(msgID.GetLedgerId()),
-		int64(msgID.GetEntryId()),
-		msgID.GetBatchIndex(),
-		msgID.GetPartition(),
-		msgID.GetBatchSize(),
-	)
-	return id, nil
+	return messageIDFromData(msgID), nil
+}
+
+func messageIDFromData(id *pb.MessageIdData) *messageID {
+	return &messageID{
+		ledgerID:     int64(id.GetLedgerId()),
+		entryID:      int64(id.GetEntryId()),
+		batchIdx:     id.GetBatchIndex(),
+		partitionIdx: id.GetPartition(),
+		batchSize:    id.GetBatchSize(),
+	}
 }
 
 func newMessageID(ledgerID int64, entryID int64, batchIdx int32, partitionIdx int32, batchSize int32) MessageID {

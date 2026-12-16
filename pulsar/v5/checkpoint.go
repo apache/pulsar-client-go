@@ -23,7 +23,11 @@ import (
 	"slices"
 	"strconv"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/apache/pulsar-client-go/pulsar"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/internal/v5bridge"
 )
 
 type checkpointKind uint8
@@ -158,11 +162,24 @@ func (r *idReader) readPositions() (Checkpoint, error) {
 		if err != nil {
 			return Checkpoint{}, err
 		}
-		id, err := r.v4ID("message id")
+		raw, err := r.block("message id")
 		if err != nil {
 			return Checkpoint{}, err
+		}
+		id, err := decodeCheckpointID(raw)
+		if err != nil {
+			return Checkpoint{}, r.fail("bad message id", err)
 		}
 		positions[seg] = id
 	}
 	return Checkpoint{kind: checkpointPositions, positions: positions}, nil
+}
+
+// decodeCheckpointID preserves the first chunk id that pulsar.DeserializeMessageID discards.
+func decodeCheckpointID(raw []byte) (pulsar.MessageID, error) {
+	var id pb.MessageIdData
+	if err := proto.Unmarshal(raw, &id); err != nil {
+		return nil, err
+	}
+	return v5bridge.CheckpointMessageID(&id).(pulsar.MessageID), nil
 }
