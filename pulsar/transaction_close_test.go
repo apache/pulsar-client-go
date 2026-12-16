@@ -349,3 +349,30 @@ func TestTransactionRetryFailsWhenHandlerCloses(t *testing.T) {
 			"the error must go to the caller instead of queueing the request again")
 	})
 }
+
+// When the connection and the handler are closed at the same time, the connection watcher may
+// pick the connection signal after the event loop has returned. It must exit instead of blocking
+// on the send to connectClosedCh forever.
+func TestTransactionConnectionWatcherExitsWhenHandlerCloses(t *testing.T) {
+	h := &transactionHandler{
+		closeCh:         make(chan any),
+		connectClosedCh: make(chan *connectionClosed),
+	}
+	h.close()
+	connClosed := make(chan struct{})
+	close(connClosed)
+
+	// Both channels are ready and select picks randomly, so repeat to cover both branches.
+	for i := 0; i < 100; i++ {
+		done := make(chan struct{})
+		go func() {
+			h.watchConnectionClose(connClosed)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("connection watcher is blocked after the handler was closed")
+		}
+	}
+}

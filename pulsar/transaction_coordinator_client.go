@@ -106,17 +106,25 @@ func (t *transactionHandler) grabConn() error {
 		return err
 	}
 
-	go func() {
-		select {
-		case <-t.closeCh:
-			return
-		case <-res.Cnx.WaitForClose():
-			t.connectClosedCh <- &connectionClosed{}
-		}
-	}()
+	go t.watchConnectionClose(res.Cnx.WaitForClose())
 	t.conn.Store(res.Cnx)
 	t.log.Infof("Transaction handler with transaction coordinator id %d connected", t.partition)
 	return nil
+}
+
+// watchConnectionClose notifies the event loop when the connection is closed. Once the handler
+// is closed the event loop has returned and nobody receives the notification, so the watcher
+// must give up instead of blocking on the send.
+func (t *transactionHandler) watchConnectionClose(connClosed <-chan struct{}) {
+	select {
+	case <-t.closeCh:
+		return
+	case <-connClosed:
+		select {
+		case t.connectClosedCh <- &connectionClosed{}:
+		case <-t.closeCh:
+		}
+	}
 }
 
 func (t *transactionHandler) getConn() internal.Connection {
