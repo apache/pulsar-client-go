@@ -449,6 +449,106 @@ func TestReconnectCancelledByCloseIsNotCountedAsFailure(t *testing.T) {
 	assert.False(t, parentClosed.Load(), "a reconnect cancelled by Close() must not close the parent consumer")
 }
 
+// TestSeekAfterConsumerClosedReturnsError verifies that the parent consumer's
+// Seek and SeekByTime return an error once the consumer has closed, instead of
+// blocking forever: the dispatcher goroutine has exited, so nobody receives
+// from dispatcherSeekingControlCh any more, and pauseDispatchMessage must not
+// wait for it. The partition consumer itself already rejects the seek with
+// "failed to seek by closing or closed consumer"; the parent consumer must
+// reach that check instead of hanging before it.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1662
+func TestSeekAfterConsumerClosedReturnsError(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	pool := &grabConnMockPool{cnx: cnx}
+
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	c := &client{
+		cnxPool:   pool,
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+		memLimit:  memLimit,
+	}
+
+	opts := &partitionConsumerOpts{
+		topic:                 "persistent://public/default/test",
+		subscription:          "sub",
+		autoReceiverQueueSize: true,
+		receiverQueueSize:     1000,
+	}
+	pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+		newTestMetrics(), true)
+	require.NoError(t, err)
+
+	// Wrap the partition consumer in a parent consumer, the way newInternalConsumer does.
+	parent := &consumer{messageCh: make(chan ConsumerMessage, 10)}
+	parent.consumers.Store([]*partitionConsumer{pc})
+
+	pc.Close()
+	<-pc.closeCh
+
+	// The dispatcher goroutine returns once it observes the closed closeCh. Wait
+	// until it provably no longer receives on dispatcherSeekingControlCh: the
+	// non-blocking send below only succeeds while the dispatcher is parked on the
+	// channel in its select, and once closeCh is closed the dispatcher can no
+	// longer park, so consecutive misses mean it has exited.
+	deadline := time.Now().Add(10 * time.Second)
+	misses := 0
+	for misses < 3 {
+		select {
+		case pc.dispatcherSeekingControlCh <- struct{}{}:
+			// The dispatcher was still parked; it returns via the closed closeCh
+			// at its next select evaluation. Keep waiting for it to exit.
+			misses = 0
+		default:
+			misses++
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the dispatcher did not exit within 10s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Control: the partition consumer itself rejects a seek on a closed consumer
+	// immediately. The parent consumer must not block before reaching that check.
+	pcSeekDone := make(chan error, 1)
+	go func() { pcSeekDone <- pc.Seek(EarliestMessageID()) }()
+	select {
+	case err := <-pcSeekDone:
+		assert.Error(t, err, "pc.Seek on a closed consumer should return an error")
+	case <-time.After(5 * time.Second):
+		t.Fatal("pc.Seek blocked on a closed consumer")
+	}
+
+	for _, tc := range []struct {
+		name string
+		seek func() error
+	}{
+		{"Seek", func() error { return parent.Seek(EarliestMessageID()) }},
+		{"SeekByTime", func() error { return parent.SeekByTime(time.Now()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seekDone := make(chan error, 1)
+			go func() { seekDone <- tc.seek() }()
+			select {
+			case err := <-seekDone:
+				// The expected behaviour: report the closed consumer instead of
+				// waiting for a dispatcher that has exited.
+				assert.Error(t, err, "parent consumer seek on a closed consumer should return an error")
+			case <-time.After(5 * time.Second):
+				t.Fatalf("consumer.%s blocked forever after the consumer closed", tc.name)
+			}
+		})
+	}
+}
+
 // blockingInterceptor blocks BeforeConsume until release is closed.
 type blockingInterceptor struct {
 	entered chan struct{}
@@ -1671,6 +1771,8 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connec
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
 		return &internal.RPCResult{}, nil
+	case pb.BaseCommand_SEEK:
+		return &internal.RPCResult{}, nil
 	case pb.BaseCommand_SUBSCRIBE:
 		// handled below
 	default:
@@ -2312,6 +2414,109 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]uint32(nil), r.permits...)
+}
+
+// getMetricValue sums all samples of the named counter or gauge metric in the
+// registry. It returns 0 when the metric has no samples.
+func getMetricValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	assert.NoError(t, err)
+	var value float64
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			if counter := m.GetCounter(); counter != nil {
+				value += counter.GetValue()
+			} else if gauge := m.GetGauge(); gauge != nil {
+				value += gauge.GetValue()
+			}
+		}
+	}
+	return value
+}
+
+// TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter verifies that
+// pulsar_client_consumer_dlq_messages goes up only when a message is actually
+// handed to the DLQ router, not when the dispatcher merely decides that it
+// should. The dispatcher counts the message before it blocks sending it on the
+// router's channel; if that hand-over is dropped first (a connection event, a
+// queue clear, or a close), the broker redelivers the message and it is counted
+// again, so the counter over-reports exactly when the DLQ topic is slow.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1670
+func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	// A DLQ router with a policy whose channel nobody reads yet, like a router
+	// that is still creating its producer: the dispatcher blocks when it tries
+	// to hand a message to the DLQ.
+	dlq := &dlqRouter{
+		policy:    &DLQPolicy{MaxDeliveries: 1, DeadLetterTopic: "persistent://public/default/dlq"},
+		messageCh: make(chan ConsumerMessage),
+		log:       log.DefaultNopLogger(),
+	}
+	pc := &partitionConsumer{
+		client: &client{
+			memLimit: internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+			log:      log.DefaultNopLogger(),
+		},
+		options: &partitionConsumerOpts{
+			topic:        "persistent://public/default/test",
+			subscription: "sub",
+		},
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		compressionProviders:       sync.Map{},
+		messageCh:                  make(chan ConsumerMessage, 1),
+		closeCh:                    make(chan struct{}),
+		connectedCh:                make(chan uint64, 1),
+		dispatcherSeekingControlCh: make(chan struct{}),
+		clearQueueCh:               make(chan func(id *trackingMessageID)),
+		dlq:                        dlq,
+		metrics: internal.NewMetricsProvider(4, map[string]string{}, registry).
+			GetLeveledMetrics("persistent://public/default/test"),
+		decryptor: crypto.NewNoopDecryptor(),
+		log:       log.DefaultNopLogger(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	pc.startDispatcher()
+	defer close(pc.closeCh)
+
+	// Deliver a message that already reached the DLQ policy's max deliveries.
+	require.NoError(t, pc.MessageReceived(&pb.CommandMessage{RedeliveryCount: proto.Uint32(1)},
+		internal.NewBufferWrapper(rawCompatSingleMessage)))
+
+	// Wait until the dispatcher took the batch off the queue. It then routes the
+	// message to the DLQ and blocks on the router's channel, which nothing reads
+	// yet. The prefetched gauge is not used here because when it is decremented
+	// depends on where the dispatcher releases it.
+	require.Eventually(t, func() bool {
+		return len(pc.queueCh) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// The message has not been handed to the DLQ router yet, so it must not be
+	// counted yet. Counting it here over-reports it if the hand-over is dropped
+	// and the message is redelivered.
+	require.Equal(t, float64(0),
+		getMetricValue(t, registry, "pulsar_client_consumer_dlq_messages"),
+		"dlq_messages must not be incremented before the message is handed to the DLQ router")
+
+	// Hand the message to the DLQ router.
+	select {
+	case <-dlq.messageCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("message was not handed to the DLQ router")
+	}
+
+	// Now that it was handed over, it must be counted exactly once.
+	assert.Eventually(t, func() bool {
+		return getMetricValue(t, registry, "pulsar_client_consumer_dlq_messages") == 1
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 // Issue 1657: Close() must return even when the consumer's event queue is full.

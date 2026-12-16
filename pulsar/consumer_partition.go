@@ -317,7 +317,12 @@ type partitionConsumer struct {
 // This method will be called When the parent consumer performs the seek operation.
 // After the seek operation, the dispatcher will continue dispatching messages automatically.
 func (pc *partitionConsumer) pauseDispatchMessage() {
-	pc.dispatcherSeekingControlCh <- struct{}{}
+	select {
+	case pc.dispatcherSeekingControlCh <- struct{}{}:
+	case <-pc.closeCh:
+		// The dispatcher has exited, so nobody receives from the channel.
+		// Seek and SeekByTime report the closed consumer.
+	}
 }
 
 func (pc *partitionConsumer) Topic() string {
@@ -1368,6 +1373,7 @@ func (pc *partitionConsumer) requestSeek(msgID *messageID) error {
 	pc.lastDequeuedMsg = nil
 	pc.seekMessageID.set(toTrackingMessageID(msgID))
 	pc.clearQueueAndGetNextMessage()
+	pc.clearZeroQueueMessageCh()
 	return nil
 }
 
@@ -1442,6 +1448,19 @@ func (pc *partitionConsumer) internalSeekByTime(seek *seekByTimeRequest) {
 	pc.lastDequeuedMsg = nil
 	pc.hasSoughtByTime.Store(true)
 	pc.clearQueueAndGetNextMessage()
+	pc.clearZeroQueueMessageCh()
+}
+
+// clearZeroQueueMessageCh discards the messages of a zero-queue consumer that wait in messageCh when
+// a seek succeeds. It runs on the events loop, before the seek returns, so it cannot discard a message
+// of the new position: the reconnect that grants the permit of a pending Receive again runs on the
+// same loop, after the seek. A pending Receive may take a message from messageCh at the same time,
+// which drainMessageCh tolerates.
+func (pc *partitionConsumer) clearZeroQueueMessageCh() {
+	if !pc.isZeroQueueConsumer() {
+		return
+	}
+	drainMessageCh(pc.messageCh)
 }
 
 func (pc *partitionConsumer) internalAck(req *ackRequest) {
@@ -2312,6 +2331,7 @@ func (pc *partitionConsumer) dispatcher() {
 		var messageCh chan ConsumerMessage
 		var nextMessage ConsumerMessage
 		var nextMessageSize int
+		var sendToDlq bool
 
 		// are there more messages to send?
 		if len(messages) > 0 {
@@ -2346,7 +2366,7 @@ func (pc *partitionConsumer) dispatcher() {
 							msgID:            messages[0].msgID,
 						},
 					}
-					pc.metrics.DlqCounter.Inc()
+					sendToDlq = true
 					messageCh = pc.dlq.Chan()
 				} else {
 					// pass the message to application channel
@@ -2393,6 +2413,11 @@ func (pc *partitionConsumer) dispatcher() {
 
 		// if the messageCh is nil or the messageCh is full this will not be selected
 		case messageCh <- nextMessage:
+			// count the message only once it is handed to the DLQ router,
+			// a message dropped before that is redelivered and counted again
+			if sendToDlq {
+				pc.metrics.DlqCounter.Inc()
+			}
 			pc.releasePrefetched(messages[:1])
 			// allow this message to be garbage collected
 			messages[0] = nil

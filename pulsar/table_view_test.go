@@ -21,8 +21,10 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1027,6 +1029,114 @@ func TestHandleMessageSkipsOnDecodeError(t *testing.T) {
 		"a subsequent successful message must update tv.data normally")
 	assert.Equal(t, 1, listenerCalls,
 		"listener must be called exactly once, only for the successful message")
+}
+
+// TestTableViewCloseDoesNotBlockOnPartitionUpdateCheck verifies that Close() does not wait for the partition update
+// check to finish draining the backlog of a newly found partition.
+func TestTableViewCloseDoesNotBlockOnPartitionUpdateCheck(t *testing.T) {
+	const (
+		initialPartitions = 3
+		totalPartitions   = 4
+		backlogCount      = 10
+		closeBudget       = 3 * time.Second
+	)
+
+	client, err := NewClient(ClientOptions{URL: lookupURL})
+	require.NoError(t, err)
+	defer client.Close()
+
+	topic := newTopicName()
+	partitionsURL := adminURL + "/admin/v2/persistent/public/default/" + topic + "/partitions"
+	makeHTTPCall(t, http.MethodPut, partitionsURL, strconv.Itoa(initialPartitions))
+	t.Cleanup(func() {
+		req, err := http.NewRequest(http.MethodDelete, partitionsURL+"?force=true", nil)
+		if err != nil {
+			return
+		}
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			_ = res.Body.Close()
+		}
+	})
+
+	schema := NewStringSchema(nil)
+	valuePtr := ""
+	// The interval is long, so that the test decides when the next partition update check runs.
+	tv, err := client.CreateTableView(TableViewOptions{
+		Topic:                        topic,
+		Schema:                       schema,
+		SchemaValueType:              reflect.TypeOf(&valuePtr),
+		AutoUpdatePartitionsInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	// tv.Close() is the subject of the test, so it is not deferred.
+	tvImpl, ok := tv.(*TableViewImpl)
+	require.True(t, ok)
+
+	// The listener runs in the partition update check while it drains the backlog of the new partition. Blocking it
+	// keeps the drain pending, however fast the broker is.
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDrain) }) }
+	require.NoError(t, tv.ForEachAndListen(func(_ string, _ interface{}) error {
+		startedOnce.Do(func() { close(drainStarted) })
+		<-releaseDrain
+		return nil
+	}))
+
+	// The new partition has no reader until the next partition update check.
+	makeHTTPCall(t, http.MethodPost, partitionsURL, strconv.Itoa(totalPartitions))
+	require.Eventually(t, func() bool {
+		partitions, err := client.TopicPartitions(topic)
+		return err == nil && len(partitions) == totalPartitions
+	}, 10*time.Second, 100*time.Millisecond)
+
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic:  fmt.Sprintf("%s-partition-%d", topic, totalPartitions-1),
+		Schema: schema,
+	})
+	require.NoError(t, err)
+	defer producer.Close()
+	for i := 0; i < backlogCount; i++ {
+		_, err := producer.Send(context.Background(), &ProducerMessage{
+			Key:   fmt.Sprintf("key-%d", i),
+			Value: "value",
+		})
+		require.NoError(t, err)
+	}
+
+	checkDone := make(chan struct{})
+	// Registered after the producer's deferred Close, so that it runs first.
+	defer func() {
+		release()
+		select {
+		case <-checkDone:
+		case <-time.After(30 * time.Second):
+			t.Log("the partition update check did not finish within 30s after the listener was released")
+		}
+	}()
+	go func() {
+		defer close(checkDone)
+		_ = tvImpl.partitionUpdateCheck()
+	}()
+
+	select {
+	case <-drainStarted:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the partition update check did not start draining the new partition")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		tv.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(closeBudget):
+		t.Fatalf("tv.Close() did not return within %v while the partition update check was draining a new partition",
+			closeBudget)
+	}
 }
 
 // ---------------------------------------------------------------------------
