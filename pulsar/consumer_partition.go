@@ -1368,6 +1368,7 @@ func (pc *partitionConsumer) requestSeek(msgID *messageID) error {
 	pc.lastDequeuedMsg = nil
 	pc.seekMessageID.set(toTrackingMessageID(msgID))
 	pc.clearQueueAndGetNextMessage()
+	pc.clearZeroQueueMessageCh()
 	return nil
 }
 
@@ -1442,6 +1443,19 @@ func (pc *partitionConsumer) internalSeekByTime(seek *seekByTimeRequest) {
 	pc.lastDequeuedMsg = nil
 	pc.hasSoughtByTime.Store(true)
 	pc.clearQueueAndGetNextMessage()
+	pc.clearZeroQueueMessageCh()
+}
+
+// clearZeroQueueMessageCh discards the messages of a zero-queue consumer that wait in messageCh when
+// a seek succeeds. It runs on the events loop, before the seek returns, so it cannot discard a message
+// of the new position: the reconnect that grants the permit of a pending Receive again runs on the
+// same loop, after the seek. A pending Receive may take a message from messageCh at the same time,
+// which drainMessageCh tolerates.
+func (pc *partitionConsumer) clearZeroQueueMessageCh() {
+	if !pc.isZeroQueueConsumer() {
+		return
+	}
+	drainMessageCh(pc.messageCh)
 }
 
 func (pc *partitionConsumer) internalAck(req *ackRequest) {

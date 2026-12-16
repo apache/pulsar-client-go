@@ -1671,6 +1671,8 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connec
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
 		return &internal.RPCResult{}, nil
+	case pb.BaseCommand_SEEK:
+		return &internal.RPCResult{}, nil
 	case pb.BaseCommand_SUBSCRIBE:
 		// handled below
 	default:
