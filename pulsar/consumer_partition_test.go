@@ -451,6 +451,22 @@ func TestDispatcherDoesNotSendAfterConsumerClose(t *testing.T) {
 	}
 }
 
+// TestDispatcherNotStartedAfterConsumerClose verifies that a dispatcher is not started once the consumer is
+// closing: closeAndWait has already finished waiting, so nobody would wait for it and it could send to the
+// application's MessageChannel after Close() returned.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1730
+func TestDispatcherNotStartedAfterConsumerClose(t *testing.T) {
+	pc, _, _ := newPrefetchGaugeConsumer(t, false)
+	pc.Close()
+
+	assert.Nil(t, pc.beginDispatcher())
+	pc.startDispatcher()
+
+	pc.dispatcherMu.Lock()
+	defer pc.dispatcherMu.Unlock()
+	assert.Nil(t, pc.dispatcherDone)
+}
+
 // TestCloseReturnsWhileReconnectWaitsForMissingDispatcher verifies that
 // partitionConsumer.Close() returns even while the consumer's events loop is
 // reconnecting and waiting for the dispatcher to serve clearQueueCh.
