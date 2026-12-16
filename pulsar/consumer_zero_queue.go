@@ -285,8 +285,12 @@ func (z *zeroQueueConsumer) closeWithCause(err error) {
 
 		z.pc.Close()
 		z.client.handlers.Del(z)
-		z.dlq.close()
-		z.rlq.close()
+		// The routers of an internal consumer of a multi-topic or regex consumer are
+		// shared with its siblings and closed by the parent consumer.
+		if !z.disableForceTopicCreation {
+			z.dlq.close()
+			z.rlq.close()
+		}
 		z.metrics.ConsumersClosed.Inc()
 		z.metrics.ConsumersPartitions.Sub(float64(1))
 		z.options.Interceptors.OnConsumerClose(z, err)

@@ -786,8 +786,14 @@ func (c *consumer) closeWithCause(err error) {
 		close(c.closeCh)
 		c.closeMu.Unlock()
 		c.client.handlers.Del(c)
-		c.dlq.close()
-		c.rlq.close()
+		// The internal consumers of a multi-topic or regex consumer (created with
+		// disableForceTopicCreation) share the routers with their siblings, and the
+		// parent consumer closes them. Closing them here would stop retry and DLQ
+		// routing for the internal consumers that are still open.
+		if !c.disableForceTopicCreation {
+			c.dlq.close()
+			c.rlq.close()
+		}
 		c.metrics.ConsumersClosed.Inc()
 		c.metrics.ConsumersPartitions.Sub(float64(len(consumers)))
 		c.options.Interceptors.OnConsumerClose(c, err)
