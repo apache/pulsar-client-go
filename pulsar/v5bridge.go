@@ -120,6 +120,13 @@ func init() {
 		cl.handlers.Add(r)
 		return r, nil
 	}
+	v5bridge.CheckpointMessageID = func(id *pb.MessageIdData) any {
+		last := messageIDFromData(id)
+		if first := id.GetFirstChunkMessageId(); first != nil {
+			return &chunkMessageID{messageID: last, firstChunkID: messageIDFromData(first)}
+		}
+		return last
+	}
 	v5bridge.ReachedEndOfTopic = func(rd any) bool {
 		r, ok := rd.(*reader)
 		if !ok || r == nil || r.c == nil {

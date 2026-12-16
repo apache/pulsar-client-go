@@ -24,9 +24,12 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 )
 
 func TestZeroCheckpointIsLatest(t *testing.T) {
@@ -68,6 +71,35 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	}
 	assert.Equal(t, int32(4), got.startFor(7).BatchSize())
 	assert.Equal(t, pulsar.EarliestMessageID().LedgerID(), got.startFor(42).LedgerID())
+}
+
+func TestCheckpointChunkedMessageID(t *testing.T) {
+	raw, err := proto.Marshal(&pb.MessageIdData{
+		LedgerId: proto.Uint64(41), EntryId: proto.Uint64(9),
+		FirstChunkMessageId: &pb.MessageIdData{LedgerId: proto.Uint64(41), EntryId: proto.Uint64(7)},
+	})
+	require.NoError(t, err)
+	cp, err := ParseCheckpoint(cat([]byte{0}, be32(1), be64(3), be32(int32(len(raw))), raw))
+	require.NoError(t, err)
+
+	check := func(t *testing.T, cp Checkpoint) {
+		t.Helper()
+		var id pb.MessageIdData
+		require.NoError(t, proto.Unmarshal(cp.startFor(3).Serialize(), &id))
+		assert.Equal(t, uint64(41), id.GetLedgerId())
+		assert.Equal(t, uint64(9), id.GetEntryId())
+		require.NotNil(t, id.GetFirstChunkMessageId())
+		assert.Equal(t, uint64(41), id.GetFirstChunkMessageId().GetLedgerId())
+		assert.Equal(t, uint64(7), id.GetFirstChunkMessageId().GetEntryId())
+	}
+	check(t, cp)
+
+	cc := startTestCheckpointConsumer(t, newFakeSegmentReaders(), cp, 3)
+	snapshot := cc.Checkpoint()
+	assert.NotSame(t, cp.startFor(3), snapshot.startFor(3))
+	restored, err := ParseCheckpoint(snapshot.Bytes())
+	require.NoError(t, err)
+	check(t, restored)
 }
 
 func TestCheckpointBytesSortsEntries(t *testing.T) {
