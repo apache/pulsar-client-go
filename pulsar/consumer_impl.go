@@ -708,6 +708,7 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 	if uint32(reconsumeTimes) > c.dlq.policy.MaxDeliveries {
 		select {
 		case c.dlq.Chan() <- consumerMsg:
+			c.metrics.DlqCounter.Inc()
 		case <-c.closeCh:
 			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the DLQ")
 		}
