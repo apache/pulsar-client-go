@@ -471,6 +471,16 @@ func (c *regexConsumer) subscribe(topics []string, dlq *dlqRouter, rlq *retryRou
 	}
 
 	c.consumersLock.Lock()
+	// Close() closes closeCh before it takes consumersLock to close the consumers it finds, so a closed
+	// state seen here means Close() will not close the consumers created by this (in-flight) discovery.
+	if c.closed() {
+		c.consumersLock.Unlock()
+		c.log.Debug("regex consumer closed during topic discovery, closing the new consumers")
+		for _, con := range consumers {
+			con.Close()
+		}
+		return
+	}
 	defer c.consumersLock.Unlock()
 	for t, con := range consumers {
 		if c.paused.Load() {

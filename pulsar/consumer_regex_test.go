@@ -20,9 +20,11 @@ package pulsar
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin/config"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/utils"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/stretchr/testify/assert"
 
@@ -687,4 +690,160 @@ func TestRegexConsumerGetLastMessageIDsConcurrentWithDiscovery(t *testing.T) {
 
 	wg.Wait()
 	assert.Len(t, cloneConsumers(rc), topicCount)
+}
+
+// blockingTopicsLookup is a LookupService whose first GetTopicsOfNamespace
+// call answers with no topics and whose next call blocks until release is
+// closed. It simulates a topic discovery request that is still in flight when
+// the application closes the regex consumer.
+type blockingTopicsLookup struct {
+	internal.LookupService
+	entered chan struct{}
+	release chan struct{}
+	topics  []string
+	calls   atomic.Int32
+}
+
+func (l *blockingTopicsLookup) GetTopicsOfNamespace(_ string,
+	_ internal.GetTopicsOfNamespaceMode) ([]string, error) {
+	n := l.calls.Add(1)
+	if n == 1 {
+		// The initial topic listing of newRegexConsumer: nothing matches yet.
+		return nil, nil
+	}
+	if n == 2 {
+		// The first auto-discovery blocks like a slow broker answer.
+		close(l.entered)
+	}
+	<-l.release
+	return l.topics, nil
+}
+
+func (l *blockingTopicsLookup) GetPartitionedTopicMetadata(_ string) (*internal.PartitionedTopicMetadata, error) {
+	return &internal.PartitionedTopicMetadata{}, nil
+}
+
+// consumerIsClosed reports whether con has been closed.
+func consumerIsClosed(con Consumer) bool {
+	c, ok := con.(*consumer)
+	if !ok {
+		return false
+	}
+	select {
+	case <-c.closeCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestRegexConsumerCloseDoesNotLeaveConsumersFromInFlightDiscovery verifies
+// that a topic discovery that is in flight when Close() is called must not
+// leave a running sub-consumer behind. monitor() can enter discover() before
+// Close() and block on GetTopicsOfNamespace; Close() used to return without
+// waiting for it, and subscribe() then created new consumers on the shared
+// message channel after Close() had returned. Those consumers were never
+// closed, so they leaked together with their broker subscriptions, and their
+// dispatchers could panic an application that closed its own MessageChannel
+// with "send on closed channel"
+// (https://github.com/apache/pulsar-client-go/issues/1735).
+func TestRegexConsumerCloseDoesNotLeaveConsumersFromInFlightDiscovery(t *testing.T) {
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	assert.NoError(t, err)
+
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	pool := &grabConnMockPool{cnx: cnx}
+	topics := &blockingTopicsLookup{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		topics:  []string{"persistent://public/default/regex-close-inflight-topic"},
+	}
+
+	c := &client{
+		cnxPool:       pool,
+		rpcClient:     rpc,
+		handlers:      internal.NewClientHandlers(),
+		lookupService: topics,
+		metrics:       internal.NewMetricsProvider(4, map[string]string{}, prometheus.NewRegistry()),
+		log:           log.DefaultNopLogger(),
+	}
+
+	tn, err := internal.ParseTopicName("persistent://public/default/.*")
+	assert.NoError(t, err)
+	opts := ConsumerOptions{
+		SubscriptionName:    "regex-sub",
+		AutoDiscoveryPeriod: 10 * time.Millisecond,
+		ReceiverQueueSize:   defaultReceiverQueueSize,
+		Interceptors:        defaultConsumerInterceptors,
+	}
+	consumer, err := newRegexConsumer(c, opts, tn, regexp.MustCompile("public/default/.*"),
+		make(chan ConsumerMessage, 1),
+		&dlqRouter{closeCh: make(chan interface{}, 1)},
+		&retryRouter{closeCh: make(chan interface{}, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := consumer.(*regexConsumer)
+	defer rc.ticker.Stop()
+
+	// Wait until the monitor goroutine is inside discover(), blocked on the
+	// GetTopicsOfNamespace request: this is the in-flight discovery.
+	select {
+	case <-topics.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("monitor did not start topic discovery")
+	}
+
+	// As soon as Close() has started, let the blocked GetTopicsOfNamespace
+	// answer, so the in-flight discovery resumes after Close() (or while it
+	// waits), exactly like a slow broker response would.
+	go func() {
+		<-rc.closeCh
+		close(topics.release)
+	}()
+
+	closed := make(chan struct{})
+	go func() {
+		rc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close() did not return")
+	}
+
+	// The in-flight discovery may complete after Close() returned. Wait a
+	// short grace period for consumers to show up, then require that none of
+	// the consumers in the map is left running.
+	deadline := time.Now().Add(time.Second)
+	var live []string
+	for time.Now().Before(deadline) {
+		rc.consumersLock.Lock()
+		for topic, con := range rc.consumers {
+			if !consumerIsClosed(con) {
+				live = append(live, topic)
+			}
+		}
+		rc.consumersLock.Unlock()
+		if len(live) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Cleanup: close whatever the discovery created (Close is idempotent).
+	for _, con := range cloneConsumers(rc) {
+		con.Close()
+	}
+
+	assert.Empty(t, live,
+		"in-flight topic discovery created consumers after Close() returned: %v", live)
 }
