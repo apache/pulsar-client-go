@@ -339,6 +339,134 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 	}
 }
 
+// TestDispatcherDoesNotSendAfterConsumerClose verifies that once Close() has
+// returned, the dispatcher never sends to the application's MessageChannel
+// again: an application that supplied its own MessageChannel may close it
+// after Close() returned, and a dispatcher send afterwards panics with
+// "send on closed channel".
+//
+// The dispatcher's select has both a case on closeCh and a case sending to
+// the application channel, and nothing joins the dispatcher before Close()
+// returns. When closeCh closes while the dispatcher still holds messages and
+// the application channel has room, both cases are ready and Go picks one at
+// random, so the dispatcher can keep sending after Close() returned. The race
+// window is narrow and scheduling dependent, so the scenario is run many
+// times: on the unfixed code at least one iteration is expected to hit the
+// panic, and the test fails.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1730
+func TestDispatcherDoesNotSendAfterConsumerClose(t *testing.T) {
+	const iterations = 500
+	const batches = 100
+	metrics := newTestMetrics()
+	for i := 0; i < iterations; i++ {
+		t.Run(fmt.Sprintf("iteration-%d", i), func(t *testing.T) {
+			brokerURL, _ := url.Parse("pulsar://localhost:6650")
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{
+				cnx: cnx,
+				lookupResult: &internal.LookupResult{
+					LogicalAddr:  brokerURL,
+					PhysicalAddr: brokerURL,
+				},
+			}
+			pool := &grabConnMockPool{cnx: cnx}
+			c := &client{
+				cnxPool:   pool,
+				rpcClient: rpc,
+				log:       log.DefaultNopLogger(),
+				memLimit:  internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+			}
+			opts := &partitionConsumerOpts{
+				topic:                 "persistent://public/default/test",
+				subscription:          "sub",
+				autoReceiverQueueSize: true,
+				receiverQueueSize:     1000,
+			}
+			// The application's channel: unbuffered, as applications commonly provide.
+			messageCh := make(chan ConsumerMessage)
+			pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, metrics, false)
+			require.NoError(t, err)
+
+			// The dispatcher, wrapped so that a "send on closed channel" panic
+			// becomes a test failure instead of crashing the test binary.
+			dispatcherDone := make(chan struct{})
+			var dispatcherPanic atomic.Value
+			// Registered like startDispatcher does, so that Close() waits for it.
+			dispatcherExited := pc.beginDispatcher()
+			require.NotNil(t, dispatcherExited)
+			go func() {
+				defer close(dispatcherDone)
+				defer dispatcherExited()
+				defer func() {
+					if r := recover(); r != nil {
+						dispatcherPanic.Store(fmt.Sprintf("%v", r))
+					}
+				}()
+				pc.dispatcher()
+			}()
+
+			// The application receives from its channel until it is closed.
+			firstReceived := make(chan struct{})
+			receiverDone := make(chan struct{})
+			go func() {
+				defer close(receiverDone)
+				var first sync.Once
+				for range messageCh {
+					first.Do(func() { close(firstReceived) })
+				}
+			}()
+
+			// A flow of messages: the dispatcher holds batches and delivers them
+			// to the application channel.
+			for j := 0; j < batches; j++ {
+				require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+			}
+
+			// Wait until the dispatcher is delivering the flow.
+			select {
+			case <-firstReceived:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dispatcher did not deliver the first message")
+			}
+
+			// Close() returns. The bug: nothing waits for the dispatcher, so it
+			// can still be running after Close() returned.
+			pc.Close()
+
+			// The application closes its own channel after Close() returned, as
+			// the documentation allows. A dispatcher send afterwards panics.
+			close(messageCh)
+			<-receiverDone
+
+			select {
+			case <-dispatcherDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dispatcher did not exit after close")
+			}
+			if r := dispatcherPanic.Load(); r != nil {
+				t.Fatalf("the dispatcher sent to the application's MessageChannel "+
+					"after Close() returned and panicked: %v", r)
+			}
+		})
+	}
+}
+
+// TestDispatcherNotStartedAfterConsumerClose verifies that a dispatcher is not started once the consumer is
+// closing: closeAndWait has already finished waiting, so nobody would wait for it and it could send to the
+// application's MessageChannel after Close() returned.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1730
+func TestDispatcherNotStartedAfterConsumerClose(t *testing.T) {
+	pc, _, _ := newPrefetchGaugeConsumer(t, false)
+	pc.Close()
+
+	assert.Nil(t, pc.beginDispatcher())
+	pc.startDispatcher()
+
+	pc.dispatcherMu.Lock()
+	defer pc.dispatcherMu.Unlock()
+	assert.Nil(t, pc.dispatcherDone)
+}
+
 // TestCloseReturnsWhileReconnectWaitsForMissingDispatcher verifies that
 // partitionConsumer.Close() returns even while the consumer's events loop is
 // reconnecting and waiting for the dispatcher to serve clearQueueCh.
