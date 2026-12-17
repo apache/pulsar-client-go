@@ -1041,6 +1041,196 @@ func TestZeroQueueConsumer_SeekByTime(t *testing.T) {
 	}
 }
 
+// newZeroQueueConsumerForTest builds a zeroQueueConsumer wired to the
+// in-process spy fixtures from consumer_partition_test.go. The spy
+// connection never delivers messages, so Receive parks in its wait.
+func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
+	t.Helper()
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+	cnx := newSpyConnection()
+	rpc := &grabConnSpyRPCClient{
+		cnx: cnx,
+		lookupResult: &internal.LookupResult{
+			LogicalAddr:  brokerURL,
+			PhysicalAddr: brokerURL,
+		},
+	}
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		handlers:  internal.NewClientHandlers(),
+		log:       plog.DefaultNopLogger(),
+		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+	}
+	topic := "persistent://public/default/zero-queue-block-test"
+	zc, err := newZeroConsumer(c, ConsumerOptions{
+		Name:                    "c",
+		SubscriptionName:        "s",
+		Topic:                   topic,
+		EnableZeroQueueConsumer: true,
+		ReceiverQueueSize:       10,
+	}, topic, make(chan ConsumerMessage, 10), &dlqRouter{}, &retryRouter{}, false)
+	require.NoError(t, err)
+	return zc
+}
+
+// TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive verifies that
+// Unsubscribe, Seek and SeekByTime do not wait for a Receive that is parked
+// in its wait on closeCh/messageCh/ctx.Done(). They used to take the mutex
+// that Receive held for that whole wait, so they blocked for as long as the
+// pending Receive did - forever when its context had no deadline.
+//
+// See https://github.com/apache/pulsar-client-go/issues/1675.
+func TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(zc *zeroQueueConsumer, msgID MessageID) error
+	}{
+		{
+			name: "Unsubscribe",
+			call: func(zc *zeroQueueConsumer, _ MessageID) error {
+				return zc.Unsubscribe()
+			},
+		},
+		{
+			name: "Seek",
+			call: func(zc *zeroQueueConsumer, msgID MessageID) error {
+				return zc.Seek(msgID)
+			},
+		},
+		{
+			name: "SeekByTime",
+			call: func(zc *zeroQueueConsumer, _ MessageID) error {
+				return zc.SeekByTime(time.Now())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zc := newZeroQueueConsumerForTest(t)
+
+			// One goroutine waits in Receive with a context without deadline,
+			// like a receive loop whose shutdown path calls the consumer from
+			// another goroutine. No message ever arrives on the spy.
+			ctx, cancel := context.WithCancel(context.Background())
+			receiveDone := make(chan struct{})
+			go func() {
+				defer close(receiveDone)
+				_, _ = zc.Receive(ctx)
+			}()
+
+			// Wait until Receive parks in its wait.
+			require.Eventually(t, func() bool {
+				return zc.waitingOnReceive.Load()
+			}, 5*time.Second, 10*time.Millisecond,
+				"Receive did not start waiting")
+
+			// Cleanup runs on success and failure: cancel the Receive context,
+			// wait for Receive to return, then close the consumer.
+			defer func() {
+				cancel()
+				select {
+				case <-receiveDone:
+				case <-time.After(5 * time.Second):
+					t.Error("Receive did not return after its context was canceled")
+				}
+				zc.Close()
+			}()
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- tt.call(zc, newMessageID(1, 1, -1, -1, 0))
+			}()
+
+			select {
+			case err := <-errCh:
+				require.NoError(t, err, "%s must not wait for the pending Receive", tt.name)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s is still blocked while a goroutine is parked in Receive; "+
+					"it must not wait for the pending Receive to end", tt.name)
+			}
+		})
+	}
+}
+
+// TestZeroQueueConsumerUnsubscribeReleasesPendingReceive verifies that a Receive that
+// is already waiting returns when Unsubscribe succeeds. Unsubscribe closes the
+// partition consumer but not the wrapper's closeCh, so Receive has to watch the
+// partition consumer too; otherwise it waits forever on a consumer that can no
+// longer deliver messages.
+func TestZeroQueueConsumerUnsubscribeReleasesPendingReceive(t *testing.T) {
+	zc := newZeroQueueConsumerForTest(t)
+	defer zc.Close()
+
+	// No deadline on the context: only the unsubscribe can end the Receive.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	receiveErr := make(chan error, 1)
+	go func() {
+		_, err := zc.Receive(ctx)
+		receiveErr <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		return zc.waitingOnReceive.Load()
+	}, 5*time.Second, 10*time.Millisecond, "Receive did not start waiting")
+
+	require.NoError(t, zc.Unsubscribe())
+
+	select {
+	case err := <-receiveErr:
+		require.Error(t, err)
+		var perr *Error
+		require.ErrorAs(t, err, &perr)
+		assert.Equal(t, ConsumerClosed, perr.Result())
+	case <-time.After(5 * time.Second):
+		t.Fatal("Receive is still waiting after a successful Unsubscribe")
+	}
+	assert.False(t, zc.waitingOnReceive.Load())
+}
+
+// TestZeroQueueConsumerSeekClearsMessageChBeforeReturning verifies that a seek of
+// a zero-queue consumer discards the messages from before the seek on the events
+// loop, before the seek returns. A pending Receive gets its permit again on the
+// reconnect that follows the seek, which runs on the events loop after it. A clear
+// that ran after the seek returned could discard the first message at the new
+// position and leave that Receive waiting.
+func TestZeroQueueConsumerSeekClearsMessageChBeforeReturning(t *testing.T) {
+	tests := []struct {
+		name string
+		seek func(pc *partitionConsumer) error
+	}{
+		{
+			name: "Seek",
+			seek: func(pc *partitionConsumer) error {
+				return pc.Seek(newMessageID(1, 1, -1, -1, 0))
+			},
+		},
+		{
+			name: "SeekByTime",
+			seek: func(pc *partitionConsumer) error {
+				return pc.SeekByTime(time.Now())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zc := newZeroQueueConsumerForTest(t)
+			defer zc.Close()
+
+			// a message from before the seek waits in messageCh
+			zc.messageCh <- ConsumerMessage{Consumer: zc, Message: &message{}}
+
+			require.NoError(t, tt.seek(zc.pc))
+			require.Zero(t, len(zc.messageCh),
+				"%s must discard the messages from before the seek before it returns", tt.name)
+		})
+	}
+}
+
 // TestZeroQueueConsumerCloseNotBlockedByWaitingReceive verifies that Close()
 // returns while another goroutine is blocked in Receive with a context that
 // has no deadline. Receive holds the consumer mutex across its select on
