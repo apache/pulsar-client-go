@@ -73,6 +73,54 @@ func TestReconsumeLaterWritesStandardAndLegacyOriginMessageID(t *testing.T) {
 	assert.Equal(t, "1", props[SysPropertyReconsumeTimes])
 }
 
+// A message received with a binary key (partition_key_b64_encoded = true) must keep that flag
+// when ReconsumeLater sends it to the retry letter topic or the dead letter topic.
+func TestReconsumeLaterKeepsBase64EncodedKey(t *testing.T) {
+	newConsumer := func(maxDeliveries uint32) *consumer {
+		c := &consumer{
+			topic: "persistent://public/default/b64-key",
+			dlq: &dlqRouter{policy: &DLQPolicy{MaxDeliveries: maxDeliveries},
+				messageCh: make(chan ConsumerMessage, 1)},
+			rlq: &retryRouter{messageCh: make(chan RetryMessage, 1)},
+			log: plog.DefaultNopLogger(),
+			metrics: internal.NewMetricsProvider(4, map[string]string{}, prometheus.NewRegistry()).
+				GetLeveledMetrics("persistent://public/default/b64-key"),
+		}
+		c.consumers.Store([]*partitionConsumer{{}})
+		return c
+	}
+	newMessage := func() *message {
+		return &message{
+			topic:            "persistent://public/default/b64-key",
+			msgID:            newTrackingMessageID(10, 20, -1, 0, 0, nil),
+			key:              "AQID",
+			keyBase64Encoded: true,
+			properties:       map[string]string{},
+		}
+	}
+
+	retryConsumer := newConsumer(3)
+	retryConsumer.ReconsumeLater(newMessage(), time.Second)
+	select {
+	case rm := <-retryConsumer.rlq.Chan():
+		assert.Equal(t, "AQID", rm.producerMsg.Key)
+		assert.True(t, rm.producerMsg.keyBase64Encoded)
+		assert.True(t, rm.consumerMsg.Message.(*message).keyBase64Encoded)
+	default:
+		require.FailNow(t, "ReconsumeLater did not route the message to the retry letter topic")
+	}
+
+	dlqConsumer := newConsumer(0)
+	dlqConsumer.ReconsumeLater(newMessage(), time.Second)
+	select {
+	case cm := <-dlqConsumer.dlq.Chan():
+		assert.Equal(t, "AQID", cm.Message.Key())
+		assert.True(t, cm.Message.(*message).keyBase64Encoded)
+	default:
+		require.FailNow(t, "ReconsumeLater did not route the message to the dead letter topic")
+	}
+}
+
 // fixedBackoff is a backoff.Policy with a constant delay, used to make the retry
 // loop in getProducer cycle quickly and deterministically in tests.
 type fixedBackoff struct {

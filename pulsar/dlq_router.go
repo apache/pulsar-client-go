@@ -124,6 +124,7 @@ func (r *dlqRouter) run() {
 				Properties:          msg.Properties(),
 				EventTime:           msg.EventTime(),
 				ReplicationClusters: msg.replicationClusters,
+				keyBase64Encoded:    msg.keyBase64Encoded,
 			}, func(_ MessageID, _ *ProducerMessage, err error) {
 				if err == nil {
 					r.log.WithField("msgID", msgID).Debug("Succeed to send message to DLQ")

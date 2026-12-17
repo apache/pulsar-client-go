@@ -78,6 +78,10 @@ type ProducerMessage struct {
 	//Transaction assign to the current message
 	//Note: The message is not visible before the transaction is committed.
 	Transaction Transaction
+
+	// keyBase64Encoded marks Key as the base64 text of a binary key. It is set when a received
+	// message is forwarded to the retry or dead letter topic, so the binary key is kept.
+	keyBase64Encoded bool
 }
 
 // Message abstraction used in Pulsar
