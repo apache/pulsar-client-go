@@ -4335,7 +4335,7 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		URL: serviceURL,
 	})
 	assert.Nil(t, err)
-	client.Close()
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-enc-%v", time.Now().Nanosecond())
 
@@ -4875,7 +4875,7 @@ func TestAvailablePermitsLeak(t *testing.T) {
 		URL: serviceURL,
 	})
 	assert.Nil(t, err)
-	client.Close()
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-test-ap-leak-%v", time.Now().Nanosecond())
 
@@ -7264,7 +7264,7 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	pc := &partitionConsumer{
 		topic:                      "persistent://public/default/test-topic",
 		eventsCh:                   eventsCh,
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		log:                        plog.DefaultNopLogger(),
 	}
 	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
@@ -7322,7 +7322,7 @@ func TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh(t *testing.T) {
 		pc := &partitionConsumer{
 			topic:                      "persistent://public/default/test-topic",
 			eventsCh:                   eventsCh,
-			dispatcherSeekingControlCh: make(chan struct{}, 1),
+			dispatcherSeekingControlCh: make(chan bool, 1),
 			log:                        plog.DefaultNopLogger(),
 		}
 		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
@@ -7417,7 +7417,7 @@ func TestSeekFailureKeepsMessagesQueuedForApplication(t *testing.T) {
 	pc := &partitionConsumer{
 		topic:                      "persistent://public/default/test-topic",
 		eventsCh:                   eventsCh,
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 2),
 		log:                        plog.DefaultNopLogger(),
 	}
 	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
@@ -7456,8 +7456,9 @@ func TestSeekFailureKeepsMessagesQueuedForApplication(t *testing.T) {
 	// Seek reports the failure to the application.
 	require.ErrorIs(t, <-errCh, internal.ErrRequestTimeOut)
 
-	// Drain the pause signal sent by Seek so the dispatcher could resume.
-	<-pc.dispatcherSeekingControlCh
+	// The failed seek paused the dispatcher and then resumed it, as no reconnection follows.
+	assert.True(t, <-pc.dispatcherSeekingControlCh, "expected the pause signal first")
+	assert.False(t, <-pc.dispatcherSeekingControlCh, "expected the resume signal after the failed seek")
 
 	// The dispatcher keeps delivering into the same channel.
 	c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte("m4")}}
@@ -7484,7 +7485,7 @@ func TestSeekByTimeFailureKeepsMessagesQueuedForApplication(t *testing.T) {
 	pc := &partitionConsumer{
 		topic:                      "persistent://public/default/test-topic",
 		eventsCh:                   eventsCh,
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 2),
 		log:                        plog.DefaultNopLogger(),
 	}
 	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
@@ -7523,8 +7524,9 @@ func TestSeekByTimeFailureKeepsMessagesQueuedForApplication(t *testing.T) {
 	// SeekByTime reports the failure to the application.
 	require.Error(t, <-errCh)
 
-	// Drain the pause signal sent by SeekByTime so the dispatcher could resume.
-	<-pc.dispatcherSeekingControlCh
+	// The failed seek paused the dispatcher and then resumed it, as no reconnection follows.
+	assert.True(t, <-pc.dispatcherSeekingControlCh, "expected the pause signal first")
+	assert.False(t, <-pc.dispatcherSeekingControlCh, "expected the resume signal after the failed seek")
 
 	// The dispatcher keeps delivering into the same channel.
 	c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte("m4")}}
@@ -7549,7 +7551,7 @@ func TestSeekSuccessDiscardsMessagesQueuedForApplication(t *testing.T) {
 	pc := &partitionConsumer{
 		topic:                      "persistent://public/default/test-topic",
 		eventsCh:                   eventsCh,
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		log:                        plog.DefaultNopLogger(),
 	}
 	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
@@ -7591,7 +7593,7 @@ func TestSeekByTimePartialFailureKeepsMessagesOfFailedPartition(t *testing.T) {
 			topic:                      topic,
 			partitionIdx:               int32(i),
 			eventsCh:                   make(chan interface{}, 1),
-			dispatcherSeekingControlCh: make(chan struct{}, 1),
+			dispatcherSeekingControlCh: make(chan bool, 2),
 			log:                        plog.DefaultNopLogger(),
 		}
 		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/backoff"
 	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
@@ -132,11 +133,13 @@ func TestDlqForwardKeepsBase64EncodedKeyFlag(t *testing.T) {
 
 	// 2. The message exceeds its delivery limit and the DLQ router forwards it.
 	dlqProducer := &capturingProducer{sent: make(chan *ProducerMessage, 1)}
+	routerCtx, routerCancel := context.WithCancel(context.Background())
 	router := &dlqRouter{
 		policy:    &DLQPolicy{MaxDeliveries: 1, DeadLetterTopic: "test-dlq-topic"},
 		producer:  dlqProducer,
 		messageCh: make(chan ConsumerMessage, 1),
-		closeCh:   make(chan interface{}, 1),
+		ctx:       routerCtx,
+		cancel:    routerCancel,
 		log:       log.DefaultNopLogger(),
 	}
 	go router.run()
@@ -259,7 +262,7 @@ func TestDispatcherDlqHandOffKeepsBase64EncodedKeyFlag(t *testing.T) {
 		messageCh:                  make(chan ConsumerMessage),
 		closeCh:                    make(chan struct{}),
 		connectedCh:                make(chan uint64, 1),
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		options:                    &partitionConsumerOpts{},
 		metrics:                    newTestMetrics(),
 		log:                        log.DefaultNopLogger(),
@@ -296,4 +299,60 @@ func TestDispatcherDlqHandOffKeepsBase64EncodedKeyFlag(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the dispatcher did not hand the message to the DLQ router")
 	}
+}
+
+// TestDlqRouterStopsRetryingProducerCreationAfterClose verifies that closing the DLQ
+// router interrupts the retry of the DLQ producer creation, so that the router does
+// not keep creating producers after it has been closed.
+func TestDlqRouterStopsRetryingProducerCreationAfterClose(t *testing.T) {
+	client := &failingProducerClient{attempts: make(chan int64, 32)}
+	policy := &DLQPolicy{
+		MaxDeliveries:   3,
+		DeadLetterTopic: "persistent://public/default/dlq-topic",
+	}
+	backOff := func() backoff.Policy { return &fixedBackoff{d: 500 * time.Millisecond} }
+
+	dlq, err := newDlqRouter(client, policy, "topic", "sub", "consumer", backOff, log.DefaultNopLogger())
+	require.NoError(t, err)
+
+	// Hand a message to the router so that run() enters getProducer.
+	dlq.messageCh <- ConsumerMessage{
+		Consumer: &consumer{options: ConsumerOptions{}},
+		Message:  &message{msgID: newMessageID(1, 2, 0, 0, 0)},
+	}
+
+	select {
+	case n := <-client.attempts:
+		require.Equal(t, int64(1), n, "expected the first CreateProducer attempt")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "router never tried to create the DLQ producer")
+	}
+
+	// Close the router while getProducer is still retrying producer creation.
+	dlq.close()
+
+	select {
+	case n := <-client.attempts:
+		t.Errorf("DLQ router kept creating the producer after close (attempt %d)", n)
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestDlqRouterDoesNotCreateProducerAfterClose verifies that a router that was closed
+// before it reached the producer creation does not start a creation for the message
+// it is holding.
+func TestDlqRouterDoesNotCreateProducerAfterClose(t *testing.T) {
+	client := &failingProducerClient{attempts: make(chan int64, 32)}
+	policy := &DLQPolicy{
+		MaxDeliveries:   3,
+		DeadLetterTopic: "persistent://public/default/dlq-topic",
+	}
+	backOff := func() backoff.Policy { return &fixedBackoff{d: 500 * time.Millisecond} }
+
+	dlq, err := newDlqRouter(client, policy, "topic", "sub", "consumer", backOff, log.DefaultNopLogger())
+	require.NoError(t, err)
+	dlq.close()
+
+	require.Nil(t, dlq.getProducer(nil))
+	require.Zero(t, client.calls.Load(), "the DLQ router created a producer after it was closed")
 }

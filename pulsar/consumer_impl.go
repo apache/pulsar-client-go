@@ -69,7 +69,13 @@ type consumer struct {
 	closeMu       sync.RWMutex // orders sends to messageCh from restoreMessageCh before close(closeCh)
 	closeCh       chan struct{}
 	errorCh       chan error
-	stopDiscovery func()
+	stopDiscovery func() // nil until newInternalConsumer has subscribed to all partitions
+
+	// discoveryMu guards stopDiscovery, closing and closeCause, because a partition
+	// consumer that gives up reconnecting can close this consumer while it is being built.
+	discoveryMu sync.Mutex
+	closing     bool
+	closeCause  error
 
 	log     log.Logger
 	metrics *internal.LeveledMetrics
@@ -330,10 +336,50 @@ func newInternalConsumer(client *client, options ConsumerOptions, topic string,
 	if duration <= 0 {
 		duration = defaultAutoDiscoveryDuration
 	}
-	consumer.stopDiscovery = consumer.runBackgroundPartitionDiscovery(duration)
+	if err = consumer.startPartitionDiscovery(duration); err != nil {
+		return nil, err
+	}
 
 	consumer.metrics.ConsumersOpened.Inc()
 	return consumer, nil
+}
+
+// startPartitionDiscovery starts the background partition discovery of a consumer that has just
+// subscribed to its partitions. It fails with ConsumerClosed if a partition consumer gave up
+// reconnecting and closed this consumer while it was subscribing.
+func (c *consumer) startPartitionDiscovery(period time.Duration) error {
+	c.discoveryMu.Lock()
+	if !c.closing {
+		c.stopDiscovery = c.runBackgroundPartitionDiscovery(period)
+		c.discoveryMu.Unlock()
+		return nil
+	}
+	cause := c.closeCause
+	c.discoveryMu.Unlock()
+
+	// Wait for the concurrent close to finish first, so that no partition consumer is closed by
+	// two callers at once. The partition consumers it closed are no longer ready; the ones still
+	// ready were stored after it took its snapshot, so close them, and drop them from the
+	// partitions gauge, here.
+	<-c.closeCh
+	closed := 0
+	for _, pc := range c.partitionConsumers() {
+		if pc.getConsumerState() == consumerReady {
+			pc.Close()
+			closed++
+		}
+	}
+	c.metrics.ConsumersPartitions.Sub(float64(closed))
+
+	msg := "consumer was closed while subscribing to the partitions"
+	if cause != nil {
+		msg += ": " + cause.Error()
+	}
+	return &Error{
+		msg:    fmt.Sprintf("%s: %s", msg, getResultStr(ConsumerClosed)),
+		result: ConsumerClosed,
+		cause:  cause,
+	}
 }
 
 // Name returns the name of consumer.
@@ -778,7 +824,14 @@ func (c *consumer) Close() {
 // race the value.
 func (c *consumer) closeWithCause(err error) {
 	c.closeOnce.Do(func() {
-		c.stopDiscovery()
+		c.discoveryMu.Lock()
+		c.closing = true
+		c.closeCause = err
+		stopDiscovery := c.stopDiscovery
+		c.discoveryMu.Unlock()
+		if stopDiscovery != nil {
+			stopDiscovery()
+		}
 
 		var wg sync.WaitGroup
 		consumers := c.partitionConsumers()
@@ -826,13 +879,19 @@ func (c *consumer) Seek(msgID MessageID) error {
 			return err
 		}
 	}
+	// Hold the seek lock until the seek returns: a failed seek resumes the dispatcher, which
+	// must not release the pause of another seek of the same partition that is still pending.
+	consumer.seekMu.Lock()
+	defer consumer.seekMu.Unlock()
 	consumer.pauseDispatchMessage()
 	drained := drainMessageCh(c.messageCh)
 
 	err := consumer.Seek(msgID)
 	if err != nil {
-		// The cursor was not moved, so the queued messages are still valid.
+		// The cursor was not moved, so the queued messages are still valid. They are restored
+		// before dispatching resumes, so that the dispatcher cannot fill the channel meanwhile.
 		c.restoreMessageCh(drained)
+		consumer.resumeDispatchMessage()
 	}
 	return err
 }
@@ -841,6 +900,15 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	var errs error
 	consumers := c.partitionConsumers()
 
+	// The partitions are locked in the same order by every caller, so concurrent seeks cannot deadlock.
+	for _, cons := range consumers {
+		cons.seekMu.Lock()
+	}
+	defer func() {
+		for _, cons := range consumers {
+			cons.seekMu.Unlock()
+		}
+	}()
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
@@ -860,6 +928,10 @@ func (c *consumer) SeekByTime(time time.Time) error {
 		// The cursor of a partition whose seek failed was not moved, so its queued messages are still valid.
 		// The messages of the partitions that were sought belong to the old position and stay discarded.
 		c.restoreMessageCh(queuedMessagesOf(drained, failed, len(consumers)))
+		// Resume only after the restore, so that the dispatchers cannot fill the channel meanwhile.
+		for _, cons := range failed {
+			cons.resumeDispatchMessage()
+		}
 	}
 
 	return errs
