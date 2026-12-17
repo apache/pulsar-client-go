@@ -202,8 +202,14 @@ func (c *regexConsumer) ReconsumeLater(msg Message, delay time.Duration) {
 func (c *regexConsumer) ReconsumeLaterWithCustomProperties(msg Message, customProperties map[string]string,
 	delay time.Duration) {
 	c.consumersLock.Lock()
-	defer c.consumersLock.Unlock()
-	reconsumeLaterWithMultipleTopics(c.consumers, c.log, msg, customProperties, delay)
+	consumer := consumerForMessageTopic(c.consumers, c.log, msg)
+	c.consumersLock.Unlock()
+	if consumer == nil {
+		return
+	}
+	// Do not hold consumersLock here: the send to the retry or DLQ router can block,
+	// and Close, Unsubscribe and topic discovery need the lock.
+	consumer.ReconsumeLaterWithCustomProperties(msg, customProperties, delay)
 }
 
 // AckID the consumption of a single message, identified by its MessageID
