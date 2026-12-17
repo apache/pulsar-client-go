@@ -223,7 +223,7 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 		messageCh:                  make(chan ConsumerMessage), // nobody reads it, so the dispatcher keeps its batch locally
 		closeCh:                    make(chan struct{}),
 		connectedCh:                make(chan uint64, 1),
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		compressionProviders:       sync.Map{},
 		options:                    &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000},
 		metrics:                    newTestMetrics(),
@@ -268,7 +268,7 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 
 	// Barrier: the dispatcher handles this event only after the reconnect branch completed, so
 	// whatever the branch drops has been dropped by now.
-	pc.dispatcherSeekingControlCh <- struct{}{}
+	pc.dispatcherSeekingControlCh <- true
 	require.Eventually(t, func() bool { return pc.isSeeking.Load() },
 		time.Second, time.Millisecond)
 
@@ -632,7 +632,7 @@ func TestSeekAfterConsumerClosedReturnsError(t *testing.T) {
 	misses := 0
 	for misses < 3 {
 		select {
-		case pc.dispatcherSeekingControlCh <- struct{}{}:
+		case pc.dispatcherSeekingControlCh <- true:
 			// The dispatcher was still parked; it returns via the closed closeCh
 			// at its next select evaluation. Keep waiting for it to exit.
 			misses = 0
@@ -2823,7 +2823,7 @@ func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
 		messageCh:                  make(chan ConsumerMessage, 1),
 		closeCh:                    make(chan struct{}),
 		connectedCh:                make(chan uint64, 1),
-		dispatcherSeekingControlCh: make(chan struct{}),
+		dispatcherSeekingControlCh: make(chan bool),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
 		dlq:                        dlq,
 		metrics: internal.NewMetricsProvider(4, map[string]string{}, registry).
@@ -2869,6 +2869,188 @@ func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return getMetricValue(t, registry, "pulsar_client_consumer_dlq_messages") == 1
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// seekFailRPCClient fails every request on a connection with ErrRequestTimeOut, as when the
+// broker does not answer a SEEK within the operation timeout, without the connection being closed.
+// Before failing, it waits until the dispatcher has processed the seek pause signal, so the
+// failure happens while dispatching is paused, like in the real sequence of a failed seek.
+type seekFailRPCClient struct {
+	internal.RPCClient
+	isSeeking *atomic.Bool
+}
+
+func (c *seekFailRPCClient) NewRequestID() uint64 { return 1 }
+
+func (c *seekFailRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection,
+	_ uint64, _ pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for !c.isSeeking.Load() {
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for the dispatcher to pause for the seek")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil, internal.ErrRequestTimeOut
+}
+
+// TestDispatchResumesAfterFailedSeek verifies that when the SEEK request of Seek or SeekByTime
+// fails without the connection being closed, the consumer keeps delivering messages: both the
+// batch the dispatcher held when the seek paused it and the messages that arrive afterwards.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1699
+func TestDispatchResumesAfterFailedSeek(t *testing.T) {
+	t.Run("Seek", func(t *testing.T) {
+		testDispatchResumesAfterFailedSeek(t, false)
+	})
+	t.Run("SeekByTime", func(t *testing.T) {
+		testDispatchResumesAfterFailedSeek(t, true)
+	})
+}
+
+// newSeekTestConsumer returns a consumer with one partition consumer whose dispatcher runs.
+// The caller sets pc.client before the first seek.
+func newSeekTestConsumer(t *testing.T) (*consumer, *partitionConsumer) {
+	pc := &partitionConsumer{
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		messageCh:                  make(chan ConsumerMessage), // not read until the test reads it
+		closeCh:                    make(chan struct{}),
+		eventsLoopDone:             make(chan struct{}),
+		connectedCh:                make(chan uint64, 1),
+		dispatcherSeekingControlCh: make(chan bool),
+		compressionProviders:       sync.Map{},
+		options:                    &partitionConsumerOpts{},
+		metrics:                    newTestMetrics(),
+		decryptor:                  crypto.NewNoopDecryptor(),
+		log:                        log.DefaultNopLogger(),
+		dlq:                        &dlqRouter{},
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	go pc.runEventsLoop()
+	pc.startDispatcher()
+	t.Cleanup(func() { close(pc.closeCh) })
+
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 1),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+	return c, pc
+}
+
+func testDispatchResumesAfterFailedSeek(t *testing.T, byTime bool) {
+	c, pc := newSeekTestConsumer(t)
+	pc.client = &client{rpcClient: &seekFailRPCClient{isSeeking: &pc.isSeeking}}
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it holds the batch.
+	pc.queueCh <- []*message{{payLoad: []byte("before-seek")}}
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	// The seek fails: the SEEK request times out and no reconnection follows.
+	var err error
+	if byTime {
+		err = c.SeekByTime(time.Now())
+	} else {
+		err = c.Seek(NewMessageID(1, 2, 0, -1))
+	}
+	require.ErrorContains(t, err, internal.ErrRequestTimeOut.Error())
+
+	receive := func(expected string) {
+		select {
+		case cm := <-pc.messageCh:
+			assert.Equal(t, expected, string(cm.Message.(*message).payLoad))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %q not dispatched after the failed seek (isSeeking=%v)",
+				expected, pc.isSeeking.Load())
+		}
+	}
+	receive("before-seek")
+
+	pc.queueCh <- []*message{{payLoad: []byte("after-seek")}}
+	receive("after-seek")
+}
+
+// gatedSeekRPCClient fails every request on a connection with ErrRequestTimeOut once its gate is
+// released. entered receives the number of the request when it reaches the connection.
+type gatedSeekRPCClient struct {
+	internal.RPCClient
+	calls   atomic.Int32
+	entered chan int32
+	gates   [2]chan struct{}
+}
+
+func (c *gatedSeekRPCClient) NewRequestID() uint64 { return 1 }
+
+func (c *gatedSeekRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection,
+	_ uint64, _ pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
+	n := c.calls.Add(1)
+	c.entered <- n
+	<-c.gates[n-1]
+	return nil, internal.ErrRequestTimeOut
+}
+
+// TestFailedSeekKeepsDispatchPausedForPendingSeek verifies that a seek that fails does not resume
+// dispatching while another seek of the same partition is still pending: the message the dispatcher
+// holds belongs to the position before the seek and must not reach the application before the
+// pending seek has returned.
+func TestFailedSeekKeepsDispatchPausedForPendingSeek(t *testing.T) {
+	c, pc := newSeekTestConsumer(t)
+	rpc := &gatedSeekRPCClient{
+		entered: make(chan int32, 2),
+		gates:   [2]chan struct{}{make(chan struct{}), make(chan struct{})},
+	}
+	pc.client = &client{rpcClient: rpc}
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it holds the batch.
+	pc.queueCh <- []*message{{payLoad: []byte("old-position")}}
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	waitEntered := func(expected int32) {
+		select {
+		case n := <-rpc.entered:
+			require.Equal(t, expected, n)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("seek request %d did not reach the connection", expected)
+		}
+	}
+
+	errA := make(chan error, 1)
+	go func() { errA <- c.Seek(NewMessageID(1, 2, 0, -1)) }()
+	waitEntered(1)
+
+	// Seek B starts while seek A is pending.
+	errB := make(chan error, 1)
+	go func() { errB <- c.Seek(NewMessageID(1, 3, 0, -1)) }()
+	time.Sleep(50 * time.Millisecond)
+
+	// Seek A fails, which resumes only its own pause.
+	close(rpc.gates[0])
+	require.ErrorContains(t, <-errA, internal.ErrRequestTimeOut.Error())
+
+	// Seek B is pending now: dispatching has to stay paused.
+	waitEntered(2)
+	assert.True(t, pc.isSeeking.Load(), "dispatching resumed while seek B is pending")
+	select {
+	case cm := <-pc.messageCh:
+		t.Fatalf("message %q dispatched while seek B is pending", string(cm.Message.(*message).payLoad))
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Seek B fails too: dispatching resumes and delivers the held message.
+	close(rpc.gates[1])
+	require.ErrorContains(t, <-errB, internal.ErrRequestTimeOut.Error())
+	select {
+	case cm := <-pc.messageCh:
+		assert.Equal(t, "old-position", string(cm.Message.(*message).payLoad))
+	case <-time.After(5 * time.Second):
+		t.Fatal("message not dispatched after both seeks failed")
+	}
 }
 
 // Issue 1657: Close() must return even when the consumer's event queue is full.

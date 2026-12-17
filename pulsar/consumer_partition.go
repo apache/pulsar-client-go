@@ -306,7 +306,10 @@ type partitionConsumer struct {
 	connectCanceler      connectCanceler
 	backoffPolicyFunc    func() backoff.Policy
 
-	dispatcherSeekingControlCh chan struct{}
+	dispatcherSeekingControlCh chan bool
+	// seekMu serializes the seeks of this partition from the pause of the dispatcher until the
+	// seek has returned, so that a seek that failed only resumes its own pause.
+	seekMu sync.Mutex
 	// handle to the dispatcher goroutine
 	isSeeking atomic.Bool
 	// After executing seekByTime, the client is unaware of the startMessageId.
@@ -324,10 +327,20 @@ type partitionConsumer struct {
 // After the seek operation, the dispatcher will continue dispatching messages automatically.
 func (pc *partitionConsumer) pauseDispatchMessage() {
 	select {
-	case pc.dispatcherSeekingControlCh <- struct{}{}:
+	case pc.dispatcherSeekingControlCh <- true:
 	case <-pc.closeCh:
 		// The dispatcher has exited, so nobody receives from the channel.
 		// Seek and SeekByTime report the closed consumer.
+	}
+}
+
+// resumeDispatchMessage resumes the dispatching paused by pauseDispatchMessage when the seek failed.
+// A successful seek makes the broker close the consumer and the reconnection resumes dispatching,
+// but no reconnection follows a failed seek.
+func (pc *partitionConsumer) resumeDispatchMessage() {
+	select {
+	case pc.dispatcherSeekingControlCh <- false:
+	case <-pc.closeCh:
 	}
 }
 
@@ -572,7 +585,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		metrics:                    metrics,
 		schemaInfoCache:            newSchemaInfoCache(client, options.topic),
 		backoffPolicyFunc:          boFunc,
-		dispatcherSeekingControlCh: make(chan struct{}),
+		dispatcherSeekingControlCh: make(chan bool),
 		ctx:                        ctx,
 		cancelFunc:                 cancelFunc,
 	}
@@ -2433,12 +2446,12 @@ func (pc *partitionConsumer) dispatcher() {
 			messages = nil
 			pc.initializeAvailablePermits(gen)
 
-		case _, ok := <-pc.dispatcherSeekingControlCh:
+		case seeking, ok := <-pc.dispatcherSeekingControlCh:
 			if !ok {
 				return
 			}
-			pc.log.Debug("received dispatcherSeekingControlCh, set isSeek to true")
-			pc.isSeeking.Store(true)
+			pc.log.Debugf("received dispatcherSeekingControlCh, set isSeeking to %v", seeking)
+			pc.isSeeking.Store(seeking)
 
 		case msgs, ok := <-queueCh:
 			if !ok {

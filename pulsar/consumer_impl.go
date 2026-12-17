@@ -872,13 +872,19 @@ func (c *consumer) Seek(msgID MessageID) error {
 			return err
 		}
 	}
+	// Hold the seek lock until the seek returns: a failed seek resumes the dispatcher, which
+	// must not release the pause of another seek of the same partition that is still pending.
+	consumer.seekMu.Lock()
+	defer consumer.seekMu.Unlock()
 	consumer.pauseDispatchMessage()
 	drained := drainMessageCh(c.messageCh)
 
 	err := consumer.Seek(msgID)
 	if err != nil {
-		// The cursor was not moved, so the queued messages are still valid.
+		// The cursor was not moved, so the queued messages are still valid. They are restored
+		// before dispatching resumes, so that the dispatcher cannot fill the channel meanwhile.
 		c.restoreMessageCh(drained)
+		consumer.resumeDispatchMessage()
 	}
 	return err
 }
@@ -887,6 +893,15 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	var errs error
 	consumers := c.partitionConsumers()
 
+	// The partitions are locked in the same order by every caller, so concurrent seeks cannot deadlock.
+	for _, cons := range consumers {
+		cons.seekMu.Lock()
+	}
+	defer func() {
+		for _, cons := range consumers {
+			cons.seekMu.Unlock()
+		}
+	}()
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
@@ -906,6 +921,10 @@ func (c *consumer) SeekByTime(time time.Time) error {
 		// The cursor of a partition whose seek failed was not moved, so its queued messages are still valid.
 		// The messages of the partitions that were sought belong to the old position and stay discarded.
 		c.restoreMessageCh(queuedMessagesOf(drained, failed, len(consumers)))
+		// Resume only after the restore, so that the dispatchers cannot fill the channel meanwhile.
+		for _, cons := range failed {
+			cons.resumeDispatchMessage()
+		}
 	}
 
 	return errs
