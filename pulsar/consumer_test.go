@@ -4335,7 +4335,7 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		URL: serviceURL,
 	})
 	assert.Nil(t, err)
-	client.Close()
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-enc-%v", time.Now().Nanosecond())
 
