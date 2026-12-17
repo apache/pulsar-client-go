@@ -4875,7 +4875,7 @@ func TestAvailablePermitsLeak(t *testing.T) {
 		URL: serviceURL,
 	})
 	assert.Nil(t, err)
-	client.Close()
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-test-ap-leak-%v", time.Now().Nanosecond())
 
