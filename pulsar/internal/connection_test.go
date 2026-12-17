@@ -20,6 +20,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/url"
 	"sync"
@@ -431,4 +432,119 @@ func TestConnectionCloseCancelsInFlightDial(t *testing.T) {
 			break
 		}
 	}
+}
+
+type dialGateLogger struct {
+	log.Logger
+	once       *sync.Once
+	beforeDial chan struct{}
+	allowDial  chan struct{}
+}
+
+func (l *dialGateLogger) SubLogger(fields log.Fields) log.Logger {
+	return &dialGateLogger{
+		Logger:     l.Logger.SubLogger(fields),
+		once:       l.once,
+		beforeDial: l.beforeDial,
+		allowDial:  l.allowDial,
+	}
+}
+
+func (l *dialGateLogger) Info(args ...interface{}) {
+	if len(args) == 1 && args[0] == "Connecting to broker" {
+		l.once.Do(func() {
+			close(l.beforeDial)
+			<-l.allowDial
+		})
+	}
+	l.Logger.Info(args...)
+}
+
+func TestConnectionCloseDiscardsCompletedDial(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	acceptDone := make(chan struct{})
+	defer func() {
+		_ = ln.Close()
+		<-acceptDone
+	}()
+
+	acceptedCh := make(chan net.Conn, 1)
+	go func() {
+		defer close(acceptDone)
+		cnx, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		acceptedCh <- cnx
+	}()
+
+	beforeDial := make(chan struct{})
+	allowDial := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseDial := func() {
+		releaseOnce.Do(func() {
+			close(allowDial)
+		})
+	}
+
+	addr := &url.URL{Scheme: "pulsar", Host: ln.Addr().String()}
+	c := newConnection(connectionOptions{
+		logicalAddr:       addr,
+		physicalAddr:      addr,
+		connectionTimeout: 2 * time.Second,
+		keepAliveInterval: 30 * time.Second,
+		auth:              auth.NewAuthDisabled(),
+		logger: &dialGateLogger{
+			Logger:     log.DefaultNopLogger(),
+			once:       &sync.Once{},
+			beforeDial: beforeDial,
+			allowDial:  allowDial,
+		},
+		metrics: newMockMetrics(),
+	})
+	defer c.Close()
+	defer releaseDial()
+
+	c.start()
+
+	select {
+	case <-beforeDial:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connect goroutine did not reach dial")
+	}
+
+	c.mu.Lock()
+	releaseDial()
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-acceptedCh:
+	case <-time.After(5 * time.Second):
+		c.mu.Unlock()
+		t.Fatal("server did not accept TCP dial")
+	}
+	defer serverConn.Close()
+
+	// Simulate Close() marking the connection closed before connect() stores c.cnx.
+	c.setStateClosed()
+	c.mu.Unlock()
+
+	select {
+	case <-c.WaitForClose():
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection did not finish closing after discarded dial")
+	}
+	c.Close()
+
+	require.NoError(t, serverConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	buf := make([]byte, 1)
+	n, readErr := serverConn.Read(buf)
+	assert.Equal(t, 0, n)
+	assert.ErrorIs(t, readErr, io.EOF)
+
+	c.mu.RLock()
+	storedCnx := c.cnx
+	c.mu.RUnlock()
+	assert.Nil(t, storedCnx)
 }
