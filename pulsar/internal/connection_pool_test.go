@@ -121,6 +121,29 @@ func (s *handshakeServer) serveConn(cnx net.Conn) {
 	}
 }
 
+func (s *handshakeServer) activeConns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
+func (s *handshakeServer) drainAccepted(t *testing.T) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", s.ln.Addr().String(), 2*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	pingType := pb.BaseCommand_PING
+	require.NoError(t, writePoolTestFrame(conn, &pb.BaseCommand{
+		Type: &pingType,
+		Ping: &pb.CommandPing{},
+	}))
+	resp, err := readPoolTestFrame(conn)
+	require.NoError(t, err)
+	require.Equal(t, pb.BaseCommand_PONG, resp.GetType())
+}
+
 func (s *handshakeServer) close() {
 	s.mu.Lock()
 	if s.closed {
@@ -241,14 +264,23 @@ func TestConnectionPoolConcurrentCloseAndGetConnection(t *testing.T) {
 	pool := newTestConnectionPool()
 	addr := srv.addrURL()
 
-	const workers = 16
+	const workers = 8
 	startCh := make(chan struct{})
 	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopWorkers := func() {
+		stopOnce.Do(func() { close(stopCh) })
+	}
+	var keySuffix atomic.Int32
 
 	var wg sync.WaitGroup
+	defer func() {
+		pool.Close()
+		stopWorkers()
+		wg.Wait()
+	}()
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		suffix := int32(i % 4)
 		go func() {
 			defer wg.Done()
 			<-startCh
@@ -258,13 +290,22 @@ func TestConnectionPoolConcurrentCloseAndGetConnection(t *testing.T) {
 					return
 				default:
 				}
-				_, _ = pool.GetConnection(addr, addr, suffix)
+				_, err := pool.GetConnection(addr, addr, keySuffix.Add(1))
+				if err != nil {
+					select {
+					case <-stopCh:
+						return
+					case <-time.After(time.Millisecond):
+					}
+				}
 			}
 		}()
 	}
 
 	close(startCh)
-	time.Sleep(10 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return srv.accepted.Load() > 0
+	}, 5*time.Second, time.Millisecond)
 
 	var closeWG sync.WaitGroup
 	for i := 0; i < 2; i++ {
@@ -275,10 +316,21 @@ func TestConnectionPoolConcurrentCloseAndGetConnection(t *testing.T) {
 		}()
 	}
 	closeWG.Wait()
-	close(stopCh)
+	// Flush pre-Close connections still queued in the listener backlog.
+	srv.drainAccepted(t)
+	acceptedAfterClose := srv.accepted.Load()
+
+	time.Sleep(150 * time.Millisecond)
+	stopWorkers()
 	wg.Wait()
 
+	assert.Equal(t, acceptedAfterClose, srv.accepted.Load(),
+		"server must not accept new connections after pool.Close returns")
 	assert.Empty(t, pool.GetConnections())
+	assert.Eventually(t, func() bool {
+		return srv.activeConns() == 0
+	}, 5*time.Second, 10*time.Millisecond,
+		"server must have no remaining open connections after pool.Close")
 
 	got, err := pool.GetConnection(addr, addr, 0)
 	assert.Nil(t, got)

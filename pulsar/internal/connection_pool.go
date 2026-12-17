@@ -135,8 +135,8 @@ func (p *connectionPool) GetConnection(logicalAddr *url.URL, physicalAddr *url.U
 			description:       p.description,
 		})
 		p.connections[key] = conn
-		p.Unlock()
 		conn.start()
+		p.Unlock()
 	} else {
 		conn.ResetLastActive()
 		// we already have a connection

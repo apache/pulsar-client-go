@@ -19,12 +19,15 @@ package internal
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/auth"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/prometheus/client_golang/prometheus"
@@ -326,4 +329,106 @@ func TestReachedEndOfTopicUnknownConsumerDoesNotCloseConnection(t *testing.T) {
 	}, nil)
 
 	assert.False(t, c.closed(), "REACHED_END_OF_TOPIC for an unknown consumer must not close the connection")
+}
+
+func TestConnectionCloseBeforeStartDoesNotDial(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			cnx, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = cnx.Close()
+		}
+	}()
+
+	addr := &url.URL{Scheme: "pulsar", Host: ln.Addr().String()}
+	c := newConnection(connectionOptions{
+		logicalAddr:       addr,
+		physicalAddr:      addr,
+		connectionTimeout: 2 * time.Second,
+		keepAliveInterval: 30 * time.Second,
+		auth:              auth.NewAuthDisabled(),
+		logger:            log.DefaultNopLogger(),
+		metrics:           newMockMetrics(),
+	})
+
+	c.Close()
+	c.start()
+
+	time.Sleep(50 * time.Millisecond)
+	_ = ln.Close()
+	<-acceptDone
+	assert.Equal(t, int32(0), accepted.Load())
+}
+
+func TestConnectionCloseCancelsInFlightDial(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	acceptedCh := make(chan net.Conn, 1)
+	go func() {
+		cnx, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		acceptedCh <- cnx
+	}()
+
+	addr := &url.URL{Scheme: "pulsar+ssl", Host: ln.Addr().String()}
+	c := newConnection(connectionOptions{
+		logicalAddr:       addr,
+		physicalAddr:      addr,
+		tls:               &TLSOptions{AllowInsecureConnection: true},
+		connectionTimeout: 10 * time.Second,
+		keepAliveInterval: 30 * time.Second,
+		auth:              auth.NewAuthDisabled(),
+		logger:            log.DefaultNopLogger(),
+		metrics:           newMockMetrics(),
+	})
+
+	c.start()
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-acceptedCh:
+	case <-time.After(5 * time.Second):
+		c.Close()
+		t.Fatal("server did not accept TLS dial")
+	}
+	defer serverConn.Close()
+
+	// Server never replies to ClientHello so tls.Dialer blocks inside connect().
+	closeDone := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection.Close blocked waiting for in-flight dial timeout")
+	}
+
+	_ = serverConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1024)
+	for {
+		_, readErr := serverConn.Read(buf)
+		if readErr != nil {
+			var netErr net.Error
+			assert.False(t, errors.As(readErr, &netErr) && netErr.Timeout(),
+				"client socket stayed open after Close")
+			break
+		}
+	}
 }
