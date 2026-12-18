@@ -1600,19 +1600,30 @@ func TestNegativeAckPrecisionBitCnt(t *testing.T) {
 		_, err = producer.Send(ctx, &ProducerMessage{Payload: []byte(content2)})
 		assert.Nil(t, err)
 
-		// Receive and nack both messages
+		// Receive both messages before nacking them. The tracker buckets a nack
+		// by trimLowerBit(nackTime+delay), so it is the nack time, not the send
+		// time, that decides the bucket. Wait until nackTime+delay is just past
+		// a window boundary so that both nacks land in the same bucket.
 		m1, err := consumer.Receive(ctx)
 		assert.Nil(t, err)
 		assert.Equal(t, content1, string(m1.Payload()))
-		consumer.Nack(m1)
 		m2, err := consumer.Receive(ctx)
 		assert.Nil(t, err)
 		assert.Equal(t, content2, string(m2.Payload()))
-		consumer.Nack(m2)
 
-		// Expected redelivery window considering precision and tracker tick
+		if windowMs > 4 {
+			offsetMs := windowMs / 8
+			targetMs := time.Now().Add(delay).UnixMilli()
+			waitMs := ((targetMs-offsetMs)/windowMs+1)*windowMs + offsetMs - targetMs
+			time.Sleep(time.Duration(waitMs) * time.Millisecond)
+		}
+
+		// Take the expected time before the nacks, so that it is not later than
+		// the time the tracker used for either of them.
 		expected := time.Now().Add(delay)
 		deviation := time.Duration(windowMs) * time.Millisecond
+		consumer.Nack(m1)
+		consumer.Nack(m2)
 
 		// Both should be redelivered in the same cycle
 		rm1, err := consumer.Receive(ctx)
@@ -1625,8 +1636,11 @@ func TestNegativeAckPrecisionBitCnt(t *testing.T) {
 		// For both the default precision (nil) and precisionBit=8, boundaryBits is 8.
 		// This checks that the default precisionBit is correctly set to 8,
 		// and that its redelivery behavior matches a consumer explicitly configured with precisionBit=8.
+		// Two different tracker cycles are at least one tick (delay/3) apart, so
+		// allow half a tick for scheduling delays between the two Receive calls.
 		if boundaryBits == 8 {
-			assert.InDelta(t, redeliveryTime1.UnixMilli(), redeliveryTime2.UnixMilli(), 1)
+			sameCycleDelta := float64((delay / 6).Milliseconds())
+			assert.InDelta(t, redeliveryTime1.UnixMilli(), redeliveryTime2.UnixMilli(), sameCycleDelta)
 		}
 
 		// Redelivery should occur within [expected-window, expected+buffer]
