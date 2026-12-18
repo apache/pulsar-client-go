@@ -512,10 +512,12 @@ func (c *consumer) internalTopicSubscribeToPartitions() error {
 
 	if err != nil {
 		// Since there were some failures,
-		// cleanup all the partitions that succeeded in creating the consumer
-		for _, c := range newConsumers {
-			if c != nil {
-				c.Close()
+		// cleanup all the partitions that succeeded in creating the consumer. The entries below
+		// startPartition are the already-running consumers copied from oldConsumers, which are
+		// still registered in c.consumers and must stay open.
+		for _, pc := range newConsumers[startPartition:] {
+			if pc != nil {
+				pc.Close()
 			}
 		}
 		return err

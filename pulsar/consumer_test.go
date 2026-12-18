@@ -6615,6 +6615,111 @@ func TestInternalTopicSubscribeToPartitionsPublishesConsumersBeforeDispatchingMe
 	}
 }
 
+// partitionUpdateFailsRPCClient makes the SUBSCRIBE for a newly added partition fail,
+// simulating a transient lookup/subscribe error while partitions are being added to an
+// existing consumer. It also answers the id and CLOSE_CONSUMER requests that creating and
+// closing partition consumers send.
+type partitionUpdateFailsRPCClient struct {
+	internal.RPCClient
+	lookupResult *internal.LookupResult
+	subscribeErr error
+	requestID    atomic.Uint64
+	consumerID   atomic.Uint64
+}
+
+func (r *partitionUpdateFailsRPCClient) NewRequestID() uint64 { return r.requestID.Add(1) }
+
+func (r *partitionUpdateFailsRPCClient) NewProducerID() uint64 { return r.requestID.Add(1) }
+
+func (r *partitionUpdateFailsRPCClient) NewConsumerID() uint64 { return r.consumerID.Add(1) }
+
+func (r *partitionUpdateFailsRPCClient) RequestOnCnxNoWait(
+	_ context.Context, _ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message,
+) error {
+	return nil
+}
+
+func (r *partitionUpdateFailsRPCClient) RequestOnCnx(
+	_ context.Context, _ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+) (*internal.RPCResult, error) {
+	switch cmdType {
+	case pb.BaseCommand_SUBSCRIBE:
+		return nil, r.subscribeErr
+	case pb.BaseCommand_CLOSE_CONSUMER:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("unexpected command type %v", cmdType)
+	}
+}
+
+func (r *partitionUpdateFailsRPCClient) LookupService(_ string) (internal.LookupService, error) {
+	return &grabConnMockLookup{result: r.lookupResult}, nil
+}
+
+// TestFailedPartitionUpdateDoesNotCloseRunningPartitionConsumers verifies that when
+// internalTopicSubscribeToPartitions fails to create the consumer for a new partition, the
+// cleanup closes only the consumers created in that call and leaves the partition consumers
+// that were already running untouched. Closing the existing consumers would leave the parent
+// consumer holding closed partition consumers in c.consumers and stop delivery from them,
+// because the error path returns before c.consumers is updated and background discovery does
+// not recreate them (the stored partition count has not changed).
+// See https://github.com/apache/pulsar-client-go/issues/1741
+func TestFailedPartitionUpdateDoesNotCloseRunningPartitionConsumers(t *testing.T) {
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+
+	rpcClient := &partitionUpdateFailsRPCClient{
+		lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+		subscribeErr: errors.New("subscribe timed out"),
+	}
+
+	// An already-running partition consumer for partition 0. It is fully set up so that
+	// Close() completes (a running events loop) and closing it is observable through its state.
+	oldPC := &partitionConsumer{
+		client: &client{
+			rpcClient: rpcClient,
+			log:       plog.DefaultNopLogger(),
+		},
+		topic:                "persistent://public/default/test-topic-partition-0",
+		name:                 "test-consumer",
+		consumerID:           100,
+		options:              &partitionConsumerOpts{subscription: "test-sub"},
+		log:                  plog.DefaultNopLogger(),
+		compressionProviders: sync.Map{},
+		metrics:              newTestMetrics(),
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 10),
+		connectClosedCh:      make(chan *connectionClosed, 1),
+		closeCh:              make(chan struct{}),
+		eventsLoopDone:       make(chan struct{}),
+		ackGroupingTracker:   newNonPersistentAckGroupingTracker(),
+	}
+	oldPC.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, oldPC)
+	oldPC.ctx, oldPC.cancelFunc = context.WithCancel(context.Background())
+	oldPC._setConn(dummyConnection{})
+	oldPC.setConsumerState(consumerReady)
+	go oldPC.runEventsLoop()
+	t.Cleanup(oldPC.Close)
+
+	// The topic grows from 1 to 2 partitions; creating the consumer for partition 1 fails.
+	c := newInternalTopicPartitionTestConsumer(internalTopicPartitionTestConsumerOptions{
+		conn:             dummyConnection{},
+		rpcClient:        rpcClient,
+		partitions:       2,
+		log:              plog.DefaultNopLogger(),
+		consumerOptions:  ConsumerOptions{SubscriptionName: "test-sub", NackPrecisionBit: ptr(defaultNackPrecisionBit)},
+		initialConsumers: []*partitionConsumer{oldPC},
+		dlq:              &dlqRouter{},
+	})
+
+	err = c.internalTopicSubscribeToPartitions()
+	require.Error(t, err, "creating the consumer for the new partition must fail")
+
+	// The failed update must not have closed the already-running partition consumer.
+	require.Equal(t, consumerState(consumerReady), oldPC.getConsumerState(),
+		"a failed partition update must not close the partition consumers that are already running")
+}
+
 type internalTopicPartitionTestConsumerOptions struct {
 	conn             internal.Connection
 	rpcClient        internal.RPCClient
