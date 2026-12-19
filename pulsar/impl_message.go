@@ -378,6 +378,9 @@ func (msg *message) GetSchemaValue(v interface{}) error {
 		}
 		return schema.Decode(msg.payLoad, v)
 	}
+	if msg.schema == nil {
+		return newError(SchemaFailure, "message has no schema")
+	}
 	return msg.schema.Decode(msg.payLoad, v)
 }
 
