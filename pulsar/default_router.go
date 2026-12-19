@@ -41,6 +41,28 @@ func NewDefaultRouter(
 	maxBatchingSize uint,
 	maxBatchingDelay time.Duration,
 	disableBatching bool) func(*ProducerMessage, uint32) int {
+	return newDefaultRouter(hashFunc, false, maxBatchingMessages, maxBatchingSize, maxBatchingDelay, disableBatching)
+}
+
+func newDefaultRouterForScheme(
+	scheme HashingScheme,
+	maxBatchingMessages uint,
+	maxBatchingSize uint,
+	maxBatchingDelay time.Duration,
+	disableBatching bool) func(*ProducerMessage, uint32) int {
+	return newDefaultRouter(getHashingFunction(scheme), scheme == JavaCompatibleStringHash,
+		maxBatchingMessages, maxBatchingSize, maxBatchingDelay, disableBatching)
+}
+
+// newDefaultRouter returns the default router. With keyBeforeOrderingKey, it routes a message
+// that has both a Key and an OrderingKey by its Key.
+func newDefaultRouter(
+	hashFunc func(string) uint32,
+	keyBeforeOrderingKey bool,
+	maxBatchingMessages uint,
+	maxBatchingSize uint,
+	maxBatchingDelay time.Duration,
+	disableBatching bool) func(*ProducerMessage, uint32) int {
 	state := &defaultRouter{
 		currentPartitionCursor: rand.Uint32(),
 		lastBatchTimestamp:     time.Now().UnixNano(),
@@ -51,6 +73,11 @@ func NewDefaultRouter(
 		if numPartitions == 1 {
 			// When there are no partitions, don't even bother
 			return 0
+		}
+
+		if keyBeforeOrderingKey && len(message.Key) != 0 {
+			// The Java client routes by the key and ignores the ordering key
+			return int(hashFunc(message.Key) % numPartitions)
 		}
 
 		if len(message.OrderingKey) != 0 {
