@@ -281,6 +281,9 @@ func (c *connection) start() {
 }
 
 func (c *connection) connect() bool {
+	if c.closed() {
+		return false
+	}
 	c.log.Info("Connecting to broker")
 
 	var (
@@ -317,6 +320,11 @@ func (c *connection) connect() bool {
 	}
 
 	c.mu.Lock()
+	if c.closed() {
+		c.mu.Unlock()
+		_ = cnx.Close()
+		return false
+	}
 	c.cnx = cnx
 	c.log = c.log.SubLogger(log.Fields{"local_addr": c.cnx.LocalAddr()})
 	c.log.Info("TCP connection established")
@@ -393,10 +401,12 @@ func (c *connection) IsProxied() bool {
 	return c.logicalAddr.Host != c.physicalAddr.Host
 }
 
-func (c *connection) waitUntilReady() error {
+func (c *connection) waitUntilReady(ctx context.Context) error {
 	select {
 	case <-c.readyCh:
-		return nil
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-c.closeCh:
 		// Connection has been closed while waiting for the readiness.
 		return errors.New("connection error")

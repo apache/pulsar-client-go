@@ -581,3 +581,30 @@ func TestRequestToAnyBroker_RetryMaxBackoff(t *testing.T) {
 	assert.LessOrEqual(t, at-16*time.Second, 2400*time.Millisecond)
 	assert.Greater(t, len(attempts), 9)
 }
+
+func TestStartupLookup_RetryMaxBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &refusedPool{start: time.Now()}
+		metrics := NewMetricsProvider(1, nil, prometheus.NewRegistry())
+		rpc, err := NewRPCClient("pulsar://localhost:6650", pool, time.Minute,
+			log.DefaultNopLogger(), metrics, "", nil, nil, nil, time.Second)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 32*time.Second)
+		defer cancel()
+		lookup, err := RPCClientWithContext(ctx, rpc).LookupService("")
+		require.NoError(t, err)
+		_, err = lookup.Lookup("persistent://public/default/t")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		cancel()
+		synctest.Wait()
+
+		// The startup wrapper must use the client's 1s cap, including jitter.
+		for i := 4; i < len(pool.attempts); i++ {
+			assert.LessOrEqual(t, pool.attempts[i]-pool.attempts[i-1], 1200*time.Millisecond)
+		}
+		at, ok := firstAttemptAfter(pool.attempts, 16*time.Second)
+		require.True(t, ok)
+		assert.LessOrEqual(t, at-16*time.Second, 1200*time.Millisecond)
+		assert.Greater(t, len(pool.attempts), 9)
+	})
+}
