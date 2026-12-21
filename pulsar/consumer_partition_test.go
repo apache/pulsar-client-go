@@ -223,7 +223,7 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 		messageCh:                  make(chan ConsumerMessage), // nobody reads it, so the dispatcher keeps its batch locally
 		closeCh:                    make(chan struct{}),
 		connectedCh:                make(chan uint64, 1),
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		compressionProviders:       sync.Map{},
 		options:                    &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000},
 		metrics:                    newTestMetrics(),
@@ -268,7 +268,7 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 
 	// Barrier: the dispatcher handles this event only after the reconnect branch completed, so
 	// whatever the branch drops has been dropped by now.
-	pc.dispatcherSeekingControlCh <- struct{}{}
+	pc.dispatcherSeekingControlCh <- true
 	require.Eventually(t, func() bool { return pc.isSeeking.Load() },
 		time.Second, time.Millisecond)
 
@@ -338,6 +338,134 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 			assert.Zero(t, pc.incomingMessages.Load())
 		})
 	}
+}
+
+// TestDispatcherDoesNotSendAfterConsumerClose verifies that once Close() has
+// returned, the dispatcher never sends to the application's MessageChannel
+// again: an application that supplied its own MessageChannel may close it
+// after Close() returned, and a dispatcher send afterwards panics with
+// "send on closed channel".
+//
+// The dispatcher's select has both a case on closeCh and a case sending to
+// the application channel, and nothing joins the dispatcher before Close()
+// returns. When closeCh closes while the dispatcher still holds messages and
+// the application channel has room, both cases are ready and Go picks one at
+// random, so the dispatcher can keep sending after Close() returned. The race
+// window is narrow and scheduling dependent, so the scenario is run many
+// times: on the unfixed code at least one iteration is expected to hit the
+// panic, and the test fails.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1730
+func TestDispatcherDoesNotSendAfterConsumerClose(t *testing.T) {
+	const iterations = 500
+	const batches = 100
+	metrics := newTestMetrics()
+	for i := 0; i < iterations; i++ {
+		t.Run(fmt.Sprintf("iteration-%d", i), func(t *testing.T) {
+			brokerURL, _ := url.Parse("pulsar://localhost:6650")
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{
+				cnx: cnx,
+				lookupResult: &internal.LookupResult{
+					LogicalAddr:  brokerURL,
+					PhysicalAddr: brokerURL,
+				},
+			}
+			pool := &grabConnMockPool{cnx: cnx}
+			c := &client{
+				cnxPool:   pool,
+				rpcClient: rpc,
+				log:       log.DefaultNopLogger(),
+				memLimit:  internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+			}
+			opts := &partitionConsumerOpts{
+				topic:                 "persistent://public/default/test",
+				subscription:          "sub",
+				autoReceiverQueueSize: true,
+				receiverQueueSize:     1000,
+			}
+			// The application's channel: unbuffered, as applications commonly provide.
+			messageCh := make(chan ConsumerMessage)
+			pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, metrics, false)
+			require.NoError(t, err)
+
+			// The dispatcher, wrapped so that a "send on closed channel" panic
+			// becomes a test failure instead of crashing the test binary.
+			dispatcherDone := make(chan struct{})
+			var dispatcherPanic atomic.Value
+			// Registered like startDispatcher does, so that Close() waits for it.
+			dispatcherExited := pc.beginDispatcher()
+			require.NotNil(t, dispatcherExited)
+			go func() {
+				defer close(dispatcherDone)
+				defer dispatcherExited()
+				defer func() {
+					if r := recover(); r != nil {
+						dispatcherPanic.Store(fmt.Sprintf("%v", r))
+					}
+				}()
+				pc.dispatcher()
+			}()
+
+			// The application receives from its channel until it is closed.
+			firstReceived := make(chan struct{})
+			receiverDone := make(chan struct{})
+			go func() {
+				defer close(receiverDone)
+				var first sync.Once
+				for range messageCh {
+					first.Do(func() { close(firstReceived) })
+				}
+			}()
+
+			// A flow of messages: the dispatcher holds batches and delivers them
+			// to the application channel.
+			for j := 0; j < batches; j++ {
+				require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+			}
+
+			// Wait until the dispatcher is delivering the flow.
+			select {
+			case <-firstReceived:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dispatcher did not deliver the first message")
+			}
+
+			// Close() returns. The bug: nothing waits for the dispatcher, so it
+			// can still be running after Close() returned.
+			pc.Close()
+
+			// The application closes its own channel after Close() returned, as
+			// the documentation allows. A dispatcher send afterwards panics.
+			close(messageCh)
+			<-receiverDone
+
+			select {
+			case <-dispatcherDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dispatcher did not exit after close")
+			}
+			if r := dispatcherPanic.Load(); r != nil {
+				t.Fatalf("the dispatcher sent to the application's MessageChannel "+
+					"after Close() returned and panicked: %v", r)
+			}
+		})
+	}
+}
+
+// TestDispatcherNotStartedAfterConsumerClose verifies that a dispatcher is not started once the consumer is
+// closing: closeAndWait has already finished waiting, so nobody would wait for it and it could send to the
+// application's MessageChannel after Close() returned.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1730
+func TestDispatcherNotStartedAfterConsumerClose(t *testing.T) {
+	pc, _, _ := newPrefetchGaugeConsumer(t, false)
+	pc.Close()
+
+	assert.Nil(t, pc.beginDispatcher())
+	pc.startDispatcher()
+
+	pc.dispatcherMu.Lock()
+	defer pc.dispatcherMu.Unlock()
+	assert.Nil(t, pc.dispatcherDone)
 }
 
 // TestCloseReturnsWhileReconnectWaitsForMissingDispatcher verifies that
@@ -504,7 +632,7 @@ func TestSeekAfterConsumerClosedReturnsError(t *testing.T) {
 	misses := 0
 	for misses < 3 {
 		select {
-		case pc.dispatcherSeekingControlCh <- struct{}{}:
+		case pc.dispatcherSeekingControlCh <- true:
 			// The dispatcher was still parked; it returns via the closed closeCh
 			// at its next select evaluation. Keep waiting for it to exit.
 			misses = 0
@@ -2596,6 +2724,229 @@ func (r *blockingFlowRPCClient) flowPermits() []uint32 {
 	return append([]uint32(nil), r.permits...)
 }
 
+// topicDeletedRPCClient wraps grabConnSpyRPCClient so that the first topic
+// lookup succeeds (the initial subscribe) and every later lookup fails with
+// TopicNotFound, as when the topic is deleted while the consumer reconnects.
+type topicDeletedRPCClient struct {
+	*grabConnSpyRPCClient
+	lookups atomic.Int32
+}
+
+func (r *topicDeletedRPCClient) LookupService(uri string) (internal.LookupService, error) {
+	if r.lookups.Add(1) == 1 {
+		return r.grabConnSpyRPCClient.LookupService(uri)
+	}
+	return &topicDeletedLookupService{}, nil
+}
+
+type topicDeletedLookupService struct {
+	internal.LookupService
+}
+
+func (l *topicDeletedLookupService) Lookup(_ string) (*internal.LookupResult, error) {
+	return nil, errors.New("TopicNotFound")
+}
+
+// TestReconnectGiveUpDuringSubscribeDoesNotPanic verifies that a partition
+// consumer that gives up reconnecting while the parent consumer is still being
+// built — newInternalConsumer has not set stopDiscovery yet — closes the parent
+// without panicking on the nil stopDiscovery. With the bug the test binary dies
+// with "panic: runtime error: invalid memory address or nil pointer dereference"
+// in consumer.closeWithCause. This is the regression test for
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestReconnectGiveUpDuringSubscribeDoesNotPanic(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	rpc := &topicDeletedRPCClient{
+		grabConnSpyRPCClient: &grabConnSpyRPCClient{
+			cnx: cnx,
+			lookupResult: &internal.LookupResult{
+				LogicalAddr:  brokerURL,
+				PhysicalAddr: brokerURL,
+			},
+		},
+	}
+
+	c := &client{
+		cnxPool:   &grabConnMockPool{cnx: cnx},
+		rpcClient: rpc,
+		log:       log.DefaultNopLogger(),
+	}
+	c.handlers = internal.NewClientHandlers()
+
+	// The parent is in the state newInternalConsumer leaves it in while
+	// internalTopicSubscribeToPartitions is running: stopDiscovery is still nil.
+	parent := &consumer{
+		topic:        "persistent://public/default/test",
+		client:       c,
+		consumerName: "c",
+		closeCh:      make(chan struct{}),
+		errorCh:      make(chan error),
+		dlq:          &dlqRouter{},
+		rlq:          &retryRouter{},
+		log:          c.log,
+		metrics:      newTestMetrics(),
+	}
+
+	opts := &partitionConsumerOpts{
+		topic:             "persistent://public/default/test-partition-0",
+		subscription:      "sub",
+		partitionIdx:      0,
+		receiverQueueSize: 100,
+	}
+	pc, err := newPartitionConsumer(parent, c, opts, make(chan ConsumerMessage),
+		&dlqRouter{}, newTestMetrics(), false)
+	require.NoError(t, err)
+
+	// The connection drops and the reconnect fails with the non-retriable
+	// TopicNotFound error, so the partition consumer gives up and closes the
+	// parent from a new goroutine.
+	pc.connectClosedCh <- &connectionClosed{}
+
+	// The give-up must close the parent cleanly instead of crashing the process
+	// on the unset stopDiscovery.
+	select {
+	case <-parent.closeCh:
+	case <-time.After(30 * time.Second):
+		t.Fatal("parent consumer was not closed after the partition consumer gave up reconnecting")
+	}
+}
+
+// newSubscribingConsumer builds a consumer in the state newInternalConsumer leaves it in after
+// internalTopicSubscribeToPartitions has returned and before startPartitionDiscovery: numPartitions
+// partition consumers are subscribed, stored and counted in the partitions gauge. The gauge lives in
+// the returned registry.
+func newSubscribingConsumer(t *testing.T, numPartitions int) (*consumer, prometheus.Gatherer) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	c := &client{
+		cnxPool: &grabConnMockPool{cnx: cnx},
+		rpcClient: &grabConnSpyRPCClient{
+			cnx: cnx,
+			lookupResult: &internal.LookupResult{
+				LogicalAddr:  brokerURL,
+				PhysicalAddr: brokerURL,
+			},
+		},
+		log: log.DefaultNopLogger(),
+	}
+	c.handlers = internal.NewClientHandlers()
+
+	registry := prometheus.NewRegistry()
+	parent := &consumer{
+		topic:        "persistent://public/default/test",
+		client:       c,
+		consumerName: "c",
+		closeCh:      make(chan struct{}),
+		errorCh:      make(chan error),
+		dlq:          &dlqRouter{},
+		rlq:          &retryRouter{},
+		log:          c.log,
+		metrics:      internal.NewMetricsProvider(4, map[string]string{}, registry).GetLeveledMetrics("topic"),
+	}
+
+	pcs := make([]*partitionConsumer, numPartitions)
+	for i := range pcs {
+		opts := &partitionConsumerOpts{
+			topic:             fmt.Sprintf("persistent://public/default/test-partition-%d", i),
+			subscription:      "sub",
+			partitionIdx:      i,
+			receiverQueueSize: 100,
+		}
+		pc, err := newPartitionConsumer(parent, c, opts, make(chan ConsumerMessage),
+			&dlqRouter{}, parent.metrics, false)
+		require.NoError(t, err)
+		pcs[i] = pc
+	}
+	parent.consumers.Store(pcs)
+	parent.metrics.ConsumersPartitions.Add(float64(numPartitions))
+	return parent, registry
+}
+
+func activePartitions(t *testing.T, registry prometheus.Gatherer) float64 {
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "pulsar_client_consumers_partitions_active" {
+			require.Len(t, family.GetMetric(), 1)
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatal("pulsar_client_consumers_partitions_active not found")
+	return 0
+}
+
+func requirePartitionConsumersClosed(t *testing.T, parent *consumer) {
+	for _, pc := range parent.partitionConsumers() {
+		require.Equal(t, consumerState(consumerClosed), pc.getConsumerState(),
+			"partition consumer %d was left open", pc.partitionIdx)
+	}
+}
+
+// TestConsumerClosedBeforePartitionsStored verifies that when a partition consumer gives up
+// reconnecting and closes the parent before the parent has stored its partition consumers, so
+// that the close does not see them, startPartitionDiscovery closes them, takes them out of the
+// partitions gauge and fails with ConsumerClosed and the give-up cause. See
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestConsumerClosedBeforePartitionsStored(t *testing.T) {
+	parent, registry := newSubscribingConsumer(t, 3)
+
+	// The close took its snapshot before the partition consumers were stored.
+	stored := parent.consumers.Swap([]*partitionConsumer(nil))
+	cause := errors.New("TopicNotFound")
+	parent.closeWithCause(cause)
+	parent.consumers.Store(stored)
+
+	err := parent.startPartitionDiscovery(time.Hour)
+
+	var perr *Error
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, ConsumerClosed, perr.Result())
+	assert.ErrorIs(t, err, cause)
+	assert.Contains(t, err.Error(), "TopicNotFound")
+	assert.Nil(t, parent.stopDiscovery)
+	requirePartitionConsumersClosed(t, parent)
+	assert.Equal(t, float64(0), activePartitions(t, registry))
+}
+
+// TestConsumerClosedWhileStartingPartitionDiscovery verifies that a partition consumer giving up
+// reconnecting, which closes the parent from its own goroutine, can race with
+// startPartitionDiscovery without closing a partition consumer twice at once: that hung either
+// side, or panicked closing the ack grouping tracker twice. Whichever side wins, every partition
+// consumer ends up closed and the partitions gauge goes back to zero. See
+// https://github.com/apache/pulsar-client-go/issues/1674
+func TestConsumerClosedWhileStartingPartitionDiscovery(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		parent, registry := newSubscribingConsumer(t, 3)
+
+		go parent.closeWithCause(errors.New("TopicNotFound"))
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- parent.startPartitionDiscovery(time.Hour)
+		}()
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: startPartitionDiscovery did not return", i)
+		}
+		if err != nil {
+			var perr *Error
+			require.ErrorAs(t, err, &perr)
+			require.Equal(t, ConsumerClosed, perr.Result())
+		}
+		select {
+		case <-parent.closeCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: the parent consumer was not closed", i)
+		}
+		requirePartitionConsumersClosed(t, parent)
+		require.Eventually(t, func() bool { return activePartitions(t, registry) == 0 },
+			5*time.Second, 10*time.Millisecond, "iteration %d: partitions gauge is not zero", i)
+	}
+}
+
 // getMetricValue sums all samples of the named counter or gauge metric in the
 // registry. It returns 0 when the metric has no samples.
 func getMetricValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
@@ -2651,7 +3002,7 @@ func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
 		messageCh:                  make(chan ConsumerMessage, 1),
 		closeCh:                    make(chan struct{}),
 		connectedCh:                make(chan uint64, 1),
-		dispatcherSeekingControlCh: make(chan struct{}),
+		dispatcherSeekingControlCh: make(chan bool),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
 		dlq:                        dlq,
 		metrics: internal.NewMetricsProvider(4, map[string]string{}, registry).
@@ -2697,6 +3048,188 @@ func TestDlqCounterNotIncrementedBeforeHandoverToDlqRouter(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return getMetricValue(t, registry, "pulsar_client_consumer_dlq_messages") == 1
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// seekFailRPCClient fails every request on a connection with ErrRequestTimeOut, as when the
+// broker does not answer a SEEK within the operation timeout, without the connection being closed.
+// Before failing, it waits until the dispatcher has processed the seek pause signal, so the
+// failure happens while dispatching is paused, like in the real sequence of a failed seek.
+type seekFailRPCClient struct {
+	internal.RPCClient
+	isSeeking *atomic.Bool
+}
+
+func (c *seekFailRPCClient) NewRequestID() uint64 { return 1 }
+
+func (c *seekFailRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection,
+	_ uint64, _ pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for !c.isSeeking.Load() {
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for the dispatcher to pause for the seek")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil, internal.ErrRequestTimeOut
+}
+
+// TestDispatchResumesAfterFailedSeek verifies that when the SEEK request of Seek or SeekByTime
+// fails without the connection being closed, the consumer keeps delivering messages: both the
+// batch the dispatcher held when the seek paused it and the messages that arrive afterwards.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1699
+func TestDispatchResumesAfterFailedSeek(t *testing.T) {
+	t.Run("Seek", func(t *testing.T) {
+		testDispatchResumesAfterFailedSeek(t, false)
+	})
+	t.Run("SeekByTime", func(t *testing.T) {
+		testDispatchResumesAfterFailedSeek(t, true)
+	})
+}
+
+// newSeekTestConsumer returns a consumer with one partition consumer whose dispatcher runs.
+// The caller sets pc.client before the first seek.
+func newSeekTestConsumer(t *testing.T) (*consumer, *partitionConsumer) {
+	pc := &partitionConsumer{
+		queueCh:                    make(chan []*message, 1),
+		eventsCh:                   make(chan interface{}, 1),
+		messageCh:                  make(chan ConsumerMessage), // not read until the test reads it
+		closeCh:                    make(chan struct{}),
+		eventsLoopDone:             make(chan struct{}),
+		connectedCh:                make(chan uint64, 1),
+		dispatcherSeekingControlCh: make(chan bool),
+		compressionProviders:       sync.Map{},
+		options:                    &partitionConsumerOpts{},
+		metrics:                    newTestMetrics(),
+		decryptor:                  crypto.NewNoopDecryptor(),
+		log:                        log.DefaultNopLogger(),
+		dlq:                        &dlqRouter{},
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	go pc.runEventsLoop()
+	pc.startDispatcher()
+	t.Cleanup(func() { close(pc.closeCh) })
+
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 1),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+	return c, pc
+}
+
+func testDispatchResumesAfterFailedSeek(t *testing.T, byTime bool) {
+	c, pc := newSeekTestConsumer(t)
+	pc.client = &client{rpcClient: &seekFailRPCClient{isSeeking: &pc.isSeeking}}
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it holds the batch.
+	pc.queueCh <- []*message{{payLoad: []byte("before-seek")}}
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	// The seek fails: the SEEK request times out and no reconnection follows.
+	var err error
+	if byTime {
+		err = c.SeekByTime(time.Now())
+	} else {
+		err = c.Seek(NewMessageID(1, 2, 0, -1))
+	}
+	require.ErrorContains(t, err, internal.ErrRequestTimeOut.Error())
+
+	receive := func(expected string) {
+		select {
+		case cm := <-pc.messageCh:
+			assert.Equal(t, expected, string(cm.Message.(*message).payLoad))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %q not dispatched after the failed seek (isSeeking=%v)",
+				expected, pc.isSeeking.Load())
+		}
+	}
+	receive("before-seek")
+
+	pc.queueCh <- []*message{{payLoad: []byte("after-seek")}}
+	receive("after-seek")
+}
+
+// gatedSeekRPCClient fails every request on a connection with ErrRequestTimeOut once its gate is
+// released. entered receives the number of the request when it reaches the connection.
+type gatedSeekRPCClient struct {
+	internal.RPCClient
+	calls   atomic.Int32
+	entered chan int32
+	gates   [2]chan struct{}
+}
+
+func (c *gatedSeekRPCClient) NewRequestID() uint64 { return 1 }
+
+func (c *gatedSeekRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection,
+	_ uint64, _ pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
+	n := c.calls.Add(1)
+	c.entered <- n
+	<-c.gates[n-1]
+	return nil, internal.ErrRequestTimeOut
+}
+
+// TestFailedSeekKeepsDispatchPausedForPendingSeek verifies that a seek that fails does not resume
+// dispatching while another seek of the same partition is still pending: the message the dispatcher
+// holds belongs to the position before the seek and must not reach the application before the
+// pending seek has returned.
+func TestFailedSeekKeepsDispatchPausedForPendingSeek(t *testing.T) {
+	c, pc := newSeekTestConsumer(t)
+	rpc := &gatedSeekRPCClient{
+		entered: make(chan int32, 2),
+		gates:   [2]chan struct{}{make(chan struct{}), make(chan struct{})},
+	}
+	pc.client = &client{rpcClient: rpc}
+
+	// The dispatcher is the only reader of queueCh, so queueCh emptying means it holds the batch.
+	pc.queueCh <- []*message{{payLoad: []byte("old-position")}}
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+		time.Second, time.Millisecond)
+
+	waitEntered := func(expected int32) {
+		select {
+		case n := <-rpc.entered:
+			require.Equal(t, expected, n)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("seek request %d did not reach the connection", expected)
+		}
+	}
+
+	errA := make(chan error, 1)
+	go func() { errA <- c.Seek(NewMessageID(1, 2, 0, -1)) }()
+	waitEntered(1)
+
+	// Seek B starts while seek A is pending.
+	errB := make(chan error, 1)
+	go func() { errB <- c.Seek(NewMessageID(1, 3, 0, -1)) }()
+	time.Sleep(50 * time.Millisecond)
+
+	// Seek A fails, which resumes only its own pause.
+	close(rpc.gates[0])
+	require.ErrorContains(t, <-errA, internal.ErrRequestTimeOut.Error())
+
+	// Seek B is pending now: dispatching has to stay paused.
+	waitEntered(2)
+	assert.True(t, pc.isSeeking.Load(), "dispatching resumed while seek B is pending")
+	select {
+	case cm := <-pc.messageCh:
+		t.Fatalf("message %q dispatched while seek B is pending", string(cm.Message.(*message).payLoad))
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Seek B fails too: dispatching resumes and delivers the held message.
+	close(rpc.gates[1])
+	require.ErrorContains(t, <-errB, internal.ErrRequestTimeOut.Error())
+	select {
+	case cm := <-pc.messageCh:
+		assert.Equal(t, "old-position", string(cm.Message.(*message).payLoad))
+	case <-time.After(5 * time.Second):
+		t.Fatal("message not dispatched after both seeks failed")
+	}
 }
 
 // Issue 1657: Close() must return even when the consumer's event queue is full.
