@@ -392,9 +392,20 @@ func TestReconsumeLaterOnClosedConsumerDoesNotBlock(t *testing.T) {
 				metrics:       newTestMetrics(),
 				stopDiscovery: func() {},
 			}
-			// Close skips a partition consumer in the initial state, and messageID
-			// still resolves the message through it after the consumer is closed.
-			c.consumers.Store([]*partitionConsumer{{}})
+			// Keep a closed partition consumer so messageID can still resolve the
+			// message after Close, even though the events loop has exited.
+			pc := &partitionConsumer{
+				cancelFunc:         func() {},
+				ackGroupingTracker: &nonPersistentAckGroupingTracker{},
+				eventsCh:           make(chan interface{}),
+				closeCh:            make(chan struct{}),
+				eventsLoopDone:     make(chan struct{}),
+			}
+			pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+			pc.setConsumerState(consumerClosed)
+			close(pc.closeCh)
+			close(pc.eventsLoopDone)
+			c.consumers.Store([]*partitionConsumer{pc})
 
 			c.Close()
 			// Wait until both routers have stopped, so that nothing reads their
