@@ -18,6 +18,7 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"sync"
@@ -28,6 +29,9 @@ import (
 
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
+
+// ErrConnectionPoolClosed is returned when GetConnection is called on a closed pool.
+var ErrConnectionPoolClosed = errors.New("connection pool closed")
 
 // ConnectionPool is a interface of connection pool.
 type ConnectionPool interface {
@@ -54,6 +58,7 @@ type connectionPool struct {
 	roundRobinCnt         uint32
 	keepAliveInterval     time.Duration
 	closeCh               chan struct{}
+	closed                bool
 
 	metrics     *Metrics
 	log         log.Logger
@@ -95,6 +100,11 @@ func (p *connectionPool) GetConnection(logicalAddr *url.URL, physicalAddr *url.U
 	key := fmt.Sprint(logicalAddr.Host, "-", physicalAddr.Host, "-", keySuffix)
 
 	p.Lock()
+	if p.closed {
+		p.Unlock()
+		return nil, ErrConnectionPoolClosed
+	}
+
 	conn, ok := p.connections[key]
 	if ok {
 		p.log.Debugf("Found connection in pool key=%s logical_addr=%+v physical_addr=%+v",
@@ -125,8 +135,8 @@ func (p *connectionPool) GetConnection(logicalAddr *url.URL, physicalAddr *url.U
 			description:       p.description,
 		})
 		p.connections[key] = conn
-		p.Unlock()
 		conn.start()
+		p.Unlock()
 	} else {
 		conn.ResetLastActive()
 		// we already have a connection
@@ -153,6 +163,11 @@ func (p *connectionPool) GenerateRoundRobinIndex() int32 {
 
 func (p *connectionPool) Close() {
 	p.Lock()
+	if p.closed {
+		p.Unlock()
+		return
+	}
+	p.closed = true
 	close(p.closeCh)
 	for k, c := range p.connections {
 		delete(p.connections, k)

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -580,4 +581,110 @@ func TestRegexConsumerReconsumeLater(t *testing.T) {
 			}
 		}()
 	}
+}
+
+// blockingReconsumeConsumer is an internal consumer whose ReconsumeLaterWithCustomProperties
+// blocks until release is closed, like a send to a retry or DLQ router that is not reading.
+type blockingReconsumeConsumer struct {
+	Consumer
+	sendStarted chan struct{}
+	release     chan struct{}
+}
+
+func (c *blockingReconsumeConsumer) ReconsumeLaterWithCustomProperties(Message, map[string]string,
+	time.Duration) {
+	c.sendStarted <- struct{}{}
+	<-c.release
+}
+
+func (c *blockingReconsumeConsumer) Close() {}
+
+// TestRegexConsumerReconsumeLaterDoesNotHoldConsumersLock checks that Close() is not blocked
+// by a ReconsumeLater call whose send to the retry or DLQ router is blocked.
+func TestRegexConsumerReconsumeLaterDoesNotHoldConsumersLock(t *testing.T) {
+	topic := "persistent://public/default/regex-reconsume-lock-topic"
+	internalConsumer := &blockingReconsumeConsumer{
+		sendStarted: make(chan struct{}, 1),
+		release:     make(chan struct{}),
+	}
+	defer close(internalConsumer.release)
+
+	rc := &regexConsumer{
+		client:    &client{handlers: internal.NewClientHandlers()},
+		consumers: map[string]Consumer{topic: internalConsumer},
+		closeCh:   make(chan struct{}),
+		ticker:    time.NewTicker(time.Hour),
+		dlq:       &dlqRouter{},
+		rlq:       &retryRouter{},
+		log:       log.DefaultNopLogger(),
+	}
+	msg := &message{
+		topic:      topic,
+		msgID:      newTrackingMessageID(10, 20, -1, 0, 0, nil),
+		properties: map[string]string{},
+	}
+
+	go rc.ReconsumeLater(msg, time.Second)
+	select {
+	case <-internalConsumer.sendStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReconsumeLater did not reach the internal consumer")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		rc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close() is blocked by a pending ReconsumeLater")
+	}
+}
+
+// lastMessageIDsConsumer is a Consumer that does not talk to a broker; only
+// GetLastMessageIDs can be called on it.
+type lastMessageIDsConsumer struct {
+	Consumer
+}
+
+func (lastMessageIDsConsumer) GetLastMessageIDs() ([]TopicMessageID, error) {
+	return nil, nil
+}
+
+func TestRegexConsumerGetLastMessageIDsConcurrentWithDiscovery(t *testing.T) {
+	rc := &regexConsumer{consumers: make(map[string]Consumer)}
+	const topicCount = 8
+	for i := 0; i < topicCount; i++ {
+		rc.consumers[fmt.Sprintf("topic-%d", i)] = lastMessageIDsConsumer{}
+	}
+
+	deadline := time.Now().Add(time.Second)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Mutate the consumers map under consumersLock like subscribe and unsubscribe do.
+	go func() {
+		defer wg.Done()
+		for i := 0; time.Now().Before(deadline); i++ {
+			key := fmt.Sprintf("topic-%d", i%topicCount)
+			rc.consumersLock.Lock()
+			delete(rc.consumers, key)
+			rc.consumers[key] = lastMessageIDsConsumer{}
+			rc.consumersLock.Unlock()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for time.Now().Before(deadline) {
+			ids, err := rc.GetLastMessageIDs()
+			assert.NoError(t, err)
+			assert.Empty(t, ids)
+		}
+	}()
+
+	wg.Wait()
+	assert.Len(t, cloneConsumers(rc), topicCount)
 }

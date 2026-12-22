@@ -39,6 +39,10 @@ type zeroQueueConsumer struct {
 	consumerName              string
 	disableForceTopicCreation bool
 	waitingOnReceive          uAtomic.Bool
+	// receiveMu serializes Receive calls. It is held for the whole wait for a message, so it is kept
+	// apart from the consumer mutex: Close, Unsubscribe, Seek and SeekByTime must not wait for a
+	// pending Receive.
+	receiveMu sync.Mutex
 
 	messageCh chan ConsumerMessage
 
@@ -126,13 +130,18 @@ func (z *zeroQueueConsumer) Receive(ctx context.Context) (Message, error) {
 		z.log.WithField("state", state).Error("Failed to ack by closing or closed consumer")
 		return nil, errors.New("consumer state is closed")
 	}
-	z.Lock()
-	defer z.Unlock()
+	z.receiveMu.Lock()
+	defer z.receiveMu.Unlock()
 	z.waitingOnReceive.Store(true)
 	z.pc.availablePermits.inc()
 	for {
 		select {
 		case <-z.closeCh:
+			z.waitingOnReceive.Store(false)
+			return nil, newError(ConsumerClosed, "consumer closed")
+		case <-z.pc.closeCh:
+			// The partition consumer is closed without the wrapper's Close, for example by a successful
+			// Unsubscribe, so nothing can arrive for this Receive any more.
 			z.waitingOnReceive.Store(false)
 			return nil, newError(ConsumerClosed, "consumer closed")
 		case cm, ok := <-z.messageCh:
@@ -268,14 +277,20 @@ func (z *zeroQueueConsumer) Close() {
 // with the supplied cause. The hook fires exactly once per consumer.
 func (z *zeroQueueConsumer) closeWithCause(err error) {
 	z.closeOnce.Do(func() {
+		// Close closeCh before taking the mutex: a Receive that is waiting holds
+		// the mutex until closeCh is closed, so it would otherwise block Close forever.
+		close(z.closeCh)
 		z.Lock()
 		defer z.Unlock()
 
 		z.pc.Close()
-		close(z.closeCh)
 		z.client.handlers.Del(z)
-		z.dlq.close()
-		z.rlq.close()
+		// The routers of an internal consumer of a multi-topic or regex consumer are
+		// shared with its siblings and closed by the parent consumer.
+		if !z.disableForceTopicCreation {
+			z.dlq.close()
+			z.rlq.close()
+		}
 		z.metrics.ConsumersClosed.Inc()
 		z.metrics.ConsumersPartitions.Sub(float64(1))
 		z.options.Interceptors.OnConsumerClose(z, err)
@@ -294,8 +309,6 @@ func (z *zeroQueueConsumer) Seek(msgID MessageID) error {
 		return err
 	}
 
-	drainMessageCh(z.messageCh, z)
-
 	return nil
 }
 
@@ -308,8 +321,6 @@ func (z *zeroQueueConsumer) SeekByTime(time time.Time) error {
 		msg := fmt.Sprintf("unable to SeekByTime for topic=%s subscription=%s", z.topic, z.Subscription())
 		errs = errors.Wrap(newError(SeekFailed, err.Error()), msg)
 	}
-
-	drainMessageCh(z.messageCh, z)
 
 	return errs
 }

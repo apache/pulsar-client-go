@@ -106,17 +106,25 @@ func (t *transactionHandler) grabConn() error {
 		return err
 	}
 
-	go func() {
-		select {
-		case <-t.closeCh:
-			return
-		case <-res.Cnx.WaitForClose():
-			t.connectClosedCh <- &connectionClosed{}
-		}
-	}()
+	go t.watchConnectionClose(res.Cnx.WaitForClose())
 	t.conn.Store(res.Cnx)
 	t.log.Infof("Transaction handler with transaction coordinator id %d connected", t.partition)
 	return nil
+}
+
+// watchConnectionClose notifies the event loop when the connection is closed. Once the handler
+// is closed the event loop has returned and nobody receives the notification, so the watcher
+// must give up instead of blocking on the send.
+func (t *transactionHandler) watchConnectionClose(connClosed <-chan struct{}) {
+	select {
+	case <-t.closeCh:
+		return
+	case <-connClosed:
+		select {
+		case t.connectClosedCh <- &connectionClosed{}:
+		case <-t.closeCh:
+		}
+	}
 }
 
 func (t *transactionHandler) getConn() internal.Connection {
@@ -184,13 +192,52 @@ func (t *transactionHandler) reconnectToBroker() {
 
 func (t *transactionHandler) checkRetriableError(err error, op any) bool {
 	if err != nil && errors.Is(err, internal.ErrConnectionClosed) {
+		if t.getState() == txnHandlerClosed {
+			// The handler is closed, nobody will reconnect it and process the request again.
+			return false
+		}
 		// We are in the EventLoop here, so we need to insert the request back to the requestCh asynchronously.
 		go func() {
-			t.requestCh <- op
+			select {
+			case t.requestCh <- op:
+			case <-t.closeCh:
+				// The handler was closed in the meantime, so the event loop is gone.
+				failTxnOp(op, errTransactionHandlerClosed)
+			}
 		}()
 		return true
 	}
 	return false
+}
+
+// sendRequest hands the request to the event loop of the handler. It returns an error instead of blocking
+// when the handler is closed, because the event loop no longer receives requests then.
+func (t *transactionHandler) sendRequest(op any) error {
+	select {
+	case t.requestCh <- op:
+		return nil
+	case <-t.closeCh:
+		return errTransactionHandlerClosed
+	}
+}
+
+// failTxnOp completes a request that the event loop will never process.
+func failTxnOp(op any, err error) {
+	var errCh chan error
+	switch r := op.(type) {
+	case *newTxnOp:
+		errCh = r.errCh
+	case *addPublishPartitionOp:
+		errCh = r.errCh
+	case *addSubscriptionOp:
+		errCh = r.errCh
+	case *endTxnOp:
+		errCh = r.errCh
+	default:
+		return
+	}
+	errCh <- err
+	close(errCh)
 }
 
 type newTxnOp struct {
@@ -332,6 +379,7 @@ func (t *transactionHandler) close() {
 const TransactionCoordinatorAssign = "persistent://pulsar/system/transaction_coordinator_assign"
 
 var ErrMaxConcurrentOpsReached = newError(MaxConcurrentOperationsReached, "Max concurrent operations reached")
+var errTransactionHandlerClosed = newError(AlreadyClosedError, "The transaction coordinator client is closed")
 var ErrTransactionCoordinatorNotEnabled = newError(TransactionCoordinatorNotEnabled, "The broker doesn't enable "+
 	"the transaction coordinator, or the transaction coordinator has not initialized")
 
@@ -360,6 +408,10 @@ func (tc *transactionCoordinatorClient) start() error {
 		handler, err := tc.newTransactionHandler(uint64(i))
 		if err != nil {
 			tc.log.WithError(err).Errorf("Failed to create transaction handler %d", i)
+			// Close the handlers that were already created, otherwise their goroutines keep running
+			for _, h := range tc.handlers[:i] {
+				h.close()
+			}
 			return err
 		}
 		tc.handlers[uint64(i)] = handler
@@ -383,7 +435,9 @@ func (tc *transactionCoordinatorClient) newTransaction(timeout time.Duration) (*
 		timeout: timeout,
 		errCh:   make(chan error),
 	}
-	tc.handlers[tc.nextTCNumber()].requestCh <- op
+	if err := tc.handlers[tc.nextTCNumber()].sendRequest(op); err != nil {
+		return nil, err
+	}
 	return op.txnID, <-op.errCh
 }
 
@@ -399,7 +453,9 @@ func (tc *transactionCoordinatorClient) addPublishPartitionToTxn(id *TxnID, part
 		partitions: partitions,
 		errCh:      make(chan error),
 	}
-	tc.handlers[id.MostSigBits].requestCh <- op
+	if err := tc.handlers[id.MostSigBits].sendRequest(op); err != nil {
+		return err
+	}
 	return <-op.errCh
 }
 
@@ -416,7 +472,9 @@ func (tc *transactionCoordinatorClient) addSubscriptionToTxn(id *TxnID, topic st
 		subscription: subscription,
 		errCh:        make(chan error),
 	}
-	tc.handlers[id.MostSigBits].requestCh <- op
+	if err := tc.handlers[id.MostSigBits].sendRequest(op); err != nil {
+		return err
+	}
 	return <-op.errCh
 }
 
@@ -431,7 +489,9 @@ func (tc *transactionCoordinatorClient) endTxn(id *TxnID, action pb.TxnAction) e
 		action: action,
 		errCh:  make(chan error),
 	}
-	tc.handlers[id.MostSigBits].requestCh <- op
+	if err := tc.handlers[id.MostSigBits].sendRequest(op); err != nil {
+		return err
+	}
 	return <-op.errCh
 }
 

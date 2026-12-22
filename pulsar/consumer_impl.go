@@ -66,15 +66,22 @@ type consumer struct {
 	dlq           *dlqRouter
 	rlq           *retryRouter
 	closeOnce     sync.Once
+	closeMu       sync.RWMutex // orders writes to messageCh during seek before close(closeCh)
 	closeCh       chan struct{}
 	errorCh       chan error
-	stopDiscovery func()
+	stopDiscovery func() // nil until newInternalConsumer has subscribed to all partitions
+
+	// discoveryMu guards stopDiscovery, closing and closeCause, because a partition
+	// consumer that gives up reconnecting can close this consumer while it is being built.
+	discoveryMu sync.Mutex
+	closing     bool
+	closeCause  error
 
 	log     log.Logger
 	metrics *internal.LeveledMetrics
 }
 
-func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
+func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr error) {
 
 	if options.RetryEnable && options.EnableZeroQueueConsumer {
 		return nil, newError(InvalidConfiguration, "ZeroQueueConsumer is not supported with RetryEnable")
@@ -217,8 +224,18 @@ func newConsumer(client *client, options ConsumerOptions) (Consumer, error) {
 	}
 	rlq, err := newRetryRouter(client, options.DLQ, options.RetryEnable, options.BackOffPolicyFunc, client.log)
 	if err != nil {
+		dlq.close()
 		return nil, err
 	}
+
+	// The routers run their own goroutines. If the consumer cannot be created, nothing else owns them, so close them
+	// here. Both close() methods are idempotent and non-blocking.
+	defer func() {
+		if retErr != nil {
+			dlq.close()
+			rlq.close()
+		}
+	}()
 
 	// normalize as FQDN topics
 	var tns []*internal.TopicName
@@ -319,10 +336,50 @@ func newInternalConsumer(client *client, options ConsumerOptions, topic string,
 	if duration <= 0 {
 		duration = defaultAutoDiscoveryDuration
 	}
-	consumer.stopDiscovery = consumer.runBackgroundPartitionDiscovery(duration)
+	if err = consumer.startPartitionDiscovery(duration); err != nil {
+		return nil, err
+	}
 
 	consumer.metrics.ConsumersOpened.Inc()
 	return consumer, nil
+}
+
+// startPartitionDiscovery starts the background partition discovery of a consumer that has just
+// subscribed to its partitions. It fails with ConsumerClosed if a partition consumer gave up
+// reconnecting and closed this consumer while it was subscribing.
+func (c *consumer) startPartitionDiscovery(period time.Duration) error {
+	c.discoveryMu.Lock()
+	if !c.closing {
+		c.stopDiscovery = c.runBackgroundPartitionDiscovery(period)
+		c.discoveryMu.Unlock()
+		return nil
+	}
+	cause := c.closeCause
+	c.discoveryMu.Unlock()
+
+	// Wait for the concurrent close to finish first, so that no partition consumer is closed by
+	// two callers at once. The partition consumers it closed are no longer ready; the ones still
+	// ready were stored after it took its snapshot, so close them, and drop them from the
+	// partitions gauge, here.
+	<-c.closeCh
+	closed := 0
+	for _, pc := range c.partitionConsumers() {
+		if pc.getConsumerState() == consumerReady {
+			pc.Close()
+			closed++
+		}
+	}
+	c.metrics.ConsumersPartitions.Sub(float64(closed))
+
+	msg := "consumer was closed while subscribing to the partitions"
+	if cause != nil {
+		msg += ": " + cause.Error()
+	}
+	return &Error{
+		msg:    fmt.Sprintf("%s: %s", msg, getResultStr(ConsumerClosed)),
+		result: ConsumerClosed,
+		cause:  cause,
+	}
 }
 
 // Name returns the name of consumer.
@@ -455,10 +512,12 @@ func (c *consumer) internalTopicSubscribeToPartitions() error {
 
 	if err != nil {
 		// Since there were some failures,
-		// cleanup all the partitions that succeeded in creating the consumer
-		for _, c := range newConsumers {
-			if c != nil {
-				c.Close()
+		// cleanup all the partitions that succeeded in creating the consumer. The entries below
+		// startPartition are the already-running consumers copied from oldConsumers, which are
+		// still registered in c.consumers and must stay open.
+		for _, pc := range newConsumers[startPartition:] {
+			if pc != nil {
+				pc.Close()
 			}
 		}
 		return err
@@ -521,6 +580,8 @@ func newPartitionConsumerOpts(topic, consumerName string, idx int, options Consu
 		ackGroupingOptions:          options.AckGroupingOptions,
 		autoReceiverQueueSize:       options.EnableAutoScaledReceiverQueueSize,
 		enableZeroQueueConsumer:     options.EnableZeroQueueConsumer,
+		// Internal consumers of a multi-topic or regex subscription also share a channel.
+		sharedMessageChannel: options.MessageChannel != nil || len(options.Topics) > 1 || options.TopicsPattern != "",
 	}
 }
 
@@ -692,10 +753,18 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 			msgID:       msgID,
 		},
 	}
+	// The routers stop reading their channels once the consumer is closed, so
+	// a send must not outlive the consumer, or the caller blocks forever.
 	if uint32(reconsumeTimes) > c.dlq.policy.MaxDeliveries {
-		c.dlq.Chan() <- consumerMsg
+		select {
+		case c.dlq.Chan() <- consumerMsg:
+			c.metrics.DlqCounter.Inc()
+		case <-c.closeCh:
+			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the DLQ")
+		}
 	} else {
-		c.rlq.Chan() <- RetryMessage{
+		select {
+		case c.rlq.Chan() <- RetryMessage{
 			consumerMsg: consumerMsg,
 			producerMsg: ProducerMessage{
 				Payload:      msg.Payload(),
@@ -705,6 +774,9 @@ func (c *consumer) ReconsumeLaterWithCustomProperties(msg Message, customPropert
 				DeliverAfter: delay,
 				EventTime:    msg.EventTime(),
 			},
+		}:
+		case <-c.closeCh:
+			c.log.WithField("msgID", msgID).Warn("Consumer is closed, the message is not sent to the retry letter topic")
 		}
 	}
 }
@@ -749,7 +821,14 @@ func (c *consumer) Close() {
 // race the value.
 func (c *consumer) closeWithCause(err error) {
 	c.closeOnce.Do(func() {
-		c.stopDiscovery()
+		c.discoveryMu.Lock()
+		c.closing = true
+		c.closeCause = err
+		stopDiscovery := c.stopDiscovery
+		c.discoveryMu.Unlock()
+		if stopDiscovery != nil {
+			stopDiscovery()
+		}
 
 		var wg sync.WaitGroup
 		consumers := c.partitionConsumers()
@@ -761,10 +840,18 @@ func (c *consumer) closeWithCause(err error) {
 			}(consumers[i])
 		}
 		wg.Wait()
+		c.closeMu.Lock()
 		close(c.closeCh)
+		c.closeMu.Unlock()
 		c.client.handlers.Del(c)
-		c.dlq.close()
-		c.rlq.close()
+		// The internal consumers of a multi-topic or regex consumer (created with
+		// disableForceTopicCreation) share the routers with their siblings, and the
+		// parent consumer closes them. Closing them here would stop retry and DLQ
+		// routing for the internal consumers that are still open.
+		if !c.disableForceTopicCreation {
+			c.dlq.close()
+			c.rlq.close()
+		}
 		c.metrics.ConsumersClosed.Inc()
 		c.metrics.ConsumersPartitions.Sub(float64(len(consumers)))
 		c.options.Interceptors.OnConsumerClose(c, err)
@@ -789,48 +876,147 @@ func (c *consumer) Seek(msgID MessageID) error {
 			return err
 		}
 	}
+	// Hold the seek lock until the seek returns: a failed seek resumes the dispatcher, which
+	// must not release the pause of another seek of the same partition that is still pending.
+	consumer.seekMu.Lock()
+	defer consumer.seekMu.Unlock()
 	consumer.pauseDispatchMessage()
-	drainMessageCh(c.messageCh, c)
+	drained := c.drainMessagesForSeek()
 
-	return consumer.Seek(msgID)
+	err := consumer.Seek(msgID)
+	if err != nil {
+		// The cursor was not moved, so the queued messages are still valid. They are restored
+		// before dispatching resumes, so that the dispatcher cannot fill the channel meanwhile.
+		c.restoreMessageCh(drained)
+		consumer.resumeDispatchMessage()
+	}
+	return err
 }
 
 func (c *consumer) SeekByTime(time time.Time) error {
 	var errs error
 	consumers := c.partitionConsumers()
 
+	// The partitions are locked in the same order by every caller, so concurrent seeks cannot deadlock.
+	for _, cons := range consumers {
+		cons.seekMu.Lock()
+	}
+	defer func() {
+		for _, cons := range consumers {
+			cons.seekMu.Unlock()
+		}
+	}()
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	drainMessageCh(c.messageCh, c)
+	drained := c.drainMessagesForSeek()
 
 	// run SeekByTime on every partition of topic
+	var failed []*partitionConsumer
 	for _, cons := range consumers {
 		if err := cons.SeekByTime(time); err != nil {
+			failed = append(failed, cons)
 			msg := fmt.Sprintf("unable to SeekByTime for topic=%s subscription=%s", c.topic, c.Subscription())
 			errs = pkgerrors.Wrap(newError(SeekFailed, err.Error()), msg)
+		}
+	}
+
+	if len(failed) > 0 {
+		// The cursor of a partition whose seek failed was not moved, so its queued messages are still valid.
+		// The messages of the partitions that were sought belong to the old position and stay discarded.
+		c.restoreMessageCh(queuedMessagesOf(drained, failed, len(consumers)))
+		// Resume only after the restore, so that the dispatchers cannot fill the channel meanwhile.
+		for _, cons := range failed {
+			cons.resumeDispatchMessage()
 		}
 	}
 
 	return errs
 }
 
-// drainMessageCh discards the buffered messages of owner. The channel may be shared with other consumers
-// (ConsumerOptions.MessageChannel): their messages are negatively acknowledged so that they are redelivered
-// instead of being silently lost. The length at entry bounds the loop, so it also ends on a channel that the
-// application has closed (a receive on it is always ready) and it leaves alone what other consumers send
-// while it runs.
-func drainMessageCh(ch chan ConsumerMessage, owner Consumer) {
+// An application can close its channel as soon as Close returns. Hold closeMu
+// while putting back the other consumers' messages, never across the seek RPC.
+func (c *consumer) drainMessagesForSeek() []ConsumerMessage {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	select {
+	case <-c.closeCh:
+		return nil
+	default:
+	}
+	return drainMessagesForSeek(c.messageCh, c)
+}
+
+// drainMessageCh removes the messages buffered at entry without blocking and returns them, so it cannot
+// hang when another goroutine receives from the channel at the same time. The count taken at entry bounds
+// the loop, so it also ends on a closed channel, whose receive is always ready.
+func drainMessageCh(ch <-chan ConsumerMessage) []ConsumerMessage {
+	var drained []ConsumerMessage
 	for n := len(ch); n > 0; n-- {
 		select {
 		case cm := <-ch:
-			if cm.Consumer != owner && cm.Consumer != nil {
-				cm.Consumer.Nack(cm.Message)
-			}
+			drained = append(drained, cm)
 		default:
-			return
+			return drained
 		}
 	}
+	return drained
+}
+
+// restoreMessageCh puts the messages removed by drainMessageCh back in their original order. The dispatchers
+// are paused, so the channel has room for them unless another consumer sharing it filled it in the meantime;
+// those messages are negatively acknowledged to get them redelivered instead of losing them. When the consumer
+// was closed in the meantime nothing is sent, as the application may already have closed its own channel; the
+// unacknowledged messages are redelivered to the next consumer of the subscription.
+func (c *consumer) restoreMessageCh(msgs []ConsumerMessage) {
+	for _, cm := range msgs {
+		sent, closed := c.trySendToMessageCh(cm)
+		if closed {
+			return
+		}
+		if !sent && cm.Consumer != nil {
+			cm.Consumer.Nack(cm.Message)
+		}
+	}
+}
+
+// trySendToMessageCh sends cm to the application channel without blocking. It reports whether cm was sent and
+// whether the consumer is closed: once Close has returned the application may close its own MessageChannel, so
+// no send may happen after that. closeMu orders every send before the close of closeCh.
+func (c *consumer) trySendToMessageCh(cm ConsumerMessage) (sent, closed bool) {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	select {
+	case <-c.closeCh:
+		return false, true
+	default:
+	}
+	// A failed seek must not take a slot another consumer is about to restore.
+	writers := lockMessageChannel(c.messageCh)
+	defer writers.unlock(c.messageCh)
+	select {
+	case c.messageCh <- cm:
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+// queuedMessagesOf returns the messages of msgs that were dispatched by one of the given partition consumers.
+func queuedMessagesOf(msgs []ConsumerMessage, partitions []*partitionConsumer, total int) []ConsumerMessage {
+	if len(partitions) == total {
+		return msgs
+	}
+	var kept []ConsumerMessage
+	for _, cm := range msgs {
+		for _, pc := range partitions {
+			if cm.Message.ID().PartitionIdx() == pc.partitionIdx {
+				kept = append(kept, cm)
+				break
+			}
+		}
+	}
+	return kept
 }
 
 func findPartitionConsumer(consumers []*partitionConsumer, msgID MessageID) (*partitionConsumer, error) {
