@@ -175,11 +175,12 @@ type partitionConsumerOpts struct {
 	expireTimeOfIncompleteChunk time.Duration
 	autoAckIncompleteChunk      bool
 	// in failover mode, this callback will be called when consumer change
-	consumerEventListener      ConsumerEventListener
-	enableBatchIndexAck        bool
-	ackGroupingOptions         *AckGroupingOptions
-	enableZeroQueueConsumer    bool
-	zeroQueueReconnectedPolicy func(*partitionConsumer)
+	consumerEventListener   ConsumerEventListener
+	enableBatchIndexAck     bool
+	ackGroupingOptions      *AckGroupingOptions
+	enableZeroQueueConsumer bool
+	// zeroQueueReceivePending reports whether a Receive is waiting on a zero queue consumer.
+	zeroQueueReceivePending func() bool
 }
 
 type ConsumerEventListener interface {
@@ -2826,9 +2827,6 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			// Successfully reconnected
 			pc.log.Info("Reconnected consumer to broker")
 			bo.Reset()
-			if pc.options.enableZeroQueueConsumer && pc.options.zeroQueueReconnectedPolicy != nil {
-				pc.options.zeroQueueReconnectedPolicy(pc)
-			}
 			return struct{}{}, nil
 		}
 		if pc.ctx.Err() != nil {
@@ -3221,6 +3219,13 @@ func (pc *partitionConsumer) initializeAvailablePermits(gen uint64) {
 		initialPermits = uint32(pc.currentQueueSize.Load())
 	} else {
 		initialPermits = uint32(pc.maxQueueSize)
+	}
+	// A zero queue consumer has no initial window: the new subscription gets a permit only
+	// for a waiting Receive. It is granted here so that the reset above cannot drop it.
+	if pc.isZeroQueueConsumer() && pc.options.zeroQueueReceivePending != nil &&
+		pc.options.zeroQueueReceivePending() {
+		pc.log.Debug("requesting a permit for the pending receive")
+		initialPermits = 1
 	}
 
 	pc.log.Debugf("dispatcher requesting initial permits=%d", initialPermits)

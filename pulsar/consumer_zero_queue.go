@@ -78,12 +78,7 @@ func newZeroConsumer(client *client, options ConsumerOptions, topic string,
 		return nil, err
 	}
 	opts := newPartitionConsumerOpts(zc.topic, zc.consumerName, tn.Partition, zc.options)
-	opts.zeroQueueReconnectedPolicy = func(pc *partitionConsumer) {
-		if zc.waitingOnReceive.Load() {
-			pc.log.Info("zeroQueueConsumer reconnect, reset availablePermits")
-			pc.availablePermits.inc()
-		}
-	}
+	opts.zeroQueueReceivePending = zc.waitingOnReceive.Load
 	pc, err := newPartitionConsumer(zc, zc.client, opts, zc.messageCh, zc.dlq, zc.metrics, true)
 	if err != nil {
 		return nil, err

@@ -1069,10 +1069,62 @@ func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
 		SubscriptionName:        "s",
 		Topic:                   topic,
 		EnableZeroQueueConsumer: true,
-		ReceiverQueueSize:       10,
+		// newConsumer forces the receiver queue size to 0 for a zero queue consumer
+		ReceiverQueueSize: 0,
 	}, topic, make(chan ConsumerMessage, 10), &dlqRouter{}, &retryRouter{}, false)
 	require.NoError(t, err)
 	return zc
+}
+
+// A Receive that waits across a reconnect still needs one permit on the new
+// subscription, even when the consumer is paused while it reconnects.
+//
+// See https://github.com/apache/pulsar-client-go/issues/1743.
+func TestZeroQueueConsumerKeepsPermitAcrossPausedReconnect(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%t", paused), func(t *testing.T) {
+			zc := newZeroQueueConsumerForTest(t)
+			defer zc.Close()
+			rpc := zc.client.rpcClient.(*grabConnSpyRPCClient)
+
+			granted := func() (sum uint32) {
+				for _, p := range rpc.flowPermits() {
+					sum += p
+				}
+				return sum
+			}
+			initialized := func() bool {
+				zc.pc.permitMu.Lock()
+				defer zc.pc.permitMu.Unlock()
+				return zc.pc.permitsInitialized
+			}
+			require.Eventually(t, initialized, 5*time.Second, time.Millisecond)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = zc.Receive(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			require.Eventually(t, func() bool { return granted() == 1 }, 5*time.Second, time.Millisecond)
+
+			if paused {
+				zc.pc.pause()
+			}
+			zc.pc.reconnectToBroker(nil)
+			require.Eventually(t, initialized, 5*time.Second, time.Millisecond)
+			zc.pc.resume()
+
+			// one permit for the old subscription and one for the new one
+			require.Eventually(t, func() bool { return granted() == 2 }, 2*time.Second, time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
+			assert.Equal(t, uint32(2), granted())
+		})
+	}
 }
 
 // TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive verifies that
