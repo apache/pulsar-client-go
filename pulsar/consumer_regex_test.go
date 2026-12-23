@@ -617,8 +617,8 @@ func TestRegexConsumerReconsumeLaterDoesNotHoldConsumersLock(t *testing.T) {
 		consumers: map[string]Consumer{topic: internalConsumer},
 		closeCh:   make(chan struct{}),
 		ticker:    time.NewTicker(time.Hour),
-		dlq:       &dlqRouter{closeCh: make(chan interface{}, 1)},
-		rlq:       &retryRouter{closeCh: make(chan interface{}, 1)},
+		dlq:       &dlqRouter{},
+		rlq:       &retryRouter{},
 		log:       log.DefaultNopLogger(),
 	}
 	msg := &message{

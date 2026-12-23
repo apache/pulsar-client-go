@@ -275,6 +275,12 @@ type partitionConsumer struct {
 	// eventsLoopDone is closed when runEventsLoop returns, after internalClose has finished.
 	// closeCh is closed earlier, so that blocked senders and receivers can proceed while internalClose drains.
 	eventsLoopDone chan struct{}
+	// dispatcherMu guards dispatcherDone and dispatcherStopped.
+	dispatcherMu sync.Mutex
+	// dispatcherDone is closed when the dispatcher goroutine returns. It is nil until a dispatcher is started.
+	dispatcherDone chan struct{}
+	// dispatcherStopped is set once the consumer is closing, after which no dispatcher is started.
+	dispatcherStopped bool
 	// queueMu orders the admission of batches to queueCh against the final drain of the
 	// queue on close. queueClosed is set, under the write lock, by that drain.
 	queueMu      sync.RWMutex
@@ -300,7 +306,10 @@ type partitionConsumer struct {
 	connectCanceler      connectCanceler
 	backoffPolicyFunc    func() backoff.Policy
 
-	dispatcherSeekingControlCh chan struct{}
+	dispatcherSeekingControlCh chan bool
+	// seekMu serializes the seeks of this partition from the pause of the dispatcher until the
+	// seek has returned, so that a seek that failed only resumes its own pause.
+	seekMu sync.Mutex
 	// handle to the dispatcher goroutine
 	isSeeking atomic.Bool
 	// After executing seekByTime, the client is unaware of the startMessageId.
@@ -318,10 +327,20 @@ type partitionConsumer struct {
 // After the seek operation, the dispatcher will continue dispatching messages automatically.
 func (pc *partitionConsumer) pauseDispatchMessage() {
 	select {
-	case pc.dispatcherSeekingControlCh <- struct{}{}:
+	case pc.dispatcherSeekingControlCh <- true:
 	case <-pc.closeCh:
 		// The dispatcher has exited, so nobody receives from the channel.
 		// Seek and SeekByTime report the closed consumer.
+	}
+}
+
+// resumeDispatchMessage resumes the dispatching paused by pauseDispatchMessage when the seek failed.
+// A successful seek makes the broker close the consumer and the reconnection resumes dispatching,
+// but no reconnection follows a failed seek.
+func (pc *partitionConsumer) resumeDispatchMessage() {
+	select {
+	case pc.dispatcherSeekingControlCh <- false:
+	case <-pc.closeCh:
 	}
 }
 
@@ -566,7 +585,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		metrics:                    metrics,
 		schemaInfoCache:            newSchemaInfoCache(client, options.topic),
 		backoffPolicyFunc:          boFunc,
-		dispatcherSeekingControlCh: make(chan struct{}),
+		dispatcherSeekingControlCh: make(chan bool),
 		ctx:                        ctx,
 		cancelFunc:                 cancelFunc,
 	}
@@ -664,7 +683,38 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 }
 
 func (pc *partitionConsumer) startDispatcher() {
-	go pc.dispatcher()
+	if done := pc.beginDispatcher(); done != nil {
+		go func() {
+			defer done()
+			pc.dispatcher()
+		}()
+	}
+}
+
+// beginDispatcher registers a dispatcher goroutine that closeAndWait waits for. The caller runs
+// pc.dispatcher() and calls the returned function when it returns. It returns nil when the consumer is
+// already closing, in which case no dispatcher may run: nobody would wait for it.
+func (pc *partitionConsumer) beginDispatcher() func() {
+	pc.dispatcherMu.Lock()
+	defer pc.dispatcherMu.Unlock()
+	if pc.dispatcherStopped {
+		return nil
+	}
+	done := make(chan struct{})
+	pc.dispatcherDone = done
+	return func() { close(done) }
+}
+
+// waitDispatcher waits for the dispatcher goroutine to exit, after which nothing sends to the
+// application's message channel any more. closeCh must be closed, which is what makes the dispatcher return.
+func (pc *partitionConsumer) waitDispatcher() {
+	pc.dispatcherMu.Lock()
+	pc.dispatcherStopped = true
+	done := pc.dispatcherDone
+	pc.dispatcherMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (pc *partitionConsumer) unsubscribe(force bool) error {
@@ -1275,7 +1325,7 @@ func (pc *partitionConsumer) Close() {
 	pc.closeAndWait(false)
 }
 
-// closeAndWait stops the consumer's timers and goroutines and waits for the events loop to exit.
+// closeAndWait stops the consumer's timers and goroutines and waits for the events loop and the dispatcher to exit.
 // unsubscribed skips closing the consumer on the broker, which already removed it.
 func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.cancelFunc()
@@ -1292,6 +1342,9 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	// and req.doneCh is never closed when the loop exited without handling the request.
 	_ = pc.sendEvent(req)
 	<-pc.eventsLoopDone
+	// The dispatcher may still be about to send to the application's message channel, which the
+	// application is free to close once Close returns.
+	pc.waitDispatcher()
 }
 
 // sendEvent hands req to the events loop. It fails when the events loop has exited (closeCh is closed),
@@ -2393,12 +2446,12 @@ func (pc *partitionConsumer) dispatcher() {
 			messages = nil
 			pc.initializeAvailablePermits(gen)
 
-		case _, ok := <-pc.dispatcherSeekingControlCh:
+		case seeking, ok := <-pc.dispatcherSeekingControlCh:
 			if !ok {
 				return
 			}
-			pc.log.Debug("received dispatcherSeekingControlCh, set isSeek to true")
-			pc.isSeeking.Store(true)
+			pc.log.Debugf("received dispatcherSeekingControlCh, set isSeeking to %v", seeking)
+			pc.isSeeking.Store(seeking)
 
 		case msgs, ok := <-queueCh:
 			if !ok {
