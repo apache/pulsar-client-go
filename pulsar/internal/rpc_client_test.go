@@ -608,3 +608,75 @@ func TestStartupLookup_RetryMaxBackoff(t *testing.T) {
 		assert.Greater(t, len(pool.attempts), 9)
 	})
 }
+
+type countingConnectionPool struct {
+	ConnectionPool
+	calls        int
+	failUntil    int
+	transientErr error
+	onCloseAfter func()
+}
+
+func (p *countingConnectionPool) GetConnection(
+	logicalAddr *url.URL, physicalAddr *url.URL, keySuffix int32,
+) (Connection, error) {
+	p.calls++
+	if p.calls <= p.failUntil {
+		if p.calls == p.failUntil && p.onCloseAfter != nil {
+			p.onCloseAfter()
+		}
+		return nil, p.transientErr
+	}
+	return p.ConnectionPool.GetConnection(logicalAddr, physicalAddr, keySuffix)
+}
+
+func TestRequestToAnyBroker_ClosedPoolFailsFast(t *testing.T) {
+	t.Run("already closed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			realPool := newTestConnectionPool()
+			realPool.Close()
+
+			pool := &countingConnectionPool{ConnectionPool: realPool}
+			rpcClient, err := NewRPCClient("pulsar://localhost:6650", pool, 30*time.Second,
+				log.DefaultNopLogger(), nil, "", nil, nil, nil, 0)
+			require.NoError(t, err)
+			requestID, cmdType, message := newLookupRequest(rpcClient)
+
+			start := time.Now()
+			_, err = rpcClient.RequestToAnyBroker(requestID, cmdType, message)
+			elapsed := time.Since(start)
+
+			require.ErrorIs(t, err, ErrConnectionPoolClosed)
+			assert.NotErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, 1, pool.calls)
+			assert.Zero(t, elapsed)
+		})
+	})
+
+	t.Run("closed during retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			realPool := newTestConnectionPool()
+			defer realPool.Close()
+
+			pool := &countingConnectionPool{
+				ConnectionPool: realPool,
+				failUntil:      1,
+				transientErr:   errors.New("connection refused"),
+				onCloseAfter:   realPool.Close,
+			}
+			rpcClient, err := NewRPCClient("pulsar://localhost:6650", pool, 30*time.Second,
+				log.DefaultNopLogger(), nil, "", nil, nil, nil, 0)
+			require.NoError(t, err)
+			requestID, cmdType, message := newLookupRequest(rpcClient)
+
+			start := time.Now()
+			_, err = rpcClient.RequestToAnyBroker(requestID, cmdType, message)
+			elapsed := time.Since(start)
+
+			require.ErrorIs(t, err, ErrConnectionPoolClosed)
+			assert.NotErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, 2, pool.calls)
+			assert.Less(t, elapsed, time.Second)
+		})
+	})
+}

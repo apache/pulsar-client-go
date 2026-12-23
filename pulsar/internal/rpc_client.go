@@ -130,22 +130,24 @@ func NewRPCClient(serviceURL string, pool ConnectionPool,
 
 func (c *rpcClient) requestToHost(serviceNameResolver *ServiceNameResolver,
 	requestID uint64, cmdType pb.BaseCommand_Type, message proto.Message) (*RPCResult, error) {
-	var err error
-	var host *url.URL
+	ctx, cancel := context.WithTimeout(context.Background(), c.requestTimeout)
+	defer cancel()
+
 	bo := c.newRetryBackoff()
 	// we can retry these requests because this kind of request is
 	// not specific to any particular broker
 	opFn := func() (*RPCResult, error) {
-		host, err = (*serviceNameResolver).ResolveHost()
+		host, err := (*serviceNameResolver).ResolveHost()
 		if err != nil {
 			c.log.WithError(err).Errorf("rpc client failed to resolve host")
 			return nil, err
 		}
-		return c.Request(host, host, requestID, cmdType, message)
+		res, err := c.Request(host, host, requestID, cmdType, message)
+		if errors.Is(err, ErrConnectionPoolClosed) {
+			cancel()
+		}
+		return res, err
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), c.requestTimeout)
-	defer cancel()
 
 	rpcResult, err := Retry(ctx, opFn, func(_ error) time.Duration {
 		retryTime := bo.Next()

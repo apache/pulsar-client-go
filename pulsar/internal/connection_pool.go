@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sync"
@@ -29,6 +30,9 @@ import (
 
 	"github.com/apache/pulsar-client-go/pulsar/log"
 )
+
+// ErrConnectionPoolClosed is returned when GetConnection is called on a closed pool.
+var ErrConnectionPoolClosed = errors.New("connection pool closed")
 
 // ConnectionPool is a interface of connection pool.
 type ConnectionPool interface {
@@ -109,7 +113,7 @@ func (p *connectionPool) GetConnectionWithContext(ctx context.Context, logicalAd
 	}
 	if p.closed {
 		p.Unlock()
-		return nil, ErrConnectionClosed
+		return nil, ErrConnectionPoolClosed
 	}
 	conn, ok := p.connections[key]
 	if ok {

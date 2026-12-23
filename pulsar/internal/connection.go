@@ -176,6 +176,9 @@ type connection struct {
 
 	incomingRequestsWG sync.WaitGroup
 	incomingRequestsCh chan *request
+	connectCtx         context.Context
+	cancelConnect      context.CancelFunc
+	connectWG          sync.WaitGroup
 	closeCh            chan struct{}
 	readyCh            chan struct{}
 	writeRequestsCh    chan *dataRequest
@@ -211,6 +214,7 @@ type connectionOptions struct {
 }
 
 func newConnection(opts connectionOptions) *connection {
+	connectCtx, cancelConnect := context.WithCancel(context.Background())
 	cnx := &connection{
 		connectionTimeout:    opts.connectionTimeout,
 		keepAliveInterval:    opts.keepAliveInterval,
@@ -224,6 +228,8 @@ func newConnection(opts connectionOptions) *connection {
 		tlsOptions:           opts.tls,
 		auth:                 opts.auth,
 
+		connectCtx:         connectCtx,
+		cancelConnect:      cancelConnect,
 		closeCh:            make(chan struct{}),
 		readyCh:            make(chan struct{}),
 		incomingRequestsCh: make(chan *request, 10),
@@ -261,11 +267,23 @@ func (c *connection) start() {
 		return
 	}
 
+	c.mu.Lock()
+	if c.closed() {
+		c.mu.Unlock()
+		return
+	}
+	c.connectWG.Add(1)
+	c.mu.Unlock()
+
 	// Each connection gets its own goroutine that will
 	go func() {
 		defer c.recoverPanic()
 
-		if c.connect() {
+		connected := func() bool {
+			defer c.connectWG.Done()
+			return c.connect()
+		}()
+		if connected {
 			if c.doHandshake() {
 				c.metrics.ConnectionsOpened.Inc()
 				c.run()
@@ -274,7 +292,9 @@ func (c *connection) start() {
 				c.Close()
 			}
 		} else {
-			c.metrics.ConnectionsEstablishmentErrors.Inc()
+			if !c.closed() {
+				c.metrics.ConnectionsEstablishmentErrors.Inc()
+			}
 			c.Close()
 		}
 	}()
@@ -292,13 +312,14 @@ func (c *connection) connect() bool {
 		tlsConfig *tls.Config
 	)
 
+	d := &net.Dialer{}
+	if c.connectionTimeout > 0 {
+		d.Timeout = c.connectionTimeout
+	}
+
 	if c.tlsOptions == nil {
 		// Clear text connection
-		if c.connectionTimeout.Nanoseconds() > 0 {
-			cnx, err = net.DialTimeout("tcp", c.physicalAddr.Host, c.connectionTimeout)
-		} else {
-			cnx, err = net.Dial("tcp", c.physicalAddr.Host)
-		}
+		cnx, err = d.DialContext(c.connectCtx, "tcp", c.physicalAddr.Host)
 	} else {
 		// TLS connection
 		tlsConfig, err = c.getTLSConfig()
@@ -307,15 +328,17 @@ func (c *connection) connect() bool {
 			return false
 		}
 
-		// time.Duration is initialized to 0 by default, net.Dialer's default timeout is no timeout
-		// therefore if c.connectionTimeout is 0, it means no timeout
-		d := &net.Dialer{Timeout: c.connectionTimeout}
-		cnx, err = tls.DialWithDialer(d, "tcp", c.physicalAddr.Host, tlsConfig)
+		tlsDialer := &tls.Dialer{
+			NetDialer: d,
+			Config:    tlsConfig,
+		}
+		cnx, err = tlsDialer.DialContext(c.connectCtx, "tcp", c.physicalAddr.Host)
 	}
 
 	if err != nil {
-		c.log.WithError(err).Warn("Failed to connect to broker.")
-		c.Close()
+		if !c.closed() {
+			c.log.WithError(err).Warn("Failed to connect to broker.")
+		}
 		return false
 	}
 
@@ -334,6 +357,9 @@ func (c *connection) connect() bool {
 }
 
 func (c *connection) doHandshake() bool {
+	if c.closed() {
+		return false
+	}
 	// Send 'Connect' command to initiate handshake
 	authData, err := c.auth.GetData()
 	if err != nil {
@@ -383,6 +409,9 @@ func (c *connection) doHandshake() bool {
 	c.log.Info("Connection is ready")
 	c.setLastDataReceived(time.Now())
 	c.setStateReady()
+	if c.closed() {
+		return false
+	}
 	close(c.readyCh) // broadcast the readiness of the connection.
 	return true
 }
@@ -1179,10 +1208,13 @@ func (c *connection) WaitForClose() <-chan struct{} {
 func (c *connection) Close() {
 	c.closeOnce.Do(func() {
 		listeners, consumerHandlers, cnx := c.closeAndEmptyObservers()
+		c.cancelConnect()
 
 		if cnx != nil {
 			_ = cnx.Close()
 		}
+
+		c.connectWG.Wait()
 
 		close(c.closeCh)
 

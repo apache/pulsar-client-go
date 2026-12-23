@@ -227,7 +227,7 @@ func TestConnectionPoolRejectsAcquisitionAfterClose(t *testing.T) {
 	address, err := url.Parse("pulsar://127.0.0.1:1")
 	require.NoError(t, err)
 	cnx, err := pool.GetConnection(address, address, 0)
-	require.ErrorIs(t, err, ErrConnectionClosed)
+	require.ErrorIs(t, err, ErrConnectionPoolClosed)
 	require.Nil(t, cnx)
 	require.Empty(t, pool.GetConnections())
 }
