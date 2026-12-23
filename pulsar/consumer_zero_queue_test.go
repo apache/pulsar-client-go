@@ -1127,6 +1127,45 @@ func TestZeroQueueConsumerKeepsPermitAcrossPausedReconnect(t *testing.T) {
 	}
 }
 
+// The connection event is handled asynchronously, so a Receive can start before
+// the permit window of the subscription is initialized. It must get one permit.
+func TestZeroQueueConsumerGrantsOnePermitForReceiveBeforeWindowInit(t *testing.T) {
+	zc := newZeroQueueConsumerForTest(t)
+	defer zc.Close()
+	rpc := zc.client.rpcClient.(*grabConnSpyRPCClient)
+
+	granted := func() (sum uint32) {
+		for _, p := range rpc.flowPermits() {
+			sum += p
+		}
+		return sum
+	}
+	require.Eventually(t, func() bool {
+		zc.pc.permitMu.Lock()
+		defer zc.pc.permitMu.Unlock()
+		return zc.pc.permitsInitialized
+	}, 5*time.Second, time.Millisecond)
+	zc.pc.invalidateAvailablePermits()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = zc.Receive(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	require.Eventually(t, zc.waitingOnReceive.Load, 5*time.Second, time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	zc.pc.initializeAvailablePermits(zc.pc.connectGen.Load())
+
+	require.Eventually(t, func() bool { return granted() >= 1 }, 5*time.Second, time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, uint32(1), granted())
+}
+
 // TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive verifies that
 // Unsubscribe, Seek and SeekByTime do not wait for a Receive that is parked
 // in its wait on closeCh/messageCh/ctx.Done(). They used to take the mutex

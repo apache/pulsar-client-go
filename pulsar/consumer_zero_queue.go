@@ -127,8 +127,12 @@ func (z *zeroQueueConsumer) Receive(ctx context.Context) (Message, error) {
 	}
 	z.receiveMu.Lock()
 	defer z.receiveMu.Unlock()
+	// Mark the Receive as waiting and add its permit in one step. Before the permit window
+	// is initialized the permit is dropped here and granted by initializeAvailablePermits.
+	z.pc.permitMu.Lock()
 	z.waitingOnReceive.Store(true)
-	z.pc.availablePermits.inc()
+	z.pc.availablePermits.addLocked(1)
+	z.pc.permitMu.Unlock()
 	for {
 		select {
 		case <-z.closeCh:

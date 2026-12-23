@@ -396,7 +396,7 @@ func (p *availablePermits) add(delta int32) {
 // addLocked records consumed slots and queues a FLOW grant if the balance
 // crossed the threshold. Callers must hold permitMu.
 func (p *availablePermits) addLocked(delta int32) {
-	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+	if !p.pc.permitsInitialized {
 		return
 	}
 	p.permits.Add(delta)
@@ -417,7 +417,7 @@ func (p *availablePermits) flowIfNeedLocked() {
 	if p.pc.paused.Load() {
 		return
 	}
-	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+	if !p.pc.permitsInitialized {
 		return
 	}
 
@@ -456,7 +456,7 @@ func (p *availablePermits) flushLocked() {
 	if p.pc.paused.Load() {
 		return
 	}
-	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+	if !p.pc.permitsInitialized {
 		return
 	}
 
