@@ -25,37 +25,35 @@ If you would like to contribute code to this project, fork the repository and se
 
 ## Prerequisite
 
-If you have not installed Go, install it according to the [installation instruction](http://golang.org/doc/install).
+If you have not installed Go, install it according to the [installation instructions](https://go.dev/doc/install).
 
-Since the `go mod` package management tool is used in this project, **Go 1.11 or higher** version is required.
+This project requires **Go 1.25 or higher** (see `go.mod`).
 
-### Install Go on Mac OS and Linux
+### Clone and download dependencies
 
 ```bash
-$ mkdir -p $HOME/github.com/apache/
-$ cd $HOME/github.com/apache/
 $ git clone git@github.com:[your-github-id]/pulsar-client-go.git
 $ cd pulsar-client-go
 $ go mod download
 ```
 
-If some libs cannot be downloaded when you enter the `go mod download` command, download them by referring to the proxy provided by [GOPROXY.io](https://goproxy.io/).
+If some modules cannot be downloaded directly when running `go mod download`, configure a Go module proxy such as [GOPROXY.io](https://goproxy.io/).
 
 ## Fork
 
-Before contributing, you need to fork [pulsar-client-go](https://github.com/apache/pulsar-client-go) to your github repository.
+Before contributing, you need to fork [pulsar-client-go](https://github.com/apache/pulsar-client-go) to your GitHub account.
 
 ## Contribution flow
 
 ```bash
 $ git remote add apache git@github.com:apache/pulsar-client-go.git
-// sync with remote master
+# sync with remote master
 $ git checkout master
 $ git fetch apache
 $ git rebase apache/master
 $ git push origin master
-// create PR branch
-$ git checkout -b your_branch   
+# create PR branch
+$ git checkout -b your_branch
 # do your work, and then
 $ git add [your change files]
 $ git commit -sm "xxx"
@@ -64,14 +62,14 @@ $ git push origin your_branch
 
 ## Code style
 
-The coding style suggested by the Golang community is used in Apache pulsar-client-go. For details, refer to [style doc](https://github.com/golang/go/wiki/CodeReviewComments).
-Follow the style, make your pull request easy to review, maintain and develop.
+The coding style suggested by the Go community is used in Apache `pulsar-client-go`. For details, refer to [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments).
+Follow the style to make your pull request easy to review, maintain, and develop. You can run `make lint` to check formatting and lint rules locally.
 
 ## Create new files
 
-The project uses the open source protocol of Apache License 2.0. If you need to create a new file when developing new features, 
-add the license at the beginning of each file. The location of the header file: [header file](.header).
+The project is licensed under the Apache License 2.0. When creating new source files,
+include the Apache 2.0 license header at the top of each file (checked in CI via [licenserc.toml](licenserc.toml)).
 
 ## Update dependencies
 
-Apache `pulsar-client-go` uses [Go 1.11 module](https://github.com/golang/go/wiki/Modules) to manage dependencies. To add or update a dependency, use the `go mod edit` command to change the dependency.
+Apache `pulsar-client-go` uses [Go modules](https://go.dev/ref/mod) to manage dependencies. To add or update a dependency, use `go get` and `go mod tidy` (or `go mod edit`).
