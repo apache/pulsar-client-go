@@ -1299,3 +1299,76 @@ func TestZeroQueueConsumerCloseNotBlockedByWaitingReceive(t *testing.T) {
 		t.Fatal("Receive did not return after Close() completed")
 	}
 }
+
+// nonPartitionedTopicsLookup reports the given topics, all of them non-partitioned.
+type nonPartitionedTopicsLookup struct {
+	partitionMetadataLookup
+	topics []string
+}
+
+func (l *nonPartitionedTopicsLookup) GetTopicsOfNamespace(_ string,
+	_ internal.GetTopicsOfNamespaceMode) ([]string, error) {
+	return l.topics, nil
+}
+
+// TestZeroQueueConsumerSupportsOnlyOneTopic verifies that a zero queue consumer is rejected when it
+// is created for several topics or a topics pattern. Such a consumer never sent a permit to the
+// broker, so its Receive never returned a message.
+// See https://github.com/apache/pulsar-client-go/issues/1750
+func TestZeroQueueConsumerSupportsOnlyOneTopic(t *testing.T) {
+	const (
+		topic1  = "persistent://public/default/zero-queue-topic-1"
+		topic2  = "persistent://public/default/zero-queue-topic-2"
+		pattern = "persistent://public/default/zero-queue-topic-.*"
+	)
+
+	tests := []struct {
+		name     string
+		options  ConsumerOptions
+		rejected bool
+	}{
+		{name: "topic", options: ConsumerOptions{Topic: topic1}},
+		{name: "topics with one entry", options: ConsumerOptions{Topics: []string{topic1}}},
+		// The pattern is not used when a topic is set.
+		{name: "topic and pattern", options: ConsumerOptions{Topic: topic1, TopicsPattern: pattern}},
+		{name: "topics with one entry and pattern",
+			options: ConsumerOptions{Topics: []string{topic1}, TopicsPattern: pattern}},
+		{name: "several topics", options: ConsumerOptions{Topics: []string{topic1, topic2}}, rejected: true},
+		{name: "pattern", options: ConsumerOptions{TopicsPattern: pattern}, rejected: true},
+		{name: "empty topics and pattern",
+			options: ConsumerOptions{Topics: []string{}, TopicsPattern: pattern}, rejected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := newSpyConnection()
+			c := &client{
+				cnxPool:       &grabConnMockPool{cnx: cnx},
+				rpcClient:     &grabConnSpyRPCClient{cnx: cnx, lookupResult: &internal.LookupResult{}},
+				lookupService: &nonPartitionedTopicsLookup{topics: []string{topic1, topic2}},
+				handlers:      internal.NewClientHandlers(),
+				log:           plog.DefaultNopLogger(),
+				metrics:       internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+			}
+
+			options := tt.options
+			options.SubscriptionName = "sub"
+			options.EnableZeroQueueConsumer = true
+			consumer, err := newConsumer(c, options)
+			if consumer != nil {
+				defer consumer.Close()
+			}
+
+			if !tt.rejected {
+				require.NoError(t, err)
+				require.IsType(t, &zeroQueueConsumer{}, consumer)
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, consumer)
+			var pulsarErr *Error
+			require.ErrorAs(t, err, &pulsarErr)
+			require.Equal(t, InvalidConfiguration, pulsarErr.Result())
+		})
+	}
+}
