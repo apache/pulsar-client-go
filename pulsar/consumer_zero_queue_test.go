@@ -1166,6 +1166,42 @@ func TestZeroQueueConsumerGrantsOnePermitForReceiveBeforeWindowInit(t *testing.T
 	assert.Equal(t, uint32(1), granted())
 }
 
+// A close notice for a connection the consumer has already left must not close
+// the permit window of the current one: no reconnect follows such a notice, so
+// nothing would open the window again.
+func TestZeroQueueConsumerIgnoresLateCloseOfOldConnection(t *testing.T) {
+	zc := newZeroQueueConsumerForTest(t)
+	defer zc.Close()
+	rpc := zc.client.rpcClient.(*grabConnSpyRPCClient)
+
+	granted := func() (sum uint32) {
+		for _, p := range rpc.flowPermits() {
+			sum += p
+		}
+		return sum
+	}
+	require.Eventually(t, func() bool {
+		zc.pc.permitMu.Lock()
+		defer zc.pc.permitMu.Unlock()
+		return zc.pc.permitsInitialized
+	}, 5*time.Second, time.Millisecond)
+
+	zc.pc.ConnectionClosed(newSpyConnection(), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = zc.Receive(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	require.Eventually(t, func() bool { return granted() == 1 }, 2*time.Second, time.Millisecond)
+}
+
 // TestZeroQueueConsumerMethodsDoNotBlockBehindPendingReceive verifies that
 // Unsubscribe, Seek and SeekByTime do not wait for a Receive that is parked
 // in its wait on closeCh/messageCh/ctx.Done(). They used to take the mutex

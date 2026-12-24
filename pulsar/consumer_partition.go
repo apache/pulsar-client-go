@@ -2195,7 +2195,13 @@ func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeCons
 	// The broker permit window belongs to the connection that is going away.
 	// Suppress permit additions and FLOW until the next connection grants a
 	// fresh window (see initializeAvailablePermits).
-	pc.invalidateAvailablePermits()
+	// A late notice for a connection the consumer has already left must not
+	// close the current window, because no reconnect follows it.
+	pc.permitMu.Lock()
+	if cur := pc.loadConn(); cnx == nil || cur == nil || cur == cnx {
+		pc.invalidateAvailablePermitsLocked()
+	}
+	pc.permitMu.Unlock()
 
 	// Trigger reconnection in the consumer goroutine
 	pc.log.Debug("connection closed and send to connectClosedCh")
