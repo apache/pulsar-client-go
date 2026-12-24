@@ -204,7 +204,8 @@ type ConsumerOptions struct {
 	ReceiverQueueSize int
 
 	// EnableZeroQueueConsumer, if enabled, the ReceiverQueueSize will be 0.
-	// Notice: only non-partitioned topic is supported.
+	// Notice: only a single non-partitioned topic is supported. Subscribe fails if it is enabled together with
+	// several Topics or with a TopicsPattern.
 	// Default is false.
 	EnableZeroQueueConsumer bool
 
