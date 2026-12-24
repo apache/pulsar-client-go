@@ -938,40 +938,21 @@ func TestReaderWithBackoffPolicy(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: serviceURL,
 	})
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	defer client.Close()
 
 	bo := newTestBackoffPolicy(1*time.Second, 4*time.Second)
 	_reader, err := client.CreateReader(ReaderOptions{
-		Topic:          "my-topic",
+		Topic:          newTopicName(),
 		StartMessageID: LatestMessageID(),
 		BackoffPolicyFunc: func() backoff.Policy {
 			return bo
 		},
 	})
-	assert.NotNil(t, _reader)
-	assert.Nil(t, err)
+	require.NoError(t, err)
+	defer _reader.Close()
 
-	partitionConsumerImp := _reader.(*reader).c.partitionConsumers()[0]
-	// 1 s
-	startTime := time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
-
-	// 2 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
-
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
-
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+	requireConsumerReconnectBackoff(t, _reader.(*reader).c.partitionConsumers()[0], bo)
 }
 
 func TestReaderGetLastMessageID(t *testing.T) {

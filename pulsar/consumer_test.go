@@ -4955,7 +4955,7 @@ func TestConsumerWithBackoffPolicy(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: serviceURL,
 	})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	defer client.Close()
 
 	topicName := newTopicName()
@@ -4969,29 +4969,35 @@ func TestConsumerWithBackoffPolicy(t *testing.T) {
 			return bo
 		},
 	})
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	defer _consumer.Close()
 
-	partitionConsumerImp := _consumer.(*consumer).partitionConsumers()[0]
-	// 1 s
-	startTime := time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+	requireConsumerReconnectBackoff(t, _consumer.(*consumer).partitionConsumers()[0], bo)
+}
 
-	// 2 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+func requireConsumerReconnectBackoff(t *testing.T, pc *partitionConsumer, bo *testBackoffPolicy) {
+	t.Helper()
 
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second} {
+		// Close only the broker-side consumer before timing the synchronous reconnect.
+		// Otherwise the duplicate consumer ID can force an extra backoff and retry.
+		requestID := pc.client.rpcClient.NewRequestID()
+		_, err := pc.client.rpcClient.RequestOnCnx(t.Context(), pc._getConn(), requestID,
+			pb.BaseCommand_CLOSE_CONSUMER, &pb.CommandCloseConsumer{
+				ConsumerId: proto.Uint64(pc.consumerID),
+				RequestId:  proto.Uint64(requestID),
+			})
+		require.NoError(t, err)
 
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+		start := time.Now()
+		pc.reconnectToBroker(nil)
+		elapsed := time.Since(start)
+
+		require.Equal(t, i+1, bo.retryTime, "expected one backoff per reconnect")
+		require.Equal(t, want, bo.curBackoff)
+		require.GreaterOrEqual(t, elapsed, want)
+		require.LessOrEqual(t, elapsed, want+time.Second)
+	}
 }
 
 func TestAckWithMessageID(t *testing.T) {
