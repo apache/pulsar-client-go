@@ -30,7 +30,7 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	log "github.com/sirupsen/logrus"
 
-	"github.com/hamba/avro/v2"
+	"github.com/iskorotkov/avro/v2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -359,8 +359,20 @@ func (as *AvroSchema) Encode(data interface{}) ([]byte, error) {
 	return bin, nil
 }
 
+// Limit the cumulative number of map entries decoded per Avro map, including
+// maps split across blocks. Reuse the frozen decoder across messages.
+const maxAvroMapEntries = 1 << 20
+
+var avroDecoder = newAvroDecoder(maxAvroMapEntries)
+
+func newAvroDecoder(maxMapEntries int) avro.API {
+	return avro.Config{MaxMapAllocSize: maxMapEntries}.Freeze()
+}
+
+// Decode deserializes an Avro message. Each map may contain at most 1,048,576 entries.
+
 func (as *AvroSchema) Decode(data []byte, v interface{}) error {
-	err := avro.Unmarshal(as.Codec, data, v)
+	err := avroDecoder.Unmarshal(as.Codec, data, v)
 	if err != nil {
 		log.Errorf("convert binary Avro data back to native Go form error:%s", err.Error())
 		return err

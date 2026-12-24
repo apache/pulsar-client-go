@@ -335,6 +335,28 @@ func TestProtoNativeSchema(t *testing.T) {
 	defer consumer.Close()
 }
 
+func TestAvroMapRoundTrip(t *testing.T) {
+	schema, err := NewAvroSchemaWithValidation(`{"type":"map","values":"string"}`, nil)
+	require.NoError(t, err)
+	original := map[string]string{"key": "value"}
+	data, err := schema.Encode(original)
+	require.NoError(t, err)
+	var result map[string]string
+	require.NoError(t, schema.Decode(data, &result))
+	assert.Equal(t, original, result)
+}
+
+func TestAvroMapEntryLimit(t *testing.T) {
+	schema, err := NewAvroSchemaWithValidation(`{"type":"map","values":"string"}`, nil)
+	require.NoError(t, err)
+	data, err := schema.Encode(map[string]string{"one": "a", "two": "b"})
+	require.NoError(t, err)
+	var result map[string]string
+	require.Error(t, newAvroDecoder(1).Unmarshal(schema.Codec, data, &result))
+	require.NoError(t, newAvroDecoder(2).Unmarshal(schema.Codec, data, &result))
+	assert.Len(t, result, 2)
+}
+
 func TestAvroSchema(t *testing.T) {
 	client := createClient()
 	defer client.Close()
