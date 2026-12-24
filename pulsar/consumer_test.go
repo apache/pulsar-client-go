@@ -6726,6 +6726,65 @@ func TestFailedPartitionUpdateDoesNotCloseRunningPartitionConsumers(t *testing.T
 		"a failed partition update must not close the partition consumers that are already running")
 }
 
+// TestResumeDuringPartitionDiscoveryResumesNewPartition verifies that a partition added while the
+// consumer is being resumed is not left paused. The discovery reads the paused state and pauses the
+// new partition consumer within a few instructions, so Resume() is run against it many times with a
+// varying delay. Without the race detector the window is too narrow to be hit reliably.
+// See https://github.com/apache/pulsar-client-go/issues/1751
+func TestResumeDuringPartitionDiscoveryResumesNewPartition(t *testing.T) {
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+
+	cnx := newSpyConnection()
+	c := newInternalTopicPartitionTestConsumer(internalTopicPartitionTestConsumerOptions{
+		conn: cnx,
+		rpcClient: &grabConnSpyRPCClient{
+			cnx:          cnx,
+			lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+		},
+		partitions: 1,
+		log:        plog.DefaultNopLogger(),
+		consumerOptions: ConsumerOptions{
+			SubscriptionName:  "test-sub",
+			ReceiverQueueSize: 1,
+			NackPrecisionBit:  ptr(defaultNackPrecisionBit),
+		},
+		dlq: &dlqRouter{},
+	})
+	require.NoError(t, c.internalTopicSubscribeToPartitions())
+	initialConsumers := c.partitionConsumers()
+	require.Len(t, initialConsumers, 1)
+	t.Cleanup(initialConsumers[0].Close)
+
+	// Each round adds partition 1 to the paused consumer and resumes it at the same time.
+	c.client.lookupService = &partitionMetadataLookup{partitions: 2}
+	for i := 0; i < 2000; i++ {
+		c.consumers.Store(initialConsumers)
+		c.Pause()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- c.internalTopicSubscribeToPartitions()
+		}()
+
+		// Resume as soon as the new partition consumer is published.
+		for len(c.partitionConsumers()) == 1 && len(errCh) == 0 {
+			runtime.Gosched()
+		}
+		for spin := 0; spin < i%500; spin++ {
+			_ = c.Paused()
+		}
+		c.Resume()
+		require.NoError(t, <-errCh)
+
+		newConsumer := c.partitionConsumers()[1]
+		paused := newConsumer.paused.Load()
+		newConsumer.Close()
+		require.False(t, c.Paused())
+		require.False(t, paused, "round %d: the new partition is still paused after Resume()", i)
+	}
+}
+
 type internalTopicPartitionTestConsumerOptions struct {
 	conn             internal.Connection
 	rpcClient        internal.RPCClient
