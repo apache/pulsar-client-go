@@ -582,6 +582,33 @@ func TestRequestToAnyBroker_RetryMaxBackoff(t *testing.T) {
 	assert.Greater(t, len(attempts), 9)
 }
 
+func TestStartupLookup_RetryMaxBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &refusedPool{start: time.Now()}
+		metrics := NewMetricsProvider(1, nil, prometheus.NewRegistry())
+		rpc, err := NewRPCClient("pulsar://localhost:6650", pool, time.Minute,
+			log.DefaultNopLogger(), metrics, "", nil, nil, nil, time.Second)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 32*time.Second)
+		defer cancel()
+		lookup, err := RPCClientWithContext(ctx, rpc).LookupService("")
+		require.NoError(t, err)
+		_, err = lookup.Lookup("persistent://public/default/t")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		cancel()
+		synctest.Wait()
+
+		// The startup wrapper must use the client's 1s cap, including jitter.
+		for i := 4; i < len(pool.attempts); i++ {
+			assert.LessOrEqual(t, pool.attempts[i]-pool.attempts[i-1], 1200*time.Millisecond)
+		}
+		at, ok := firstAttemptAfter(pool.attempts, 16*time.Second)
+		require.True(t, ok)
+		assert.LessOrEqual(t, at-16*time.Second, 1200*time.Millisecond)
+		assert.Greater(t, len(pool.attempts), 9)
+	})
+}
+
 type countingConnectionPool struct {
 	ConnectionPool
 	calls        int
@@ -652,4 +679,45 @@ func TestRequestToAnyBroker_ClosedPoolFailsFast(t *testing.T) {
 			assert.Less(t, elapsed, time.Second)
 		})
 	})
+}
+
+func TestStartupLookup_ClosedPoolFailsFast(t *testing.T) {
+	for _, failUntil := range []int{0, 1} {
+		name := "already closed"
+		if failUntil == 1 {
+			name = "closed during retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				realPool := newTestConnectionPool()
+				defer realPool.Close()
+				pool := &countingConnectionPool{
+					ConnectionPool: realPool,
+					failUntil:      failUntil,
+					transientErr:   errors.New("connection refused"),
+					onCloseAfter:   realPool.Close,
+				}
+				if failUntil == 0 {
+					realPool.Close()
+				}
+				metrics := NewMetricsProvider(1, nil, prometheus.NewRegistry())
+				rpc, err := NewRPCClient("pulsar://localhost:6650", pool, 30*time.Second,
+					log.DefaultNopLogger(), metrics, "", nil, nil, nil, 0)
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				lookup, err := RPCClientWithContext(ctx, rpc).LookupService("")
+				require.NoError(t, err)
+
+				start := time.Now()
+				_, err = lookup.Lookup("persistent://public/default/test")
+
+				require.ErrorIs(t, err, ErrConnectionPoolClosed)
+				assert.NotErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, failUntil+1, pool.calls)
+				assert.Less(t, time.Since(start), time.Second)
+				assert.NoError(t, ctx.Err(), "lookup cancellation must not cancel the startup context")
+			})
+		})
+	}
 }
