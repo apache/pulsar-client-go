@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	pb "github.com/apache/pulsar-client-go/integration-tests/pb"
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -617,6 +619,85 @@ func TestInt64Schema(t *testing.T) {
 	defer consumer.Close()
 }
 
+// TestIntSchemasEncodeBigEndian checks that Int16Schema, Int32Schema and
+// Int64Schema encode and decode values big-endian, like the Java client's
+// ShortSchema, IntSchema and LongSchema do, so that Go and Java peers agree
+// on the value. See https://github.com/apache/pulsar-client-go/issues/1692.
+func TestIntSchemasEncodeBigEndian(t *testing.T) {
+	t.Run("Int16Schema", func(t *testing.T) {
+		s := NewInt16Schema(nil)
+		b, err := s.Encode(int16(0x0102))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02}, b)
+		var v int16
+		require.NoError(t, s.Decode([]byte{0x01, 0x02}, &v))
+		assert.Equal(t, int16(0x0102), v)
+	})
+	t.Run("Int32Schema", func(t *testing.T) {
+		s := NewInt32Schema(nil)
+		b, err := s.Encode(int32(0x01020304))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04}, b)
+		var v int32
+		require.NoError(t, s.Decode([]byte{0x01, 0x02, 0x03, 0x04}, &v))
+		assert.Equal(t, int32(0x01020304), v)
+	})
+	t.Run("Int64Schema", func(t *testing.T) {
+		s := NewInt64Schema(nil)
+		b, err := s.Encode(int64(0x0102030405060708))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, b)
+		var v int64
+		require.NoError(t, s.Decode([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, &v))
+		assert.Equal(t, int64(0x0102030405060708), v)
+	})
+}
+
+// TestIntSchemasWithByteOrder checks that NewInt{16,32,64}SchemaWithByteOrder keeps the
+// little-endian encoding that earlier versions of the client used, and that a nil byte order
+// falls back to the big-endian default.
+func TestIntSchemasWithByteOrder(t *testing.T) {
+	t.Run("Int16Schema", func(t *testing.T) {
+		s := NewInt16SchemaWithByteOrder(nil, binary.LittleEndian)
+		b, err := s.Encode(int16(0x0102))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x02, 0x01}, b)
+		var v int16
+		require.NoError(t, s.Decode([]byte{0x02, 0x01}, &v))
+		assert.Equal(t, int16(0x0102), v)
+
+		b, err = NewInt16SchemaWithByteOrder(nil, nil).Encode(int16(0x0102))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02}, b)
+	})
+	t.Run("Int32Schema", func(t *testing.T) {
+		s := NewInt32SchemaWithByteOrder(nil, binary.LittleEndian)
+		b, err := s.Encode(int32(0x01020304))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x04, 0x03, 0x02, 0x01}, b)
+		var v int32
+		require.NoError(t, s.Decode([]byte{0x04, 0x03, 0x02, 0x01}, &v))
+		assert.Equal(t, int32(0x01020304), v)
+
+		b, err = NewInt32SchemaWithByteOrder(nil, nil).Encode(int32(0x01020304))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04}, b)
+	})
+	t.Run("Int64Schema", func(t *testing.T) {
+		s := NewInt64SchemaWithByteOrder(nil, binary.LittleEndian)
+		b, err := s.Encode(int64(0x0102030405060708))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}, b)
+		var v int64
+		require.NoError(t, s.Decode([]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}, &v))
+		assert.Equal(t, int64(0x0102030405060708), v)
+
+		b, err = NewInt64SchemaWithByteOrder(nil, nil).Encode(int64(0x0102030405060708))
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, b)
+	})
+}
+
 func TestFloatSchema(t *testing.T) {
 	client := createClient()
 	defer client.Close()
@@ -874,4 +955,81 @@ func TestBatchSplitsUntypedAndTypedSchemaWithoutProducerSchema(t *testing.T) {
 			}
 		})
 	}
+}
+
+type schemaLookupService struct {
+	internal.LookupService
+	schema *internal.LookupSchema
+}
+
+func (l *schemaLookupService) GetSchema(_ string, _ []byte) (*internal.LookupSchema, error) {
+	return l.schema, nil
+}
+
+// TestSchemaValueOfVersionedMessageKeepsByteOrder checks that a message that carries a schema
+// version is decoded with the schema configured by the user, so that the byte order selected with
+// NewInt32SchemaWithByteOrder also applies to it, and that a schema of another type is not used.
+func TestSchemaValueOfVersionedMessageKeepsByteOrder(t *testing.T) {
+	newMessage := func(lookupType SchemaType, configured Schema, payload []byte) *message {
+		c := &client{lookupService: &schemaLookupService{
+			schema: &internal.LookupSchema{SchemaType: internal.SchemaType(lookupType)},
+		}}
+		return &message{
+			payLoad:         payload,
+			schema:          configured,
+			schemaVersion:   []byte{1},
+			schemaInfoCache: newSchemaInfoCache(c, "topic", configured),
+		}
+	}
+
+	t.Run("little-endian schema", func(t *testing.T) {
+		msg := newMessage(INT32, NewInt32SchemaWithByteOrder(nil, binary.LittleEndian), []byte{1, 0, 0, 0})
+		var v int32
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int32(1), v)
+	})
+	t.Run("default schema", func(t *testing.T) {
+		msg := newMessage(INT32, NewInt32Schema(nil), []byte{0, 0, 0, 1})
+		var v int32
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int32(1), v)
+	})
+	t.Run("no configured schema", func(t *testing.T) {
+		msg := newMessage(INT32, nil, []byte{0, 0, 0, 1})
+		var v int32
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int32(1), v)
+	})
+	t.Run("other schema type", func(t *testing.T) {
+		msg := newMessage(INT64, NewInt32SchemaWithByteOrder(nil, binary.LittleEndian),
+			[]byte{0, 0, 0, 0, 0, 0, 0, 1})
+		var v int64
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, int64(1), v)
+	})
+	t.Run("same type, other definition", func(t *testing.T) {
+		configuredDef := `{"type":"record","name":"R","fields":[{"name":"a","type":"string"}]}`
+		writerDef := `{"type":"record","name":"R","fields":[` +
+			`{"name":"a","type":"string"},{"name":"b","type":"string"}]}`
+		type writerValue struct {
+			A string `avro:"a"`
+			B string `avro:"b"`
+		}
+		payload, err := NewAvroSchema(writerDef, nil).Encode(writerValue{A: "x", B: "y"})
+		require.NoError(t, err)
+
+		configured := NewAvroSchema(configuredDef, nil)
+		c := &client{lookupService: &schemaLookupService{
+			schema: &internal.LookupSchema{SchemaType: internal.SchemaType(AVRO), Data: []byte(writerDef)},
+		}}
+		msg := &message{
+			payLoad:         payload,
+			schema:          configured,
+			schemaVersion:   []byte{1},
+			schemaInfoCache: newSchemaInfoCache(c, "topic", configured),
+		}
+		var v writerValue
+		require.NoError(t, msg.GetSchemaValue(&v))
+		assert.Equal(t, writerValue{A: "x", B: "y"}, v)
+	})
 }
