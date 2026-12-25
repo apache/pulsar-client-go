@@ -66,7 +66,7 @@ type consumer struct {
 	dlq           *dlqRouter
 	rlq           *retryRouter
 	closeOnce     sync.Once
-	closeMu       sync.RWMutex // orders sends to messageCh from restoreMessageCh before close(closeCh)
+	closeMu       sync.RWMutex // orders writes to messageCh during seek before close(closeCh)
 	closeCh       chan struct{}
 	errorCh       chan error
 	stopDiscovery func() // nil until newInternalConsumer has subscribed to all partitions
@@ -580,6 +580,8 @@ func newPartitionConsumerOpts(topic, consumerName string, idx int, options Consu
 		ackGroupingOptions:          options.AckGroupingOptions,
 		autoReceiverQueueSize:       options.EnableAutoScaledReceiverQueueSize,
 		enableZeroQueueConsumer:     options.EnableZeroQueueConsumer,
+		// Internal consumers of a multi-topic or regex subscription also share a channel.
+		sharedMessageChannel: options.MessageChannel != nil || len(options.Topics) > 1 || options.TopicsPattern != "",
 	}
 }
 
@@ -879,7 +881,7 @@ func (c *consumer) Seek(msgID MessageID) error {
 	consumer.seekMu.Lock()
 	defer consumer.seekMu.Unlock()
 	consumer.pauseDispatchMessage()
-	drained := drainMessageCh(c.messageCh)
+	drained := c.drainMessagesForSeek()
 
 	err := consumer.Seek(msgID)
 	if err != nil {
@@ -907,7 +909,7 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	for _, cons := range consumers {
 		cons.pauseDispatchMessage()
 	}
-	drained := drainMessageCh(c.messageCh)
+	drained := c.drainMessagesForSeek()
 
 	// run SeekByTime on every partition of topic
 	var failed []*partitionConsumer
@@ -930,6 +932,19 @@ func (c *consumer) SeekByTime(time time.Time) error {
 	}
 
 	return errs
+}
+
+// An application can close its channel as soon as Close returns. Hold closeMu
+// while putting back the other consumers' messages, never across the seek RPC.
+func (c *consumer) drainMessagesForSeek() []ConsumerMessage {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	select {
+	case <-c.closeCh:
+		return nil
+	default:
+	}
+	return drainMessagesForSeek(c.messageCh, c)
 }
 
 // drainMessageCh removes the messages buffered at entry without blocking and returns them, so it cannot
@@ -976,6 +991,9 @@ func (c *consumer) trySendToMessageCh(cm ConsumerMessage) (sent, closed bool) {
 		return false, true
 	default:
 	}
+	// A failed seek must not take a slot another consumer is about to restore.
+	writers := lockMessageChannel(c.messageCh)
+	defer writers.unlock(c.messageCh)
 	select {
 	case c.messageCh <- cm:
 		return true, false
