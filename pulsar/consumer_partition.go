@@ -728,7 +728,7 @@ func (pc *partitionConsumer) unsubscribe(force bool) error {
 		return err
 	}
 	if req.unsubscribed {
-		// Close() skips a consumer that is no longer ready, so release its resources here.
+		// The broker already removed the consumer: release its resources without sending CLOSE_CONSUMER.
 		pc.closeAndWait(true)
 	}
 	return req.err
@@ -1317,11 +1317,10 @@ func (pc *partitionConsumer) setConsumerState(state consumerState) {
 }
 
 func (pc *partitionConsumer) Close() {
-
-	if pc.getConsumerState() != consumerReady {
-		return
-	}
-
+	// Do not return early when the state is not consumerReady: an in-flight unsubscribe keeps the state at
+	// consumerClosing, and if it fails the state goes back to consumerReady. Either way nobody else would close
+	// the consumer afterwards. The close request is handled by the events loop after the unsubscribe has finished,
+	// and internalClose decides what is left to do for the state it finds.
 	pc.closeAndWait(false)
 }
 
@@ -2626,13 +2625,15 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	// The events loop returns right after this function, so closeCh must be closed on every path:
 	// requests waiting on closeCh rely on it to learn that the loop has exited.
 	defer close(pc.closeCh)
-	if req.unsubscribed {
+	state := pc.getConsumerState()
+	// consumerClosed with a running events loop means that an unsubscribe succeeded: the broker already removed
+	// the consumer. Close() can get here before the closeAndWait(true) of unsubscribe().
+	if req.unsubscribed || state == consumerClosed {
 		pc.closeCompressionProviders()
 		return
 	}
 
-	state := pc.getConsumerState()
-	if state == consumerClosed || state == consumerClosing {
+	if state == consumerClosing {
 		pc.log.WithField("state", state).Error("Consumer is closing or has closed")
 		if pc.nackTracker != nil {
 			pc.nackTracker.Close()
