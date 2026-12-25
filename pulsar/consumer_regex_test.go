@@ -20,9 +20,11 @@ package pulsar
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,8 +32,10 @@ import (
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin/config"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/utils"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/log"
@@ -687,4 +691,199 @@ func TestRegexConsumerGetLastMessageIDsConcurrentWithDiscovery(t *testing.T) {
 
 	wg.Wait()
 	assert.Len(t, cloneConsumers(rc), topicCount)
+}
+
+// requestGate blocks a request until release is closed. entered is closed when the request arrives.
+type requestGate struct {
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newRequestGate() *requestGate {
+	return &requestGate{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *requestGate) wait() {
+	if g == nil {
+		return
+	}
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+}
+
+// gatedDiscoveryLookup is a LookupService that finds no topics when the regex consumer is created and
+// finds topics in every later discovery. The gates, when set, block the requests of a discovery.
+type gatedDiscoveryLookup struct {
+	internal.LookupService
+	topics []string
+	calls  atomic.Int32
+
+	topicsGate *requestGate
+	// metadataGate blocks the first request of the subscribe to gatedTopic
+	metadataGate *requestGate
+	gatedTopic   string
+}
+
+func (l *gatedDiscoveryLookup) GetTopicsOfNamespace(_ string,
+	_ internal.GetTopicsOfNamespaceMode) ([]string, error) {
+	if l.calls.Add(1) == 1 {
+		return nil, nil
+	}
+	l.topicsGate.wait()
+	return l.topics, nil
+}
+
+func (l *gatedDiscoveryLookup) GetPartitionedTopicMetadata(topic string) (*internal.PartitionedTopicMetadata, error) {
+	if topic == l.gatedTopic {
+		l.metadataGate.wait()
+	}
+	return &internal.PartitionedTopicMetadata{}, nil
+}
+
+// consumerTrackingConnection records every partition consumer that is registered on it.
+type consumerTrackingConnection struct {
+	*spyConnection
+	mu        sync.Mutex
+	consumers []*partitionConsumer
+}
+
+func (c *consumerTrackingConnection) AddConsumeHandler(id uint64, h internal.ConsumerHandler) error {
+	c.mu.Lock()
+	c.consumers = append(c.consumers, h.(*partitionConsumer))
+	c.mu.Unlock()
+	return c.spyConnection.AddConsumeHandler(id, h)
+}
+
+func (c *consumerTrackingConnection) registered() []*partitionConsumer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]*partitionConsumer(nil), c.consumers...)
+}
+
+// dispatcherRunning reports whether the dispatcher of pc was started and has not returned.
+func dispatcherRunning(pc *partitionConsumer) bool {
+	pc.dispatcherMu.Lock()
+	defer pc.dispatcherMu.Unlock()
+	if pc.dispatcherDone == nil {
+		return false
+	}
+	select {
+	case <-pc.dispatcherDone:
+		return false
+	default:
+		return true
+	}
+}
+
+// TestRegexConsumerCloseDoesNotLeaveConsumersFromInFlightDiscovery verifies that Close() waits for a topic
+// discovery that is in flight, and that no consumer created by it is running after Close() returned. Such a
+// consumer would never be closed, and its dispatcher would panic with "send on closed channel" when the
+// application closes its own MessageChannel after Close() returned.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1735
+func TestRegexConsumerCloseDoesNotLeaveConsumersFromInFlightDiscovery(t *testing.T) {
+	const topicA = "persistent://public/default/regex-close-inflight-a"
+	const topicB = "persistent://public/default/regex-close-inflight-b"
+
+	for _, tc := range []struct {
+		name string
+		// block sets the gate that keeps the discovery in flight
+		block func(l *gatedDiscoveryLookup, gate *requestGate)
+		// running is the number of consumers that already run when Close() is called
+		running int
+		// created is the number of consumers that the discovery creates in total
+		created int
+	}{
+		{
+			name:  "topic lookup in flight",
+			block: func(l *gatedDiscoveryLookup, gate *requestGate) { l.topicsGate = gate },
+		},
+		{
+			// Topic A is subscribed, but it is not registered yet because topic B is still subscribing.
+			name: "subscribe in flight",
+			block: func(l *gatedDiscoveryLookup, gate *requestGate) {
+				l.metadataGate, l.gatedTopic = gate, topicB
+			},
+			running: 1,
+			created: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brokerURL, err := url.Parse("pulsar://localhost:6650")
+			require.NoError(t, err)
+			cnx := &consumerTrackingConnection{spyConnection: newSpyConnection()}
+			gate := newRequestGate()
+			release := sync.OnceFunc(func() { close(gate.release) })
+			defer release()
+			lookup := &gatedDiscoveryLookup{topics: []string{topicA, topicB}}
+			tc.block(lookup, gate)
+			c := &client{
+				cnxPool: &grabConnMockPool{cnx: cnx},
+				rpcClient: &grabConnSpyRPCClient{
+					cnx:          cnx.spyConnection,
+					lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+				},
+				handlers:      internal.NewClientHandlers(),
+				lookupService: lookup,
+				metrics:       internal.NewMetricsProvider(4, map[string]string{}, prometheus.NewRegistry()),
+				log:           log.DefaultNopLogger(),
+			}
+
+			tn, err := internal.ParseTopicName("persistent://public/default/.*")
+			require.NoError(t, err)
+			messageCh := make(chan ConsumerMessage)
+			con, err := newRegexConsumer(c, ConsumerOptions{
+				SubscriptionName:    "regex-sub",
+				AutoDiscoveryPeriod: 10 * time.Millisecond,
+				ReceiverQueueSize:   defaultReceiverQueueSize,
+				MessageChannel:      messageCh,
+			}, tn, regexp.MustCompile("public/default/.*"), messageCh, &dlqRouter{}, &retryRouter{})
+			require.NoError(t, err)
+			rc := con.(*regexConsumer)
+
+			select {
+			case <-gate.entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the topic discovery did not start")
+			}
+			require.Eventually(t, func() bool {
+				running := 0
+				for _, pc := range cnx.registered() {
+					if dispatcherRunning(pc) {
+						running++
+					}
+				}
+				return running == tc.running
+			}, 10*time.Second, time.Millisecond)
+
+			closed := make(chan struct{})
+			go func() {
+				rc.Close()
+				close(closed)
+			}()
+			<-rc.closeCh
+
+			select {
+			case <-closed:
+				t.Fatal("Close() returned while the topic discovery was in flight")
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			release()
+			select {
+			case <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close() did not return after the topic discovery finished")
+			}
+
+			// Nothing may send to the message channel any more, so the application can close it.
+			created := cnx.registered()
+			assert.Len(t, created, tc.created)
+			for _, pc := range created {
+				assert.EqualValues(t, consumerClosed, pc.getConsumerState(), "consumer of %s", pc.topic)
+				assert.False(t, dispatcherRunning(pc), "dispatcher of %s", pc.topic)
+			}
+			close(messageCh)
+		})
+	}
 }
