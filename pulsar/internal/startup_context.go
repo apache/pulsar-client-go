@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"time"
@@ -138,7 +139,11 @@ func (c *startupRPCClient) RequestToHost(resolver *ServiceNameResolver, id uint6
 		if err != nil {
 			return nil, err
 		}
-		return bounded.Request(host, host, id, kind, message)
+		res, err := bounded.Request(host, host, id, kind, message)
+		if errors.Is(err, ErrConnectionPoolClosed) {
+			cancel()
+		}
+		return res, err
 	}, func(error) time.Duration { return bo.Next() })
 }
 
