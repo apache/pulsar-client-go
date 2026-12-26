@@ -20,6 +20,7 @@ package pulsar
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/url"
@@ -281,6 +282,41 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 		"memory reserved for the batch dropped on reconnect is not released")
 	assert.Zero(t, pc.incomingMessages.Load(),
 		"incomingMessages is not decremented for the batch dropped on reconnect")
+}
+
+// TestBatchDiscardedMidReadReleasesMemory verifies that, with the auto-scaled receiver queue,
+// a batch that is discarded after some of its messages were read releases the memory and the
+// incoming message count charged for them.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1633
+func TestBatchDiscardedMidReadReleasesMemory(t *testing.T) {
+	// rawBatchMessage10 with num_messages_in_batch raised from 10 to 11: the 10 messages are
+	// read and charged, then reading the 11th fails and the batch is discarded.
+	raw := append([]byte(nil), rawBatchMessage10...)
+	idx := bytes.Index(raw[10:], []byte{0x58, 0x0a})
+	require.GreaterOrEqual(t, idx, 0)
+	raw[10+idx+1] = 0x0b
+	binary.BigEndian.PutUint32(raw[2:6], internal.Crc32cCheckSum(raw[6:]))
+
+	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	pc := partitionConsumer{
+		client:               &client{memLimit: memLimit, rpcClient: &grabConnSpyRPCClient{}},
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 1),
+		compressionProviders: sync.Map{},
+		options:              &partitionConsumerOpts{autoReceiverQueueSize: true, receiverQueueSize: 1000},
+		metrics:              newTestMetrics(),
+		decryptor:            crypto.NewNoopDecryptor(),
+		log:                  log.DefaultNopLogger(),
+	}
+	pc._setConn(dummyConnection{})
+	pc.availablePermits = &availablePermits{pc: &pc}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0},
+		func(id MessageID) { pc.sendIndividualAck(id) }, nil, nil)
+
+	require.Error(t, pc.MessageReceived(nil, internal.NewBufferWrapper(raw)))
+	assert.Empty(t, pc.queueCh, "the discarded batch must not be queued")
+	assert.Zero(t, memLimit.CurrentUsage())
+	assert.Zero(t, pc.incomingMessages.Load())
 }
 
 // TestCloseReleasesMemoryOfBufferedMessages verifies that, with the auto-scaled receiver queue,
