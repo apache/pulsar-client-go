@@ -64,6 +64,8 @@ func getHashingFunction(s HashingScheme) func(string) uint32 {
 		return internal.JavaStringHash
 	case Murmur3_32Hash:
 		return internal.Murmur3_32Hash
+	case JavaCompatibleStringHash:
+		return internal.JavaCompatibleStringHash
 	default:
 		return internal.JavaStringHash
 	}
@@ -107,8 +109,8 @@ func newProducer(client *client, options *ProducerOptions) (*producer, error) {
 	}
 
 	if options.MessageRouter == nil {
-		internalRouter := NewDefaultRouter(
-			getHashingFunction(options.HashingScheme),
+		internalRouter := newDefaultRouterForScheme(
+			options.HashingScheme,
 			options.BatchingMaxMessages,
 			options.BatchingMaxSize,
 			options.BatchingMaxPublishDelay,

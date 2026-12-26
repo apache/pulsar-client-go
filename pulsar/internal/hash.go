@@ -17,9 +17,14 @@
 
 package internal
 
-import "github.com/spaolacci/murmur3"
+import (
+	"unicode/utf16"
 
-// JavaStringHash and Java String.hashCode() equivalent
+	"github.com/spaolacci/murmur3"
+)
+
+// JavaStringHash is String.hashCode() over the key's UTF-8 bytes, with the sign bit kept.
+// The Java client's JavaStringHash differs for a key with a negative hashCode or a non-ASCII character.
 func JavaStringHash(s string) uint32 {
 	var h uint32
 	for i, size := 0, len(s); i < size; i++ {
@@ -27,6 +32,23 @@ func JavaStringHash(s string) uint32 {
 	}
 
 	return h
+}
+
+// JavaCompatibleStringHash returns the hash that the Java client's JavaStringHash gives the same key.
+// It is String.hashCode() over the key's UTF-16 code units, with the sign bit cleared.
+func JavaCompatibleStringHash(s string) uint32 {
+	var h uint32
+	for _, r := range s {
+		if r < 0x10000 {
+			h = 31*h + uint32(r)
+			continue
+		}
+		high, low := utf16.EncodeRune(r)
+		h = 31*h + uint32(high)
+		h = 31*h + uint32(low)
+	}
+
+	return h & 0x7fffffff
 }
 
 // Murmur3_32Hash use Murmur3 hashing function
