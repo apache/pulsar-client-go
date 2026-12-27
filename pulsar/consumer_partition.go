@@ -745,9 +745,9 @@ func (pc *partitionConsumer) ackIDCommon(msgID MessageID, withResponse bool, txn
 	if cmid, ok := msgID.(*chunkMessageID); ok {
 		pc.observeProcessingTime(cmid)
 		if txn == nil {
-			return pc.unAckChunksTracker.ack(cmid)
+			return pc.unAckChunksTracker.ack(cmid, withResponse)
 		}
-		return pc.unAckChunksTracker.ackWithTxn(cmid, txn)
+		return pc.unAckChunksTracker.ackWithTxn(cmid, txn, withResponse)
 	}
 
 	trackingID := toTrackingMessageID(msgID)
@@ -3715,18 +3715,22 @@ func (u *unAckChunksTracker) remove(cmid *chunkMessageID) {
 	delete(u.chunkIDs, *cmid)
 }
 
-func (u *unAckChunksTracker) ack(cmid *chunkMessageID) error {
-	return u.ackWithTxn(cmid, nil)
+func (u *unAckChunksTracker) ack(cmid *chunkMessageID, withResponse bool) error {
+	return u.ackWithTxn(cmid, nil, withResponse)
 }
 
-func (u *unAckChunksTracker) ackWithTxn(cmid *chunkMessageID, txn Transaction) error {
+func (u *unAckChunksTracker) ackWithTxn(cmid *chunkMessageID, txn Transaction, withResponse bool) error {
 	ids := u.get(cmid)
 	for _, id := range ids {
 		var err error
-		if txn == nil {
-			err = u.pc.AckID(id)
-		} else {
+		switch {
+		case txn != nil:
 			err = u.pc.AckIDWithTxn(id, txn)
+		case withResponse:
+			// AckWithResponse waits for the broker's answer, as a non-chunked ack does.
+			err = u.pc.AckIDWithResponse(id)
+		default:
+			err = u.pc.AckID(id)
 		}
 		if err != nil {
 			return err
