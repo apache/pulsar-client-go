@@ -1633,6 +1633,9 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 		case crypto.ConsumerCryptoFailureActionFail:
 			pc.log.Errorf("consuming message failed due to decryption err: %v", err)
 			pc.NackID(newTrackingMessageID(int64(pbMsgID.GetLedgerId()), int64(pbMsgID.GetEntryId()), 0, 0, 0, nil))
+			// The message leaves the receiver queue without being dispatched,
+			// so give its permit back like the discard path does.
+			pc.availablePermits.inc()
 			return err
 		case crypto.ConsumerCryptoFailureActionDiscard:
 			pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_DecryptionError)
