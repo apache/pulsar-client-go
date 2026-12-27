@@ -247,10 +247,7 @@ func (t *timedAckGroupingTracker) flush() {
 	if acks := t.clearPendingAcks(); len(acks) > 0 {
 		t.flushIndividual(acks)
 	}
-	if atomic.CompareAndSwapInt32(&t.cumulativeAckRequired, 1, 0) {
-		t.RLock()
-		id := t.lastCumulativeAck
-		t.RUnlock()
+	if id, ok := t.takeCumulativeAck(false); ok {
 		t.ackCumulative(id)
 	}
 }
@@ -259,13 +256,27 @@ func (t *timedAckGroupingTracker) flushAndClean() {
 	if acks := t.clearPendingAcks(); len(acks) > 0 {
 		t.flushIndividual(acks)
 	}
-	if atomic.CompareAndSwapInt32(&t.cumulativeAckRequired, 1, 0) {
-		t.Lock()
-		id := t.lastCumulativeAck
-		t.lastCumulativeAck = EarliestMessageID()
-		t.Unlock()
+	if id, ok := t.takeCumulativeAck(true); ok {
 		t.ackCumulative(id)
 	}
+}
+
+// takeCumulativeAck returns the cumulative ack waiting to be sent, if any, and
+// clears the flag. With reset set it also forgets the cumulative ack position,
+// whether or not one is waiting: after a seek (or close) the broker delivers
+// the messages again from a new position, so isDuplicate must not report them
+// as duplicates of the acks sent before it. Reading the position and the flag
+// under the same lock keeps a concurrent flush from sending the reset value.
+// Caller must not hold t's lock.
+func (t *timedAckGroupingTracker) takeCumulativeAck(reset bool) (MessageID, bool) {
+	t.Lock()
+	defer t.Unlock()
+	required := atomic.SwapInt32(&t.cumulativeAckRequired, 0) == 1
+	id := t.lastCumulativeAck
+	if reset {
+		t.lastCumulativeAck = EarliestMessageID()
+	}
+	return id, required
 }
 
 func (t *timedAckGroupingTracker) clearPendingAcks() map[position]*bitset.BitSet {

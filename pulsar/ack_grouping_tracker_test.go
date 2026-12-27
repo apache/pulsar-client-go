@@ -205,6 +205,45 @@ func TestTimedTrackerIsDuplicate(t *testing.T) {
 	assert.False(t, tracker.isDuplicate(&messageID{batchIdx: 2, batchSize: 3}))
 }
 
+// TestFlushAndCleanResetsSentCumulativeAck verifies that flushAndClean, which
+// Seek and SeekByTime call before resetting the subscription on the broker,
+// forgets a cumulative ack that has already been sent. The broker redelivers
+// the messages from the new position, and they must not be dropped as
+// duplicates of that old cumulative ack.
+func TestFlushAndCleanResetsSentCumulativeAck(t *testing.T) {
+	var acker mockAcker
+	// MaxTime 0: no ticker, acks stay pending until flush is called.
+	tracker := newAckGroupingTracker(&AckGroupingOptions{MaxSize: 1000, MaxTime: 0}, nil,
+		func(id MessageID) { acker.ackCumulative(id) }, func(ids []*pb.MessageIdData) { acker.ack(ids) })
+
+	last := &messageID{ledgerID: 1, entryID: 10}
+	tracker.addCumulative(last)
+	tracker.flush()
+	assert.Equal(t, int64(1), acker.getCumulativeLedgerID())
+
+	// Before the seek, messages up to the sent cumulative ack are duplicates.
+	assert.True(t, tracker.isDuplicate(&messageID{ledgerID: 1, entryID: 1}))
+	assert.True(t, tracker.isDuplicate(last))
+
+	// Seek and SeekByTime call flushAndClean; the broker then redelivers the
+	// messages from the new position.
+	tracker.flushAndClean()
+
+	assert.False(t, tracker.isDuplicate(&messageID{ledgerID: 1, entryID: 1}))
+	assert.False(t, tracker.isDuplicate(last))
+
+	// The reset must not send another cumulative ack, nor an ack for the
+	// earliest (invalid) message id.
+	assert.Equal(t, int64(1), acker.getCumulativeLedgerID())
+
+	// Cumulative acks after the seek still work as before.
+	tracker.addCumulative(&messageID{ledgerID: 2, entryID: 5})
+	tracker.flush()
+	assert.Equal(t, int64(2), acker.getCumulativeLedgerID())
+	assert.True(t, tracker.isDuplicate(&messageID{ledgerID: 2, entryID: 5}))
+	assert.False(t, tracker.isDuplicate(&messageID{ledgerID: 3, entryID: 1}))
+}
+
 func TestDuplicateAfterClose(t *testing.T) {
 	var acker mockAcker
 	tracker := newAckGroupingTracker(&AckGroupingOptions{MaxSize: 3, MaxTime: 0}, nil,
