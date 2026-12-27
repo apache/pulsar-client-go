@@ -1867,6 +1867,15 @@ type grabConnSpyRPCClient struct {
 	// (as opposed to RequestWithCnxKeySuffix which could pick a different connection).
 	closeSentOnCnx atomic.Bool
 
+	// getLastMsgIDErr, when set, makes GET_LAST_MESSAGE_ID return this error.
+	getLastMsgIDErr error
+	// lastMsgID is returned by GET_LAST_MESSAGE_ID when getLastMsgIDErr is nil.
+	lastMsgID *pb.MessageIdData
+	// seekErr, when set, makes SEEK return this error.
+	seekErr error
+	// closeErr, when set, makes CLOSE_CONSUMER return this error.
+	closeErr error
+
 	flowMu sync.Mutex
 	flows  []uint32
 }
@@ -1897,10 +1906,30 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connec
 	switch cmdType {
 	case pb.BaseCommand_CLOSE_CONSUMER:
 		r.closeSentOnCnx.Store(true)
+		if r.closeErr != nil {
+			return nil, r.closeErr
+		}
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
 		return &internal.RPCResult{}, nil
+	case pb.BaseCommand_GET_LAST_MESSAGE_ID:
+		if r.getLastMsgIDErr != nil {
+			return nil, r.getLastMsgIDErr
+		}
+		respType := pb.BaseCommand_GET_LAST_MESSAGE_ID_RESPONSE
+		return &internal.RPCResult{
+			Response: &pb.BaseCommand{
+				Type: &respType,
+				GetLastMessageIdResponse: &pb.CommandGetLastMessageIdResponse{
+					LastMessageId: r.lastMsgID,
+				},
+			},
+			Cnx: r.cnx,
+		}, nil
 	case pb.BaseCommand_SEEK:
+		if r.seekErr != nil {
+			return nil, r.seekErr
+		}
 		return &internal.RPCResult{}, nil
 	case pb.BaseCommand_SUBSCRIBE:
 		// handled below
@@ -3182,5 +3211,141 @@ func TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest(t *tes
 			return
 		}
 		assert.Equal(t, int64(2), res.msgID.entryID)
+	}
+}
+
+// TestNewPartitionConsumerInclusiveLatestCleanupOnError verifies that when creating an
+// inclusive-latest reader fails on GetLastMessageId or Seek after Subscribe succeeded,
+// newPartitionConsumer returns the error instead of blocking in Close() on an events loop
+// that has not started, and closes the broker consumer, connection handler, and trackers.
+func TestNewPartitionConsumerInclusiveLatestCleanupOnError(t *testing.T) {
+	getLastErr := errors.New("get last message id failed")
+	seekErr := errors.New("seek failed")
+
+	tests := []struct {
+		name            string
+		getLastMsgIDErr error
+		lastMsgID       *pb.MessageIdData
+		seekErr         error
+		closeErr        error
+		wantErr         error
+	}{
+		{
+			name:            "GetLastMessageIDError",
+			getLastMsgIDErr: getLastErr,
+			wantErr:         getLastErr,
+		},
+		{
+			name: "SeekError",
+			lastMsgID: &pb.MessageIdData{
+				LedgerId: proto.Uint64(1),
+				EntryId:  proto.Uint64(2),
+			},
+			seekErr: seekErr,
+			wantErr: seekErr,
+		},
+		{
+			name:            "CloseConsumerAlsoFails",
+			getLastMsgIDErr: internal.ErrConnectionClosed,
+			closeErr:        internal.ErrConnectionClosed,
+			wantErr:         internal.ErrConnectionClosed,
+		},
+	}
+
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cnx := newSpyConnection()
+			var capturedPC atomic.Pointer[partitionConsumer]
+			rpc := &grabConnSpyRPCClient{
+				cnx: cnx,
+				lookupResult: &internal.LookupResult{
+					LogicalAddr:  brokerURL,
+					PhysicalAddr: brokerURL,
+				},
+				duringSubscribe: func() {
+					capturedPC.Store(cnx.handler.Load().(*partitionConsumer))
+				},
+				getLastMsgIDErr: tc.getLastMsgIDErr,
+				lastMsgID:       tc.lastMsgID,
+				seekErr:         tc.seekErr,
+				closeErr:        tc.closeErr,
+			}
+			memLimit := internal.NewMemoryLimitController(
+				defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+			c := &client{
+				cnxPool:   &grabConnMockPool{cnx: cnx},
+				rpcClient: rpc,
+				log:       log.DefaultNopLogger(),
+				memLimit:  memLimit,
+			}
+			opts := &partitionConsumerOpts{
+				topic:                   "persistent://public/default/test",
+				subscription:            "reader-sub",
+				subscriptionMode:        NonDurable,
+				receiverQueueSize:       defaultReceiverQueueSize,
+				nackRedeliveryDelay:     defaultNackRedeliveryDelay,
+				startMessageID:          toTrackingMessageID(LatestMessageID()),
+				startMessageIDInclusive: true,
+			}
+
+			type createResult struct {
+				pc  *partitionConsumer
+				err error
+			}
+			resCh := make(chan createResult, 1)
+			go func() {
+				pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{},
+					newTestMetrics(), false)
+				resCh <- createResult{pc: pc, err: err}
+			}()
+
+			var res createResult
+			select {
+			case res = <-resCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("newPartitionConsumer hung instead of returning the creation error")
+			}
+
+			assert.Nil(t, res.pc)
+			assert.ErrorIs(t, res.err, tc.wantErr)
+			assert.True(t, rpc.closeSentOnCnx.Load(),
+				"CLOSE_CONSUMER must be sent on the subscribed connection")
+			assert.True(t, cnx.handlerRegistered.Load())
+			assert.True(t, cnx.handlerRemoved.Load(),
+				"DeleteConsumeHandler must be called on cleanup")
+
+			pc := capturedPC.Load()
+			require.NotNil(t, pc)
+			assert.Equal(t, consumerState(consumerClosed), pc.getConsumerState())
+			assert.ErrorIs(t, pc.ctx.Err(), context.Canceled)
+
+			select {
+			case <-pc.closeCh:
+			default:
+				t.Fatal("closeCh was not closed on cleanup")
+			}
+
+			select {
+			case <-pc.nackTracker.doneCh:
+			default:
+				t.Fatal("nackTracker was not closed on cleanup")
+			}
+
+			ackTracker, ok := pc.ackGroupingTracker.(*timedAckGroupingTracker)
+			require.True(t, ok)
+			select {
+			case <-ackTracker.exitCh:
+			default:
+				t.Fatal("ackGroupingTracker was not closed on cleanup")
+			}
+
+			pc.chunkedMsgCtxMap.mu.Lock()
+			chunkClosed := pc.chunkedMsgCtxMap.closed
+			pc.chunkedMsgCtxMap.mu.Unlock()
+			assert.True(t, chunkClosed, "chunkedMsgCtxMap was not closed on cleanup")
+		})
 	}
 }

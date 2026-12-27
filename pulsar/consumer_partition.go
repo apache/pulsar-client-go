@@ -657,7 +657,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	if pc.options.startMessageIDInclusive && startingMessageID != nil && startingMessageID.equal(latestMessageID) {
 		msgIDResp, err := pc.requestGetLastMessageID()
 		if err != nil {
-			pc.Close()
+			pc.closeBeforeEventsLoop()
 			return nil, err
 		}
 		msgID := convertToMessageID(msgIDResp.GetLastMessageId())
@@ -667,7 +667,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 			// use the WithoutClear version because the dispatcher is not started yet
 			err = pc.requestSeekWithoutClear(msgID.messageID)
 			if err != nil {
-				pc.Close()
+				pc.closeBeforeEventsLoop()
 				return nil, err
 			}
 		}
@@ -1345,6 +1345,17 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	// The dispatcher may still be about to send to the application's message channel, which the
 	// application is free to close once Close returns.
 	pc.waitDispatcher()
+}
+
+// closeBeforeEventsLoop closes a subscribed consumer before runEventsLoop starts.
+// Close() cannot be used here because it waits for runEventsLoop to handle a closeRequest and exit.
+func (pc *partitionConsumer) closeBeforeEventsLoop() {
+	pc.cancelFunc()
+	pc.chunkedMsgCtxMap.Close()
+	pc.internalClose(&closeRequest{doneCh: make(chan struct{})})
+	// Close the ack grouping tracker after internalClose closes closeCh so any flush
+	// cannot block sending to eventsCh without a running events loop.
+	pc.ackGroupingTracker.close()
 }
 
 // sendEvent hands req to the events loop. It fails when the events loop has exited (closeCh is closed),
