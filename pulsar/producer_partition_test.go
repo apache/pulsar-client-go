@@ -1855,6 +1855,32 @@ func TestReceivedSendReceiptTracksLatestPublishedSequenceID(t *testing.T) {
 	require.Zero(t, q.Size())
 }
 
+// A send error that refuses one message fails that message at once with the
+// broker's reason and leaves the later messages pending for their receipts.
+func TestReceivedSendErrorFailsRefusedMessageAndKeepsProducer(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	_, callbackErrs := enqueuePendingSends(p, 1, 2)
+
+	p.ReceivedSendError(&pb.CommandSendError{
+		SequenceId: proto.Uint64(1),
+		Error:      pb.ServerError_NotAllowedError.Enum(),
+		Message:    proto.String("delay is larger than the allowed maximum"),
+	})
+
+	require.Error(t, callbackErrs[1])
+	require.Contains(t, callbackErrs[1].Error(), "NotAllowedError")
+	require.Contains(t, callbackErrs[1].Error(), "delay is larger than the allowed maximum")
+	require.NoError(t, callbackErrs[2])
+	require.Equal(t, 1, q.Size())
+
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(2),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(2)},
+	})
+	require.NoError(t, callbackErrs[2])
+	require.Zero(t, q.Size())
+}
+
 func newReceiptTestProducer() (*partitionProducer, internal.BlockingQueue) {
 	q := internal.NewBlockingQueue(2)
 	p := &partitionProducer{

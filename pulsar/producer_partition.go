@@ -1844,6 +1844,34 @@ func (p *partitionProducer) enqueueSendRequest(ctx context.Context, sr *sendRequ
 	}
 }
 
+// ReceivedSendError fails the pending message the broker refused with the error the
+// broker returned, while the later pending messages stay queued for their receipts
+// and the producer stays registered on the connection.
+func (p *partitionProducer) ReceivedSendError(sendError *pb.CommandSendError) {
+	pi, ok := p.pendingQueue.Peek().(*pendingItem)
+	if !ok {
+		p.log.Warnf("Got send error %v: %s for a message that is not pending",
+			sendError.GetError(), sendError.GetMessage())
+		return
+	}
+	if pi.sequenceID != sendError.GetSequenceId() {
+		p.log.Warnf("Got send error %v: %s for sequence id %d - expected: %d, ignore it",
+			sendError.GetError(), sendError.GetMessage(), sendError.GetSequenceId(), pi.sequenceID)
+		return
+	}
+	// Only the owner that removes this exact item may complete its requests. A
+	// timeout, close, or receipt may have claimed it since Peek().
+	if p.pendingQueue.CompareAndPoll(func(item any) bool {
+		return item == pi
+	}) != pi {
+		return
+	}
+
+	err := fmt.Errorf("server error: %s: %s", sendError.GetError(), sendError.GetMessage())
+	p.log.Warnf("Failing message with sequence id %d: %s", pi.sequenceID, err)
+	failPendingItem(pi, err)
+}
+
 func (p *partitionProducer) ReceivedSendReceipt(response *pb.CommandSendReceipt) {
 	pi, ok := p.pendingQueue.Peek().(*pendingItem)
 
