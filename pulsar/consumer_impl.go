@@ -87,6 +87,14 @@ func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr er
 		return nil, newError(InvalidConfiguration, "ZeroQueueConsumer is not supported with RetryEnable")
 	}
 
+	// Only zeroQueueConsumer.Receive requests permits for a zero queue consumer. A multi-topic or regex consumer never
+	// calls it for its internal consumers, so it would never receive a message.
+	singleTopic := options.Topic != "" || len(options.Topics) == 1
+	if options.EnableZeroQueueConsumer && !singleTopic && (len(options.Topics) > 1 || options.TopicsPattern != "") {
+		return nil, newError(InvalidConfiguration,
+			"ZeroQueueConsumer is not supported with multiple topics or a topics pattern")
+	}
+
 	if options.Topic == "" && options.Topics == nil && options.TopicsPattern == "" {
 		return nil, newError(TopicNotFound, "topic is required")
 	}
