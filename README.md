@@ -30,15 +30,12 @@ A Go client library for [Apache Pulsar](https://pulsar.apache.org/). For the sup
 
 ## Purpose
 
-This project is a pure-Go client library for Pulsar that does not
+This project is the official pure-Go client library for Apache Pulsar and does not
 depend on the C++ Pulsar library.
-
-Once feature parity and stability are reached, this will supersede the current
-CGo-based library.
 
 ## Requirements
 
-- Go 1.24+
+- Go 1.25+
 
 ## Status
 
@@ -57,25 +54,28 @@ Create a Producer:
 
 ```go
 client, err := pulsar.NewClient(pulsar.ClientOptions{
-    URL: "pulsar://localhost:6650",
+	URL: "pulsar://localhost:6650",
 })
-
+if err != nil {
+	log.Fatal(err)
+}
 defer client.Close()
 
 producer, err := client.CreateProducer(pulsar.ProducerOptions{
 	Topic: "my-topic",
 })
+if err != nil {
+	log.Fatal(err)
+}
+defer producer.Close()
 
 _, err = producer.Send(context.Background(), &pulsar.ProducerMessage{
 	Payload: []byte("hello"),
 })
-
-defer producer.Close()
-
 if err != nil {
-    fmt.Println("Failed to publish message", err)
+	fmt.Println("Failed to publish message", err)
 } else {
-    fmt.Println("Published message")
+	fmt.Println("Published message")
 }
 ```
 
@@ -83,27 +83,34 @@ Create a Consumer:
 
 ```go
 client, err := pulsar.NewClient(pulsar.ClientOptions{
-    URL: "pulsar://localhost:6650",
+	URL: "pulsar://localhost:6650",
 })
-
+if err != nil {
+	log.Fatal(err)
+}
 defer client.Close()
 
 consumer, err := client.Subscribe(pulsar.ConsumerOptions{
-        Topic:            "my-topic",
-        SubscriptionName: "my-sub",
-        Type:             pulsar.Shared,
-    })
-
+	Topic:            "my-topic",
+	SubscriptionName: "my-sub",
+	Type:             pulsar.Shared,
+})
+if err != nil {
+	log.Fatal(err)
+}
 defer consumer.Close()
 
 msg, err := consumer.Receive(context.Background())
-    if err != nil {
-        log.Fatal(err)
-    }
+if err != nil {
+	log.Fatal(err)
+}
 
 fmt.Printf("Received message msgId: %#v -- content: '%s'\n",
-            msg.ID(), string(msg.Payload()))
+	msg.ID(), string(msg.Payload()))
 
+if err := consumer.Ack(msg); err != nil {
+	log.Fatal(err)
+}
 ```
 
 Create a Reader:
@@ -148,7 +155,7 @@ Run the tests:
 
 Run the tests with specific versions of GOLANG and PULSAR:
 
-    make test GO_VERSION=1.24 PULSAR_VERSION=4.0.3
+    make test GO_VERSION=1.25 PULSAR_VERSION=4.0.3
 
 ## Contributing
 
@@ -169,7 +176,7 @@ If your contribution adds Pulsar features for Go clients, you need to update bot
 
 Pulsar slack channel `#dev-go` at https://apache-pulsar.slack.com/
 
-You can self-register at https://apache-pulsar.herokuapp.com/
+You can join via the Slack invite link on the [Apache Pulsar community page](https://pulsar.apache.org/community/#section-discussions).
 
 ## License
 
