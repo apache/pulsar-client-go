@@ -18,6 +18,7 @@
 package pulsar
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -136,7 +137,7 @@ type discardRPCClientStub struct {
 
 func (s *discardRPCClientStub) NewRequestID() uint64 { return 1 }
 
-func (s *discardRPCClientStub) RequestOnCnxNoWait(_ internal.Connection, _ pb.BaseCommand_Type,
-	_ proto.Message) error {
+func (s *discardRPCClientStub) RequestOnCnxNoWait(_ context.Context, _ internal.Connection,
+	_ pb.BaseCommand_Type, _ proto.Message) error {
 	return nil
 }

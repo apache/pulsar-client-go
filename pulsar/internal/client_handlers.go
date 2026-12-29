@@ -22,6 +22,7 @@ import "sync"
 // ClientHandlerMap is a simple concurrent-safe map for the client type
 type ClientHandlers struct {
 	handlers map[Closable]bool
+	closed   bool
 	l        *sync.RWMutex
 }
 
@@ -31,10 +32,19 @@ func NewClientHandlers() ClientHandlers {
 		l:        &sync.RWMutex{},
 	}
 }
+
+// Add registers the handler so that Close closes it. If Close has already run,
+// nothing would close the handler later, so Add closes it right away.
 func (h *ClientHandlers) Add(c Closable) {
 	h.l.Lock()
-	defer h.l.Unlock()
+	if h.closed {
+		h.l.Unlock()
+		// Close the handler outside the lock because it calls Del.
+		c.Close()
+		return
+	}
 	h.handlers[c] = true
+	h.l.Unlock()
 }
 
 func (h *ClientHandlers) Del(c Closable) {
@@ -51,6 +61,7 @@ func (h *ClientHandlers) Val(c Closable) bool {
 
 func (h *ClientHandlers) Close() {
 	h.l.Lock()
+	h.closed = true
 	handlers := make([]Closable, 0, len(h.handlers))
 	for handler := range h.handlers {
 		handlers = append(handlers, handler)

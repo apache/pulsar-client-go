@@ -65,6 +65,30 @@ func TestClientHandlers_Del(t *testing.T) {
 	assert.Len(t, h.handlers, 0)
 }
 
+// TestClientHandlersAddAfterClose verifies that a handler registered after
+// ClientHandlers.Close() has run is not left running. This is the interleaving
+// behind the race where a producer/consumer created concurrently with
+// Client.Close() finishes newProducer/newConsumer after Client.Close()
+// snapshotted the handler map but before handlers.Add registers it: the
+// handler would otherwise be added after the snapshot and never closed.
+func TestClientHandlersAddAfterClose(t *testing.T) {
+	h := NewClientHandlers()
+	closable := &testClosable{h: &h, closed: false}
+
+	// Client.Close() runs handlers.Close() while the newly created producer
+	// is not registered yet, so the snapshot is empty and nothing is closed.
+	h.Close()
+
+	// The create method then registers the producer/consumer.
+	h.Add(closable)
+
+	// The handler must not be left running: adding it after Close must close
+	// it (or reject it) instead of silently keeping it alive forever.
+	assert.True(t, closable.closed,
+		"handler added after Close() must be closed, not left running")
+	assert.False(t, h.Val(closable))
+}
+
 type testClosable struct {
 	h      *ClientHandlers
 	closed bool

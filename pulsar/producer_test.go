@@ -1018,6 +1018,44 @@ func TestRoundRobinRouterPartitionedProducer(t *testing.T) {
 	}
 }
 
+func TestHashingSchemeRoutesMessageWithKeyAndOrderingKey(t *testing.T) {
+	topic := newTopicName()
+	assert.NoError(t, createPartitionedTopic(topic, 7))
+
+	client, err := NewClient(ClientOptions{
+		URL: serviceURL,
+	})
+	assert.NoError(t, err)
+	defer client.Close()
+
+	// v0.21.0 routed this message by its ordering key, to partition 1.
+	// The Java client in Pulsar 4.0.14 routes it by its key, to partition 2.
+	partitions := map[HashingScheme]int32{
+		JavaStringHash:           1,
+		JavaCompatibleStringHash: 2,
+	}
+	for scheme, partition := range partitions {
+		producer, err := client.CreateProducer(ProducerOptions{
+			Topic:         topic,
+			HashingScheme: scheme,
+		})
+		if !assert.NoError(t, err) {
+			return
+		}
+
+		id, err := producer.Send(context.Background(), &ProducerMessage{
+			Key:         "order-0",
+			OrderingKey: "9e3779b1-8d4a-4f6b-9e2c-000000009e37",
+			Payload:     []byte("hello"),
+		})
+		assert.NoError(t, err)
+		if id != nil {
+			assert.Equal(t, partition, id.PartitionIdx(), "scheme %d", scheme)
+		}
+		producer.Close()
+	}
+}
+
 func TestMessageRouter(t *testing.T) {
 	// Create topic with 5 partitions
 	topicAdminURL := "admin/v2/persistent/public/default/my-partitioned-topic/partitions"
@@ -3156,7 +3194,7 @@ func TestSelectConnectionForSameProducer(t *testing.T) {
 	conn := partitionProducerImp._getConn()
 
 	for i := 0; i < 5; i++ {
-		partitionProducerImp.grabCnx("")
+		partitionProducerImp.grabCnx(assignedBrokerTarget{})
 		currentConn := partitionProducerImp._getConn()
 		assert.Equal(t, conn.ID(), currentConn.ID(),
 			"The producer uses a different connection when reconnecting")
@@ -3179,8 +3217,10 @@ func (m *mockConn) WriteData(_ context.Context, buffer internal.Buffer) {
 	m.l.Unlock()
 }
 
-func (m *mockConn) SendRequest(requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error)) {
-	m.realConn.SendRequest(requestID, req, callback)
+func (m *mockConn) SendRequest(
+	ctx context.Context, requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error),
+) {
+	m.realConn.SendRequest(ctx, requestID, req, callback)
 }
 
 func (m *mockConn) CloseRequest(requestID uint64, err error) {
@@ -3357,7 +3397,7 @@ type mockRPCClient struct {
 	internal.RPCClient
 }
 
-func (m *mockRPCClient) RequestOnCnx(_ internal.Connection, _ uint64, _ pb.BaseCommand_Type,
+func (m *mockRPCClient) RequestOnCnx(_ context.Context, _ internal.Connection, _ uint64, _ pb.BaseCommand_Type,
 	_ proto.Message) (*internal.RPCResult, error) {
 	return nil, fmt.Errorf("expected error")
 }

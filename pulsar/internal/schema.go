@@ -34,15 +34,22 @@ const (
 	INT64                         //A 64-byte integer.
 	FLOAT                         //A float number.
 	DOUBLE                        //A double number
-	_                             //
-	_                             //
-	_                             //
+	DATE                          //A java.util.Date value.
+	TIME                          //A java.sql.Time value.
+	TIMESTAMP                     //A java.sql.Timestamp value.
 	KeyValue                      //A Schema that contains Key Schema and Value Schema.
 	BYTES       = 0               //A bytes array.
 	AUTO        = -2              //
 	AutoConsume = -3              //Auto Consume Type.
 	AutoPublish = -4              //Auto Publish Type.
 	ProtoNative = 20              //Protobuf native message encoding and decoding
+)
+
+const (
+	INSTANT       SchemaType = 16 //A java.time.Instant value.
+	LocalDate     SchemaType = 17 //A java.time.LocalDate value.
+	LocalTime     SchemaType = 18 //A java.time.LocalTime value.
+	LocalDateTime SchemaType = 19 //A java.time.LocalDateTime value.
 )
 
 var HTTPSchemaTypeMap = map[string]SchemaType{
@@ -58,7 +65,15 @@ var HTTPSchemaTypeMap = map[string]SchemaType{
 	"INT64":           INT64,
 	"FLOAT":           FLOAT,
 	"DOUBLE":          DOUBLE,
+	"DATE":            DATE,
+	"TIME":            TIME,
+	"TIMESTAMP":       TIMESTAMP,
 	"KEYVALUE":        KeyValue,
+	"KEY_VALUE":       KeyValue,
+	"INSTANT":         INSTANT,
+	"LOCAL_DATE":      LocalDate,
+	"LOCAL_TIME":      LocalTime,
+	"LOCAL_DATE_TIME": LocalDateTime,
 	"BYTES":           BYTES,
 	"AUTO":            AUTO,
 	"AUTOCONSUME":     AutoConsume,

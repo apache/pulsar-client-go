@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,68 @@ func TestClientInvalidScheme(t *testing.T) {
 	client, err := NewClient(ClientOptions{URL: "ftp://localhost:21"})
 	require.Error(t, err)
 	assert.Nil(t, client)
+}
+
+// countIdleConnectionCleanerGoroutines counts the goroutines currently running
+// the connection pool idle-connection cleaner
+// (connectionPool.checkAndCleanIdleConnections).
+func countIdleConnectionCleanerGoroutines() int {
+	buf := make([]byte, 4<<20)
+	n := runtime.Stack(buf, true)
+	count := 0
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		if strings.Contains(g, "checkAndCleanIdleConnections") {
+			count++
+		}
+	}
+	return count
+}
+
+// TestNewClientClosesConnectionPoolWhenRPCClientCreationFails asserts that when
+// NewClient returns an error after the connection pool has been started, the
+// pool's idle-connection cleaner goroutine does not outlive the failed call. A
+// TLS trust certs file that cannot be loaded makes NewRPCClient fail after the
+// pool was created.
+func TestNewClientClosesConnectionPoolWhenRPCClientCreationFails(t *testing.T) {
+	baseline := countIdleConnectionCleanerGoroutines()
+
+	client, err := NewClient(ClientOptions{
+		URL:                   "https://localhost:8443",
+		TLSTrustCertsFilePath: "/no/such/dir/ca.pem",
+	})
+	require.Error(t, err)
+	assert.Nil(t, client)
+	// Make sure the failure is the unreadable trust certs file, i.e. that we
+	// reached the error return in newClient after the pool was created.
+	assert.Contains(t, err.Error(), "no such file or directory")
+
+	// A failed NewClient must close the pool it created, otherwise the
+	// checkAndCleanIdleConnections goroutine keeps running forever.
+	assert.Eventually(t, func() bool {
+		return countIdleConnectionCleanerGoroutines() <= baseline
+	}, 10*time.Second, 50*time.Millisecond,
+		"connection pool idle cleaner goroutine leaked from the failed NewClient call: count=%d, baseline=%d",
+		countIdleConnectionCleanerGoroutines(), baseline)
+}
+
+// TestNewClientClosesConnectionPoolWhenTransactionCoordinatorStartFails asserts that the connection pool is
+// also closed when the transaction coordinator client fails to start.
+func TestNewClientClosesConnectionPoolWhenTransactionCoordinatorStartFails(t *testing.T) {
+	baseline := countIdleConnectionCleanerGoroutines()
+
+	client, err := NewClient(ClientOptions{
+		URL:               "pulsar://127.0.0.1:1",
+		EnableTransaction: true,
+		OperationTimeout:  time.Second,
+		ConnectionTimeout: time.Second,
+	})
+	require.Error(t, err)
+	assert.Nil(t, client)
+
+	assert.Eventually(t, func() bool {
+		return countIdleConnectionCleanerGoroutines() <= baseline
+	}, 10*time.Second, 50*time.Millisecond,
+		"connection pool idle cleaner goroutine leaked from the failed NewClient call")
 }
 
 func TestClientInvalidRequestRetryMaxBackoff(t *testing.T) {

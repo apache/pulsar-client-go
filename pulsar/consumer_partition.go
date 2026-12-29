@@ -196,6 +196,9 @@ type inflightAckRequest struct {
 
 var errAckConsumerClosed = errors.New("consumer closed before ack response was received")
 
+// errEventsLoopExited is returned when a request cannot be served because the events loop has exited.
+var errEventsLoopExited = errors.New("failed to send the request to a closing or closed consumer")
+
 type partitionConsumer struct {
 	client *client
 
@@ -229,6 +232,23 @@ type partitionConsumer struct {
 
 	// the number of message slots available
 	availablePermits *availablePermits
+	// permitMu serializes receiver queue resizes, permit accounting, and the
+	// fresh permit window granted on (re)connect. permitsInitialized is guarded
+	// by permitMu. connectGen is only written under permitMu, but the flow
+	// sender reads it atomically to drop grants of a superseded window.
+	permitMu           sync.Mutex
+	permitsInitialized bool
+	connectGen         uAtomic.Uint64
+
+	// flowQueueMu guards flowQueue. Grants are queued under permitMu and drained
+	// by flowSender, so permit accounting never waits for a FLOW enqueue.
+	flowQueueMu sync.Mutex
+	flowQueue   []permitGrant
+	flowWakeCh  chan struct{}
+	// flowSendMu orders FLOW enqueues with connection replacement. A blocked
+	// enqueue holds it for its duration, so the connection reader must never
+	// take it.
+	flowSendMu sync.Mutex
 
 	// the size of the queue channel for buffering messages
 	maxQueueSize    int32
@@ -245,11 +265,27 @@ type partitionConsumer struct {
 	incomingMessages       uAtomic.Int32
 	reconnectCount         uAtomic.Int32
 
-	eventsCh        chan interface{}
-	connectedCh     chan struct{}
+	eventsCh chan interface{}
+	// connectedCh carries the generation of the subscribe attempt that
+	// succeeded, so a delayed notification cannot initialize the permit window
+	// of a newer subscription.
+	connectedCh     chan uint64
 	connectClosedCh chan *connectionClosed
 	closeCh         chan struct{}
-	clearQueueCh    chan func(id *trackingMessageID)
+	// eventsLoopDone is closed when runEventsLoop returns, after internalClose has finished.
+	// closeCh is closed earlier, so that blocked senders and receivers can proceed while internalClose drains.
+	eventsLoopDone chan struct{}
+	// dispatcherMu guards dispatcherDone and dispatcherStopped.
+	dispatcherMu sync.Mutex
+	// dispatcherDone is closed when the dispatcher goroutine returns. It is nil until a dispatcher is started.
+	dispatcherDone chan struct{}
+	// dispatcherStopped is set once the consumer is closing, after which no dispatcher is started.
+	dispatcherStopped bool
+	// queueMu orders the admission of batches to queueCh against the final drain of the
+	// queue on close. queueClosed is set, under the write lock, by that drain.
+	queueMu      sync.RWMutex
+	queueClosed  bool
+	clearQueueCh chan func(id *trackingMessageID)
 
 	nackTracker *negativeAcksTracker
 	dlq         *dlqRouter
@@ -266,10 +302,14 @@ type partitionConsumer struct {
 
 	lastMessageInBroker *trackingMessageID
 
-	redirectedClusterURI string
+	redirectedClusterURI atomic.Pointer[string]
+	connectCanceler      connectCanceler
 	backoffPolicyFunc    func() backoff.Policy
 
-	dispatcherSeekingControlCh chan struct{}
+	dispatcherSeekingControlCh chan bool
+	// seekMu serializes the seeks of this partition from the pause of the dispatcher until the
+	// seek has returned, so that a seek that failed only resumes its own pause.
+	seekMu sync.Mutex
 	// handle to the dispatcher goroutine
 	isSeeking atomic.Bool
 	// After executing seekByTime, the client is unaware of the startMessageId.
@@ -286,7 +326,22 @@ type partitionConsumer struct {
 // This method will be called When the parent consumer performs the seek operation.
 // After the seek operation, the dispatcher will continue dispatching messages automatically.
 func (pc *partitionConsumer) pauseDispatchMessage() {
-	pc.dispatcherSeekingControlCh <- struct{}{}
+	select {
+	case pc.dispatcherSeekingControlCh <- true:
+	case <-pc.closeCh:
+		// The dispatcher has exited, so nobody receives from the channel.
+		// Seek and SeekByTime report the closed consumer.
+	}
+}
+
+// resumeDispatchMessage resumes the dispatching paused by pauseDispatchMessage when the seek failed.
+// A successful seek makes the broker close the consumer and the reconnection resumes dispatching,
+// but no reconnection follows a failed seek.
+func (pc *partitionConsumer) resumeDispatchMessage() {
+	select {
+	case pc.dispatcherSeekingControlCh <- false:
+	case <-pc.closeCh:
+	}
 }
 
 func (pc *partitionConsumer) Topic() string {
@@ -316,14 +371,35 @@ type availablePermits struct {
 	pc      *partitionConsumer
 }
 
+// permitGrant is a FLOW command captured under permitMu. The generation and
+// connection identify the permit window it belongs to, so a grant superseded
+// by a reconnect is never sent on the connection of the new subscription.
+type permitGrant struct {
+	permits uint32
+	gen     uint64
+	conn    internal.Connection
+}
+
 func (p *availablePermits) inc() {
-	// atomic add availablePermits
-	p.add(1)
+	p.pc.permitMu.Lock()
+	defer p.pc.permitMu.Unlock()
+	p.addLocked(1)
 }
 
 func (p *availablePermits) add(delta int32) {
+	p.pc.permitMu.Lock()
+	defer p.pc.permitMu.Unlock()
+	p.addLocked(delta)
+}
+
+// addLocked records consumed slots and queues a FLOW grant if the balance
+// crossed the threshold. Callers must hold permitMu.
+func (p *availablePermits) addLocked(delta int32) {
+	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+		return
+	}
 	p.permits.Add(delta)
-	p.flowIfNeed()
+	p.flowIfNeedLocked()
 }
 
 func (p *availablePermits) reset() {
@@ -334,8 +410,13 @@ func (p *availablePermits) get() int32 {
 	return p.permits.Load()
 }
 
-func (p *availablePermits) flowIfNeed() {
+// flowIfNeedLocked moves the balance into a queued grant when it reached the
+// threshold. Callers must hold permitMu.
+func (p *availablePermits) flowIfNeedLocked() {
 	if p.pc.paused.Load() {
+		return
+	}
+	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
 		return
 	}
 
@@ -358,14 +439,23 @@ func (p *availablePermits) flowIfNeed() {
 		}
 
 		p.pc.log.Debugf("requesting more permits=%d available=%d", requestedPermits, availablePermits)
-		if err := p.pc.internalFlow(uint32(requestedPermits)); err != nil {
-			p.pc.log.WithError(err).Error("unable to send permits")
-		}
+		p.pc.enqueueFlowLocked(uint32(requestedPermits))
 	}
 }
 
 func (p *availablePermits) flush() {
+	p.pc.permitMu.Lock()
+	defer p.pc.permitMu.Unlock()
+	p.flushLocked()
+}
+
+// flushLocked moves every withheld permit into a queued grant. Callers must
+// hold permitMu.
+func (p *availablePermits) flushLocked() {
 	if p.pc.paused.Load() {
+		return
+	}
+	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
 		return
 	}
 
@@ -377,9 +467,7 @@ func (p *availablePermits) flush() {
 
 		if p.permits.CompareAndSwap(current, 0) {
 			p.pc.log.Debugf("flushing withheld permits=%d", current)
-			if err := p.pc.internalFlow(uint32(current)); err != nil {
-				p.pc.log.WithError(err).Error("unable to send permits")
-			}
+			p.pc.enqueueFlowLocked(uint32(current))
 			return
 		}
 	}
@@ -485,17 +573,19 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 		queueCh:                    make(chan []*message, options.receiverQueueSize),
 		startMessageID:             atomicMessageID{msgID: options.startMessageID},
 		seekMessageID:              atomicMessageID{msgID: nil},
-		connectedCh:                make(chan struct{}, 1),
+		connectedCh:                make(chan uint64, 1),
+		flowWakeCh:                 make(chan struct{}, 1),
 		messageCh:                  messageCh,
 		connectClosedCh:            make(chan *connectionClosed, 1),
 		closeCh:                    make(chan struct{}),
+		eventsLoopDone:             make(chan struct{}),
 		clearQueueCh:               make(chan func(id *trackingMessageID)),
 		compressionProviders:       sync.Map{},
 		dlq:                        dlq,
 		metrics:                    metrics,
 		schemaInfoCache:            newSchemaInfoCache(client, options.topic),
 		backoffPolicyFunc:          boFunc,
-		dispatcherSeekingControlCh: make(chan struct{}),
+		dispatcherSeekingControlCh: make(chan bool),
 		ctx:                        ctx,
 		cancelFunc:                 cancelFunc,
 	}
@@ -517,10 +607,10 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 			func(id MessageID) { pc.sendIndividualAck(id) },
 			func(id MessageID) { pc.sendCumulativeAck(id) },
 			func(ids []*pb.MessageIdData) {
-				pc.eventsCh <- &ackListRequest{
+				_ = pc.sendEvent(&ackListRequest{
 					errCh:  nil, // ignore the error
 					msgIDs: ids,
-				}
+				})
 			})
 	}
 	pc.setConsumerState(consumerInit)
@@ -547,7 +637,12 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	pc.nackTracker = newNegativeAcksTracker(pc, options.nackRedeliveryDelay, options.nackBackoffPolicy, pc.log,
 		options.nackPrecisionBit)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
+	if errors.Is(err, errBrokerClosedDuringConnect) && pc.getRedirectedClusterURI() != "" {
+		// The broker redirected this consumer to a migrated cluster while handling
+		// the initial CommandSubscribe request; retry once against the migrated cluster.
+		err = pc.grabConn(assignedBrokerTarget{})
+	}
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to create consumer")
 		pc.nackTracker.Close()
@@ -579,6 +674,7 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	}
 
 	go pc.runEventsLoop()
+	go pc.flowSender()
 	if startDispatcher {
 		pc.startDispatcher()
 	}
@@ -587,7 +683,38 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 }
 
 func (pc *partitionConsumer) startDispatcher() {
-	go pc.dispatcher()
+	if done := pc.beginDispatcher(); done != nil {
+		go func() {
+			defer done()
+			pc.dispatcher()
+		}()
+	}
+}
+
+// beginDispatcher registers a dispatcher goroutine that closeAndWait waits for. The caller runs
+// pc.dispatcher() and calls the returned function when it returns. It returns nil when the consumer is
+// already closing, in which case no dispatcher may run: nobody would wait for it.
+func (pc *partitionConsumer) beginDispatcher() func() {
+	pc.dispatcherMu.Lock()
+	defer pc.dispatcherMu.Unlock()
+	if pc.dispatcherStopped {
+		return nil
+	}
+	done := make(chan struct{})
+	pc.dispatcherDone = done
+	return func() { close(done) }
+}
+
+// waitDispatcher waits for the dispatcher goroutine to exit, after which nothing sends to the
+// application's message channel any more. closeCh must be closed, which is what makes the dispatcher return.
+func (pc *partitionConsumer) waitDispatcher() {
+	pc.dispatcherMu.Lock()
+	pc.dispatcherStopped = true
+	done := pc.dispatcherDone
+	pc.dispatcherMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (pc *partitionConsumer) unsubscribe(force bool) error {
@@ -597,10 +724,9 @@ func (pc *partitionConsumer) unsubscribe(force bool) error {
 	}
 
 	req := &unsubscribeRequest{doneCh: make(chan struct{}), force: force}
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	if req.unsubscribed {
 		// Close() skips a consumer that is no longer ready, so release its resources here.
 		pc.closeAndWait(true)
@@ -646,12 +772,14 @@ func (pc *partitionConsumer) ackIDCommon(msgID MessageID, withResponse bool, txn
 	if withResponse {
 		if txn != nil {
 			ackReq := pc.sendIndividualAckWithTxn(trackingID, txn.(*transaction))
-			<-ackReq.doneCh
-			err = ackReq.err
+			if err = pc.waitEvent(ackReq.doneCh); err == nil {
+				err = ackReq.err
+			}
 		} else {
 			ackReq := pc.sendIndividualAck(trackingID)
-			<-ackReq.doneCh
-			err = ackReq.err
+			if err = pc.waitEvent(ackReq.doneCh); err == nil {
+				err = ackReq.err
+			}
 		}
 	} else {
 		pc.ackGroupingTracker.add(trackingID)
@@ -743,7 +871,7 @@ func (pc *partitionConsumer) internalAckWithTxn(req *ackWithTxnRequest) {
 		req.err = errAckConsumerClosed
 		return
 	}
-	_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, cmdAck)
+	_, err := pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, reqID, pb.BaseCommand_ACK, cmdAck)
 	pc.inflightAck.Store(nil)
 	if err != nil {
 		pc.log.WithError(err).Error("Ack with response error")
@@ -767,7 +895,8 @@ func (pc *partitionConsumer) internalUnsubscribe(unsub *unsubscribeRequest) {
 		ConsumerId: proto.Uint64(pc.consumerID),
 		Force:      proto.Bool(unsub.force),
 	}
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_UNSUBSCRIBE, cmdUnsubscribe)
+	_, err := pc.client.rpcClient.RequestOnCnx(
+		context.Background(), pc._getConn(), requestID, pb.BaseCommand_UNSUBSCRIBE, cmdUnsubscribe)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to unsubscribe consumer")
 		unsub.err = err
@@ -795,23 +924,45 @@ func (pc *partitionConsumer) getLastMessageID() (*trackingMessageID, error) {
 }
 
 func (pc *partitionConsumer) getLastMessageIDAndMarkDeletePosition() (*getLastMsgIDResult, error) {
+	errClosed := errors.New("failed to getLastMessageID for the closing or closed consumer")
 	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
 		pc.log.WithField("state", state).Error("Failed to getLastMessageID for the closing or closed consumer")
-		return nil, errors.New("failed to getLastMessageID for the closing or closed consumer")
+		return nil, errClosed
 	}
 	bo := pc.backoffPolicyFunc()
+
+	ctx, cancel := context.WithTimeout(context.Background(), pc.client.operationTimeout)
+	defer cancel()
 	request := func() (*getLastMsgIDResult, error) {
 		req := &getLastMsgIDRequest{doneCh: make(chan struct{})}
-		pc.eventsCh <- req
+		// closeCh is closed when the events loop exits, after which nobody reads eventsCh or completes req
+		select {
+		case pc.eventsCh <- req:
+		case <-pc.closeCh:
+			cancel() // a closed consumer is not retriable
+			return nil, errClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 
 		// wait for the request to complete
-		<-req.doneCh
+		select {
+		case <-req.doneCh:
+		case <-pc.closeCh:
+			// prefer the result when the loop completed the request before it exited
+			select {
+			case <-req.doneCh:
+			default:
+				cancel()
+				return nil, errClosed
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		res := &getLastMsgIDResult{req.msgID, req.markDeletePosition}
 		return res, req.err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), pc.client.operationTimeout)
-	defer cancel()
 	res, err := internal.Retry(ctx, request, func(err error) time.Duration {
 		nextDelay := bo.Next()
 		pc.log.WithError(err).Errorf("Failed to get last message id from broker, retrying in %v...", nextDelay)
@@ -847,7 +998,7 @@ func (pc *partitionConsumer) requestGetLastMessageID() (*pb.CommandGetLastMessag
 		RequestId:  proto.Uint64(requestID),
 		ConsumerId: proto.Uint64(pc.consumerID),
 	}
-	res, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID,
+	res, err := pc.client.rpcClient.RequestOnCnx(context.Background(), pc._getConn(), requestID,
 		pb.BaseCommand_GET_LAST_MESSAGE_ID, cmdGetLastMessageID)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to get last message id")
@@ -862,7 +1013,10 @@ func (pc *partitionConsumer) sendIndividualAck(msgID MessageID) *ackRequest {
 		ackType: individualAck,
 		msgID:   *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -873,7 +1027,10 @@ func (pc *partitionConsumer) sendIndividualAckWithTxn(msgID MessageID, txn *tran
 		ackType:     individualAck,
 		msgID:       *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -970,8 +1127,15 @@ func (pc *partitionConsumer) AckIDList(msgIDs []MessageID) error {
 		errCh:  make(chan error),
 		msgIDs: toMsgIDDataList(pendingAcks),
 	}
-	pc.eventsCh <- req
-	if err := <-req.errCh; err != nil {
+	err := pc.sendEvent(req)
+	if err == nil {
+		select {
+		case err = <-req.errCh:
+		case <-pc.closeCh:
+			err = errEventsLoopExited
+		}
+	}
+	if err != nil {
 		return toAckError(map[error][]MessageID{err: validMsgIDs})
 	}
 	for _, id := range chunkedMsgIDs {
@@ -1047,7 +1211,9 @@ func (pc *partitionConsumer) internalAckIDCumulative(msgID MessageID, withRespon
 	var ackReq *ackRequest
 	if withResponse {
 		ackReq = pc.sendCumulativeAck(msgIDToAck)
-		<-ackReq.doneCh
+		if err := pc.waitEvent(ackReq.doneCh); err != nil {
+			return err
+		}
 	} else {
 		pc.ackGroupingTracker.addCumulative(msgIDToAck)
 	}
@@ -1070,7 +1236,10 @@ func (pc *partitionConsumer) sendCumulativeAck(msgID MessageID) *ackRequest {
 		ackType: cumulativeAck,
 		msgID:   *msgID.(*trackingMessageID),
 	}
-	pc.eventsCh <- ackReq
+	if err := pc.sendEvent(ackReq); err != nil {
+		ackReq.err = err
+		close(ackReq.doneCh)
+	}
 	return ackReq
 }
 
@@ -1101,7 +1270,10 @@ func (pc *partitionConsumer) Redeliver(msgIDs []messageID) {
 		pc.log.WithField("state", state).Error("Failed to redeliver closing or closed consumer")
 		return
 	}
-	pc.eventsCh <- &redeliveryRequest{msgIDs}
+	if err := pc.sendEvent(&redeliveryRequest{msgIDs}); err != nil {
+		pc.log.WithError(err).Error("Failed to redeliver")
+		return
+	}
 
 	iMsgIDs := make([]MessageID, len(msgIDs))
 	for i := range iMsgIDs {
@@ -1126,7 +1298,7 @@ func (pc *partitionConsumer) internalRedeliver(req *redeliveryRequest) {
 		}
 	}
 
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(),
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(),
 		pb.BaseCommand_REDELIVER_UNACKNOWLEDGED_MESSAGES, &pb.CommandRedeliverUnacknowledgedMessages{
 			ConsumerId: proto.Uint64(pc.consumerID),
 			MessageIds: msgIDDataList,
@@ -1153,7 +1325,7 @@ func (pc *partitionConsumer) Close() {
 	pc.closeAndWait(false)
 }
 
-// closeAndWait stops the consumer's timers and goroutines and waits for the events loop to exit.
+// closeAndWait stops the consumer's timers and goroutines and waits for the events loop and the dispatcher to exit.
 // unsubscribed skips closing the consumer on the broker, which already removed it.
 func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.cancelFunc()
@@ -1165,10 +1337,48 @@ func (pc *partitionConsumer) closeAndWait(unsubscribed bool) {
 	pc.chunkedMsgCtxMap.Close()
 
 	req := &closeRequest{doneCh: make(chan struct{}), unsubscribed: unsubscribed}
-	pc.eventsCh <- req
+	// A send error only says that the events loop is exiting. Either way, wait for the loop itself rather than
+	// for closeCh or req.doneCh: closeCh is closed before internalClose finishes draining the local queue,
+	// and req.doneCh is never closed when the loop exited without handling the request.
+	_ = pc.sendEvent(req)
+	<-pc.eventsLoopDone
+	// The dispatcher may still be about to send to the application's message channel, which the
+	// application is free to close once Close returns.
+	pc.waitDispatcher()
+}
 
-	// wait for request to finish
-	<-req.doneCh
+// sendEvent hands req to the events loop. It fails when the events loop has exited (closeCh is closed),
+// because nobody is left to read eventsCh.
+func (pc *partitionConsumer) sendEvent(req interface{}) error {
+	select {
+	case pc.eventsCh <- req:
+		return nil
+	case <-pc.closeCh:
+		return errEventsLoopExited
+	}
+}
+
+// waitEvent waits for doneCh to be closed by the events loop. It fails when the events loop exits first.
+func (pc *partitionConsumer) waitEvent(doneCh <-chan struct{}) error {
+	select {
+	case <-doneCh:
+		return nil
+	case <-pc.closeCh:
+		// prefer the result when the request was completed before the loop exited
+		select {
+		case <-doneCh:
+			return nil
+		default:
+			return errEventsLoopExited
+		}
+	}
+}
+
+func (pc *partitionConsumer) sendAndWait(req interface{}, doneCh <-chan struct{}) error {
+	if err := pc.sendEvent(req); err != nil {
+		return err
+	}
+	return pc.waitEvent(doneCh)
 }
 
 func (pc *partitionConsumer) Seek(msgID MessageID) error {
@@ -1193,10 +1403,9 @@ func (pc *partitionConsumer) Seek(msgID MessageID) error {
 	}
 
 	pc.ackGroupingTracker.flushAndClean()
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	return req.err
 }
 
@@ -1217,6 +1426,7 @@ func (pc *partitionConsumer) requestSeek(msgID *messageID) error {
 	pc.lastDequeuedMsg = nil
 	pc.seekMessageID.set(toTrackingMessageID(msgID))
 	pc.clearQueueAndGetNextMessage()
+	pc.clearZeroQueueMessageCh()
 	return nil
 }
 
@@ -1241,7 +1451,7 @@ func (pc *partitionConsumer) requestSeekWithoutClear(msgID *messageID) error {
 		MessageId:  id,
 	}
 
-	_, err = pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
+	_, err = pc.client.rpcClient.RequestOnCnx(context.Background(), pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to reset to message id")
 		return err
@@ -1259,10 +1469,9 @@ func (pc *partitionConsumer) SeekByTime(time time.Time) error {
 		publishTime: time,
 	}
 	pc.ackGroupingTracker.flushAndClean()
-	pc.eventsCh <- req
-
-	// wait for the request to complete
-	<-req.doneCh
+	if err := pc.sendAndWait(req, req.doneCh); err != nil {
+		return err
+	}
 	return req.err
 }
 
@@ -1282,7 +1491,8 @@ func (pc *partitionConsumer) internalSeekByTime(seek *seekByTimeRequest) {
 		MessagePublishTime: proto.Uint64(uint64(seek.publishTime.UnixNano() / int64(time.Millisecond))),
 	}
 
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
+	_, err := pc.client.rpcClient.RequestOnCnx(
+		context.Background(), pc._getConn(), requestID, pb.BaseCommand_SEEK, cmdSeek)
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to reset to message publish time")
 		seek.err = err
@@ -1291,6 +1501,19 @@ func (pc *partitionConsumer) internalSeekByTime(seek *seekByTimeRequest) {
 	pc.lastDequeuedMsg = nil
 	pc.hasSoughtByTime.Store(true)
 	pc.clearQueueAndGetNextMessage()
+	pc.clearZeroQueueMessageCh()
+}
+
+// clearZeroQueueMessageCh discards the messages of a zero-queue consumer that wait in messageCh when
+// a seek succeeds. It runs on the events loop, before the seek returns, so it cannot discard a message
+// of the new position: the reconnect that grants the permit of a pending Receive again runs on the
+// same loop, after the seek. A pending Receive may take a message from messageCh at the same time,
+// which drainMessageCh tolerates.
+func (pc *partitionConsumer) clearZeroQueueMessageCh() {
+	if !pc.isZeroQueueConsumer() {
+		return
+	}
+	drainMessageCh(pc.messageCh)
 }
 
 func (pc *partitionConsumer) internalAck(req *ackRequest) {
@@ -1338,7 +1561,7 @@ func (pc *partitionConsumer) internalAck(req *ackRequest) {
 			req.err = errAckConsumerClosed
 			return
 		}
-		_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, cmdAck)
+		_, err := pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, reqID, pb.BaseCommand_ACK, cmdAck)
 		pc.inflightAck.Store(nil)
 		if err != nil {
 			pc.log.WithError(err).Error("Ack with response error")
@@ -1347,7 +1570,7 @@ func (pc *partitionConsumer) internalAck(req *ackRequest) {
 		return
 	}
 
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(), pb.BaseCommand_ACK, cmdAck)
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(), pb.BaseCommand_ACK, cmdAck)
 	if err != nil {
 		pc.log.Error("Connection was closed when request ack cmd")
 		req.err = err
@@ -1365,7 +1588,7 @@ func (pc *partitionConsumer) internalAckList(request *ackListRequest) {
 			request.errCh <- errAckConsumerClosed
 			return
 		}
-		_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, &pb.CommandAck{
+		_, err := pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, reqID, pb.BaseCommand_ACK, &pb.CommandAck{
 			AckType:    pb.CommandAck_Individual.Enum(),
 			ConsumerId: proto.Uint64(pc.consumerID),
 			MessageId:  request.msgIDs,
@@ -1375,7 +1598,7 @@ func (pc *partitionConsumer) internalAckList(request *ackListRequest) {
 		request.errCh <- err
 		return
 	}
-	pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(), pb.BaseCommand_ACK, &pb.CommandAck{
+	pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(), pb.BaseCommand_ACK, &pb.CommandAck{
 		AckType:    pb.CommandAck_Individual.Enum(),
 		ConsumerId: proto.Uint64(pc.consumerID),
 		MessageId:  request.msgIDs,
@@ -1441,11 +1664,12 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 				},
 			}
 			if pc.options.autoReceiverQueueSize {
+				pc.client.memLimit.ForceReserveMemory(int64(messages[0].size()))
 				pc.incomingMessages.Inc()
 				pc.markScaleIfNeed()
 			}
 
-			pc.queueCh <- messages
+			pc.enqueueMessages(messages)
 			return nil
 		}
 	}
@@ -1506,7 +1730,6 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	}
 
 	pc.metrics.MessagesReceived.Add(float64(numMsgs))
-	pc.metrics.PrefetchedMessages.Add(float64(numMsgs))
 
 	var skippedMessages int32
 	for i := 0; i < numMsgs; i++ {
@@ -1540,7 +1763,6 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 		}
 
 		pc.metrics.BytesReceived.Add(float64(len(payload)))
-		pc.metrics.PrefetchedBytes.Add(float64(len(payload)))
 
 		trackingMsgID := newTrackingMessageID(
 			int64(pbMsgID.GetLedgerId()),
@@ -1665,8 +1887,32 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	}
 
 	// send messages to the dispatcher
-	pc.queueCh <- messages
+	pc.enqueueMessages(messages)
 	return nil
+}
+
+// enqueueMessages hands the messages to the dispatcher. When the consumer has closed, nothing will
+// ever consume them, so their reserved memory is released here instead.
+func (pc *partitionConsumer) enqueueMessages(messages []*message) {
+	// Count the messages as pre-fetched only now that they are queued. Every path that drops them
+	// without dispatching calls releasePrefetched, which subtracts them.
+	for _, m := range messages {
+		pc.metrics.PrefetchedMessages.Inc()
+		pc.metrics.PrefetchedBytes.Add(float64(len(m.payLoad)))
+	}
+	pc.queueMu.RLock()
+	defer pc.queueMu.RUnlock()
+	if pc.queueClosed {
+		pc.releasePrefetched(messages)
+		pc.releaseMessages(messages)
+		return
+	}
+	select {
+	case pc.queueCh <- messages:
+	case <-pc.closeCh:
+		pc.releasePrefetched(messages)
+		pc.releaseMessages(messages)
+	}
 }
 
 func (pc *partitionConsumer) processMessageChunk(compressedPayload internal.Buffer,
@@ -1945,9 +2191,15 @@ func (pc *partitionConsumer) restoreClosedAckConns(conns []internal.Connection) 
 }
 
 func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeConsumer *pb.CommandCloseConsumer) {
+	// The broker permit window belongs to the connection that is going away.
+	// Suppress permit additions and FLOW until the next connection grants a
+	// fresh window (see initializeAvailablePermits).
+	pc.invalidateAvailablePermits()
+
 	// Trigger reconnection in the consumer goroutine
 	pc.log.Debug("connection closed and send to connectClosedCh")
 	pc.reconnectCount.Inc()
+
 	var assignedBrokerURL string
 	if closeConsumer != nil {
 		assignedBrokerURL = pc.client.selectServiceURL(
@@ -1956,8 +2208,8 @@ func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeCons
 
 	// The broker does not always answer in-flight acks when it closes the
 	// consumer, so fail the wait instead of waiting for the timeout. The
-	// marker is set before the reconnect is signalled: grabConn takes the
-	// markers, so one landing after that would outlive the re-subscribe.
+	// marker is set before cancelling/signalling the reconnect: grabConn takes
+	// the markers, so one landing after that would outlive the re-subscribe.
 	if closeConsumer != nil {
 		pc.markConnClosedForAck(cnx)
 		if ack := pc.inflightAck.Load(); ack != nil && ack.cnx == cnx {
@@ -1965,16 +2217,39 @@ func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeCons
 		}
 	}
 
-	select {
-	case pc.connectClosedCh <- &connectionClosed{assignedBrokerURL: assignedBrokerURL}:
-	default:
-		// Reconnect has already been requested so we do not block the
-		// connection callback.
+	// If a CommandSubscribe RPC is currently in flight on this connection (for example,
+	// the broker sent CommandTopicMigrated + CommandCloseConsumer instead of a
+	// CommandSubscribe response), cancel its context immediately so grabConn does not
+	// stall until OperationTimeout. Ignore closes from stale connections.
+	if closeConsumer != nil {
+		switch pc.connectCanceler.cancelInFlight(cnx, &brokerClosedDuringConnectError{
+			assignedBroker: newAssignedBrokerTarget(assignedBrokerURL, cnx),
+		}) {
+		case connectCancelMatched, connectCancelOtherConn:
+			return
+		}
 	}
+
+	if cur := pc.loadConn(); cnx != nil && cur != nil && cur != cnx {
+		return
+	}
+
+	enqueueConnectionClosed(pc.connectClosedCh, &connectionClosed{
+		cnx:               cnx,
+		assignedBrokerURL: assignedBrokerURL,
+	}, pc.loadConn)
 }
 
 func (pc *partitionConsumer) SetRedirectedClusterURI(redirectedClusterURI string) {
-	pc.redirectedClusterURI = redirectedClusterURI
+	uri := redirectedClusterURI
+	pc.redirectedClusterURI.Store(&uri)
+}
+
+func (pc *partitionConsumer) getRedirectedClusterURI() string {
+	if uri := pc.redirectedClusterURI.Load(); uri != nil {
+		return *uri
+	}
+	return ""
 }
 
 func (pc *partitionConsumer) pause() {
@@ -1987,30 +2262,111 @@ func (pc *partitionConsumer) resume() {
 	}
 }
 
-// Flow command gives additional permits to send messages to the consumer.
-// A typical consumer implementation will use a queue to accumulate these messages
-// before the application is ready to consume them. After the consumer is ready,
-// the client needs to give permission to the broker to push messages.
-func (pc *partitionConsumer) internalFlow(permits uint32) error {
-	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
-		pc.log.WithField("state", state).Error("Failed to redeliver closing or closed consumer")
-		return errors.New("consumer closing or closed")
-	}
+// enqueueFlowLocked queues a FLOW grant for the current permit window. The
+// grant is sent by flowSender outside permitMu, so a stalled connection enqueue
+// can never block permit accounting or the shared connection reader.
+// Callers must hold permitMu.
+func (pc *partitionConsumer) enqueueFlowLocked(permits uint32) {
 	if permits == 0 {
-		return fmt.Errorf("invalid number of permits requested: %d", permits)
+		return
+	}
+
+	var conn internal.Connection
+	if c := pc.conn.Load(); c != nil {
+		conn = *c
+	}
+	grant := permitGrant{permits: permits, gen: pc.connectGen.Load(), conn: conn}
+
+	pc.flowQueueMu.Lock()
+	pc.flowQueue = append(pc.flowQueue, grant)
+	pc.flowQueueMu.Unlock()
+
+	// Non-blocking: a wake signal that is already pending will drain the queue.
+	select {
+	case pc.flowWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// flowSender drains queued FLOW grants outside permitMu, in FIFO order.
+func (pc *partitionConsumer) flowSender() {
+	for {
+		select {
+		case <-pc.closeCh:
+			return
+		case <-pc.flowWakeCh:
+		}
+		pc.drainFlowQueue()
+	}
+}
+
+// drainFlowQueue sends every queued grant. It is called by flowSender and
+// directly by tests that do not run the sender goroutine.
+func (pc *partitionConsumer) drainFlowQueue() {
+	for {
+		grant, ok := pc.dequeueFlow()
+		if !ok {
+			return
+		}
+
+		pc.flowSendMu.Lock()
+		// grabConn invalidates the permit window under flowSendMu before it
+		// replaces the connection. A grant that is current here therefore
+		// cannot follow the new SUBSCRIBE on a reused pooled connection, and a
+		// superseded grant is dropped.
+		if grant.gen == pc.connectGen.Load() {
+			pc.sendFlow(grant)
+		}
+		pc.flowSendMu.Unlock()
+	}
+}
+
+func (pc *partitionConsumer) dequeueFlow() (permitGrant, bool) {
+	pc.flowQueueMu.Lock()
+	defer pc.flowQueueMu.Unlock()
+	if len(pc.flowQueue) == 0 {
+		return permitGrant{}, false
+	}
+	grant := pc.flowQueue[0]
+	pc.flowQueue[0] = permitGrant{}
+	pc.flowQueue = pc.flowQueue[1:]
+	return grant, true
+}
+
+// sendFlow enqueues a FLOW command for the permit window captured in the grant.
+// It must be called with flowSendMu held; the caller owns the blocking enqueue,
+// never the connection reader.
+func (pc *partitionConsumer) sendFlow(grant permitGrant) {
+	if state := pc.getConsumerState(); state == consumerClosed || state == consumerClosing {
+		// Queued grants routinely drain while Close() is in progress; the
+		// broker no longer needs them.
+		pc.log.WithField("state", state).Debug("Dropping permits for closing or closed consumer")
+		return
+	}
+	if grant.permits == 0 || grant.conn == nil {
+		return
 	}
 
 	cmdFlow := &pb.CommandFlow{
 		ConsumerId:     proto.Uint64(pc.consumerID),
-		MessagePermits: proto.Uint32(permits),
+		MessagePermits: proto.Uint32(grant.permits),
 	}
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(), pb.BaseCommand_FLOW, cmdFlow)
-	if err != nil {
-		pc.log.Error("Connection was closed when request flow cmd")
-		return err
+	// Use the consumer context so a FLOW enqueue stuck behind a full outgoing
+	// queue is released when the consumer closes instead of pinning the flow
+	// sender (and, through flowSendMu, the reconnect waiting on it).
+	if err := pc.client.rpcClient.RequestOnCnxNoWait(pc.flowContext(), grant.conn,
+		pb.BaseCommand_FLOW, cmdFlow); err != nil {
+		pc.log.WithError(err).Error("unable to send permits")
 	}
+}
 
-	return nil
+// flowContext returns the context FLOW sends are issued under. Tests build
+// consumers without one.
+func (pc *partitionConsumer) flowContext() context.Context {
+	if pc.ctx != nil {
+		return pc.ctx
+	}
+	return context.Background()
 }
 
 // dispatcher manages the internal message queue channel
@@ -2025,6 +2381,7 @@ func (pc *partitionConsumer) dispatcher() {
 		var messageCh chan ConsumerMessage
 		var nextMessage ConsumerMessage
 		var nextMessageSize int
+		var sendToDlq bool
 
 		// are there more messages to send?
 		if len(messages) > 0 {
@@ -2058,14 +2415,12 @@ func (pc *partitionConsumer) dispatcher() {
 							msgID:       messages[0].msgID,
 						},
 					}
-					pc.metrics.DlqCounter.Inc()
+					sendToDlq = true
 					messageCh = pc.dlq.Chan()
 				} else {
 					// pass the message to application channel
 					messageCh = pc.messageCh
 				}
-				pc.metrics.PrefetchedMessages.Dec()
-				pc.metrics.PrefetchedBytes.Sub(float64(len(messages[0].payLoad)))
 			} else {
 				pc.log.Debug("skip dispatching messages when seeking")
 			}
@@ -2075,39 +2430,28 @@ func (pc *partitionConsumer) dispatcher() {
 
 		select {
 		case <-pc.closeCh:
+			pc.releasePrefetched(messages)
+			pc.releaseMessages(messages)
 			return
 
-		case _, ok := <-pc.connectedCh:
+		case gen, ok := <-pc.connectedCh:
 			if !ok {
 				return
 			}
 			pc.log.Debug("dispatcher received connection event")
 
+			pc.releasePrefetched(messages)
+			// the local batch is dropped, so release what was reserved for it in MessageReceived
+			pc.releaseMessages(messages)
 			messages = nil
+			pc.initializeAvailablePermits(gen)
 
-			// reset available permits
-			pc.availablePermits.reset()
-
-			var initialPermits uint32
-			if pc.options.autoReceiverQueueSize {
-				initialPermits = uint32(pc.currentQueueSize.Load())
-			} else {
-				initialPermits = uint32(pc.maxQueueSize)
-			}
-
-			pc.log.Debugf("dispatcher requesting initial permits=%d", initialPermits)
-			if pc.paused.Load() {
-				pc.availablePermits.add(int32(initialPermits))
-			} else if err := pc.internalFlow(initialPermits); err != nil && !pc.options.enableZeroQueueConsumer {
-				pc.log.WithError(err).Error("unable to send initial permits to broker")
-			}
-
-		case _, ok := <-pc.dispatcherSeekingControlCh:
+		case seeking, ok := <-pc.dispatcherSeekingControlCh:
 			if !ok {
 				return
 			}
-			pc.log.Debug("received dispatcherSeekingControlCh, set isSeek to true")
-			pc.isSeeking.Store(true)
+			pc.log.Debugf("received dispatcherSeekingControlCh, set isSeeking to %v", seeking)
+			pc.isSeeking.Store(seeking)
 
 		case msgs, ok := <-queueCh:
 			if !ok {
@@ -2118,6 +2462,12 @@ func (pc *partitionConsumer) dispatcher() {
 
 		// if the messageCh is nil or the messageCh is full this will not be selected
 		case messageCh <- nextMessage:
+			// count the message only once it is handed to the DLQ router,
+			// a message dropped before that is redelivered and counted again
+			if sendToDlq {
+				pc.metrics.DlqCounter.Inc()
+			}
+			pc.releasePrefetched(messages[:1])
 			// allow this message to be garbage collected
 			messages[0] = nil
 			messages = messages[1:]
@@ -2148,11 +2498,13 @@ func (pc *partitionConsumer) dispatcher() {
 				} else if nextMessageInQueue == nil {
 					nextMessageInQueue = toTrackingMessageID(m[0].msgID)
 				}
+				pc.releasePrefetched(m)
 				if pc.options.autoReceiverQueueSize {
 					pc.incomingMessages.Sub(int32(len(m)))
 				}
 			}
 
+			pc.releasePrefetched(messages)
 			messages = nil
 
 			clearQueueCb(nextMessageInQueue)
@@ -2226,6 +2578,7 @@ type seekByTimeRequest struct {
 }
 
 func (pc *partitionConsumer) runEventsLoop() {
+	defer close(pc.eventsLoopDone)
 	defer func() {
 		pc.log.Debug("exiting events loop")
 	}()
@@ -2267,9 +2620,14 @@ func (pc *partitionConsumer) runEventsLoop() {
 
 func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	defer close(req.doneCh)
+	// The buffered messages are released after closeCh is closed: receivers blocked in enqueueMessages
+	// hold queueMu until closeCh is closed.
+	defer pc.releaseBufferedMessages()
+	// The events loop returns right after this function, so closeCh must be closed on every path:
+	// requests waiting on closeCh rely on it to learn that the loop has exited.
+	defer close(pc.closeCh)
 	if req.unsubscribed {
 		pc.closeCompressionProviders()
-		close(pc.closeCh)
 		return
 	}
 
@@ -2298,7 +2656,8 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 		ConsumerId: proto.Uint64(pc.consumerID),
 		RequestId:  proto.Uint64(requestID),
 	}
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
+	_, err := pc.client.rpcClient.RequestOnCnx(
+		context.Background(), pc._getConn(), requestID, pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
 	if err != nil {
 		pc.log.WithError(err).Warn("Failed to close consumer")
 	} else {
@@ -2312,7 +2671,53 @@ func (pc *partitionConsumer) internalClose(req *closeRequest) {
 	if pc.nackTracker != nil {
 		pc.nackTracker.Close()
 	}
-	close(pc.closeCh)
+}
+
+// releaseBufferedMessages releases the memory reserved for the messages that are still in queueCh
+// when the consumer closes. They are never handed to the application, so the dispatcher never releases them.
+func (pc *partitionConsumer) releaseBufferedMessages() {
+	// Wait for the receivers that are enqueuing and make later ones release their own batch.
+	pc.queueMu.Lock()
+	defer pc.queueMu.Unlock()
+	pc.queueClosed = true
+	sawClearQueueMarker := false
+	for {
+		select {
+		case msgs := <-pc.queueCh:
+			if msgs == nil {
+				// the marker of an in-progress clearQueueCh drain: put it back below so that drain can finish
+				sawClearQueueMarker = true
+				continue
+			}
+			pc.releasePrefetched(msgs)
+			pc.releaseMessages(msgs)
+		default:
+			if sawClearQueueMarker {
+				pc.queueCh <- nil
+			}
+			return
+		}
+	}
+}
+
+// releasePrefetched removes messages that left the pre-fetch queue from the pre-fetch gauges. It must only
+// be called for messages that went through enqueueMessages, which is where they are added.
+func (pc *partitionConsumer) releasePrefetched(messages []*message) {
+	for _, m := range messages {
+		pc.metrics.PrefetchedMessages.Dec()
+		pc.metrics.PrefetchedBytes.Sub(float64(len(m.payLoad)))
+	}
+}
+
+// releaseMessages releases the memory reserved for messages that were dropped without being dispatched.
+func (pc *partitionConsumer) releaseMessages(messages []*message) {
+	if !pc.options.autoReceiverQueueSize {
+		return
+	}
+	pc.incomingMessages.Sub(int32(len(messages)))
+	for _, m := range messages {
+		pc.client.memLimit.ReleaseMemory(int64(m.size()))
+	}
 }
 
 func (pc *partitionConsumer) closeCompressionProviders() {
@@ -2328,6 +2733,13 @@ func (pc *partitionConsumer) closeCompressionProviders() {
 }
 
 func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClosed) {
+	if connectionClosed != nil && connectionClosed.cnx != nil {
+		if cur := pc.loadConn(); cur != nil && cur != connectionClosed.cnx {
+			pc.log.Debug("Ignoring stale connectionClosed event for superseded connection")
+			return
+		}
+	}
+
 	if pc.isSeeking.CompareAndSwap(true, false) {
 		pc.log.Debug("seek operation triggers reconnection, and reset isSeeking")
 	}
@@ -2342,9 +2754,31 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 	}
 	bo := pc.backoffPolicyFunc()
 
-	var assignedBrokerURL string
+	var assignedBroker assignedBrokerTarget
 	if connectionClosed != nil && connectionClosed.HasURL() {
-		assignedBrokerURL = connectionClosed.assignedBrokerURL
+		assignedBroker = newAssignedBrokerTarget(connectionClosed.assignedBrokerURL, connectionClosed.cnx)
+	}
+
+	if maxRetry == 0 || pc.getConsumerState() != consumerReady {
+		return
+	}
+
+	// Match Java client's ConnectionHandler.connectionClosed behavior:
+	// when the broker did not assign a target broker URL, wait one initial backoff
+	// before the first reconnect attempt instead of immediately reconnecting.
+	if assignedBroker.url == "" {
+		initialDelay := bo.Next()
+		pc.log.WithFields(log.Fields{
+			"assignedBrokerURL":  assignedBroker.url,
+			"delayReconnectTime": initialDelay,
+		}).Info("Reconnecting to broker")
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-pc.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 
 	var giveUpNotified bool
@@ -2360,7 +2794,15 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		}
 	}
 
+	seenRedirects := map[string]struct{}{}
+	if initialRedirect := pc.getRedirectedClusterURI(); initialRedirect != "" {
+		seenRedirects[initialRedirect] = struct{}{}
+	}
+	seenAssigned := map[string]struct{}{}
+
+	var immediateRetry bool
 	opFn := func() (struct{}, error) {
+		immediateRetry = false
 		if maxRetry == 0 {
 			return struct{}{}, nil
 		}
@@ -2371,10 +2813,14 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			return struct{}{}, nil
 		}
 
-		err := pc.grabConn(assignedBrokerURL)
-		if assignedBrokerURL != "" {
+		redirectedBeforeAttempt := pc.getRedirectedClusterURI()
+		if assignedBroker.url != "" {
+			seenAssigned[assignedBroker.url] = struct{}{}
+		}
+		err := pc.grabConn(assignedBroker)
+		if assignedBroker.url != "" {
 			// Attempt connecting to the assigned broker just once
-			assignedBrokerURL = ""
+			assignedBroker = assignedBrokerTarget{}
 		}
 		if err == nil {
 			// Successfully reconnected
@@ -2385,11 +2831,55 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			}
 			return struct{}{}, nil
 		}
-		pc.log.WithError(err).Error("Failed to create consumer at reconnect")
-		if isNonRetriableSubscribeError(err) {
-			pc.log.WithError(err).Warn("Non-retriable error during reconnect, giving up")
-			notifyReconnectGiveUp(err)
+		if pc.ctx.Err() != nil {
+			// Close() cancelled this attempt; don't count it as a failed reconnect or give up.
 			return struct{}{}, nil
+		}
+		redirectedAfterAttempt := pc.getRedirectedClusterURI()
+		redirectedThisAttempt := redirectedAfterAttempt != "" && redirectedAfterAttempt != redirectedBeforeAttempt
+		_, redirectAlreadySeen := seenRedirects[redirectedAfterAttempt]
+		isNewRedirect := redirectedThisAttempt && !redirectAlreadySeen
+		if isNewRedirect {
+			seenRedirects[redirectedAfterAttempt] = struct{}{}
+		}
+		if errors.Is(err, errBrokerClosedDuringConnect) && isNewRedirect {
+			immediateRetry = true
+			pc.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+				Info("Consumer redirected to migrated cluster during reconnect, retrying")
+			return struct{}{}, err
+		}
+		if strings.Contains(err.Error(), errMsgTopicTerminated) {
+			if isNewRedirect {
+				immediateRetry = true
+				pc.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+					Warn("Topic reported terminated on source cluster after redirect was received, retrying on migrated cluster")
+				return struct{}{}, err
+			}
+			if redirectedThisAttempt {
+				pc.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+					Warn("Topic reported terminated on source cluster during repeated redirect, will retry with backoff")
+			} else {
+				pc.log.WithError(err).Error("Failed to create consumer at reconnect")
+				pc.log.WithError(err).Warn("Non-retriable error during reconnect, giving up")
+				notifyReconnectGiveUp(err)
+				return struct{}{}, nil
+			}
+		} else {
+			pc.log.WithError(err).Error("Failed to create consumer at reconnect")
+			if isNonRetriableSubscribeError(err) {
+				pc.log.WithError(err).Warn("Non-retriable error during reconnect, giving up")
+				notifyReconnectGiveUp(err)
+				return struct{}{}, nil
+			}
+		}
+
+		if !redirectedThisAttempt {
+			if nextAssigned := extractAssignedBrokerTarget(err); nextAssigned.url != "" {
+				assignedBroker = nextAssigned
+				if _, seen := seenAssigned[nextAssigned.url]; !seen {
+					immediateRetry = true
+				}
+			}
 		}
 
 		if maxRetry > 0 {
@@ -2405,18 +2895,22 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		return struct{}{}, err
 	}
 	_, _ = internal.Retry(pc.ctx, opFn, func(_ error) time.Duration {
+		if immediateRetry {
+			return 0
+		}
 		delayReconnectTime := bo.Next()
 		pc.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": delayReconnectTime,
 		}).Info("Reconnecting to broker")
 		return delayReconnectTime
 	})
 }
 
-func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
-	if len(brokerServiceURL) == 0 {
-		lookupService, err := pc.client.rpcClient.LookupService(pc.redirectedClusterURI)
+func (pc *partitionConsumer) lookupTopic(target assignedBrokerTarget) (*internal.LookupResult, error) {
+	redirectedURI := pc.getRedirectedClusterURI()
+	if len(target.url) == 0 {
+		lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get lookup service: %w", err)
 		}
@@ -2429,11 +2923,23 @@ func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.Loo
 		pc.log.Debug("Lookup result: ", lr)
 		return lr, err
 	}
-	return pc.client.lookupService.GetBrokerAddress(brokerServiceURL, pc._getConn().IsProxied())
+	lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get lookup service: %w", err)
+	}
+	if target.hasProxy {
+		return lookupService.GetBrokerAddress(target.url, target.isProxied)
+	}
+	cnx := pc.loadConn()
+	if cnx == nil {
+		// Proxy mode cannot be inferred without an existing connection; fall back to fresh lookup.
+		return lookupService.Lookup(pc.topic)
+	}
+	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
-func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
-	lr, err := pc.lookupTopic(assignedBrokerURL)
+func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error {
+	lr, err := pc.lookupTopic(assignedBroker)
 	if err != nil {
 		return err
 	}
@@ -2520,17 +3026,34 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 	if v := pc.conn.Load(); v != nil {
 		prevConn = *v
 	}
+	// Wait for any FLOW enqueue in flight on the previous window, then close it
+	// and swap the connection as one step: a queued grant can neither start
+	// after the swap nor be captured against the new connection by a resize.
+	// This waits on the flow sender, never on the connection reader. The wait
+	// is bounded by one outgoing-queue slot: the SUBSCRIBE below is enqueued on
+	// the same connection queue, so the reconnect cannot fall further behind
+	// than the backpressure it would face anyway, and a dead connection aborts
+	// the blocked enqueue through its close channel.
+	pc.flowSendMu.Lock()
+	pc.permitMu.Lock()
+	gen := pc.invalidateAvailablePermitsLocked()
 	pc._setConn(cnx)
+	pc.permitMu.Unlock()
+	pc.flowSendMu.Unlock()
 
 	// restoreConn rolls back pc.conn to the previous connection (or nil on
 	// the very first call) so a failed subscribe attempt doesn't leave
 	// pc.conn pointing at a stale connection.
 	restoreConn := func() {
+		pc.flowSendMu.Lock()
+		pc.permitMu.Lock()
 		if prevConn != nil {
 			pc._setConn(prevConn)
 		} else {
 			pc.conn.Store(nil)
 		}
+		pc.permitMu.Unlock()
+		pc.flowSendMu.Unlock()
 	}
 
 	// Register handler BEFORE the subscribe RPC so no frames are missed.
@@ -2540,15 +3063,19 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 	// only be delivered after the handler exists, so it is not wiped; a
 	// failed attempt puts the markers back.
 	closedAckConns := pc.takeClosedAckConns()
+	connectCtx, finishConnect := pc.connectCanceler.start(pc.ctx, cnx)
 	err = cnx.AddConsumeHandler(pc.consumerID, pc)
 	if err != nil {
+		finishConnect()
 		pc.restoreClosedAckConns(closedAckConns)
 		restoreConn()
 		pc.log.WithError(err).Error("Failed to add consumer handler")
 		return err
 	}
 
-	res, err := pc.client.rpcClient.RequestOnCnx(cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
+	res, err := pc.client.rpcClient.RequestOnCnx(
+		connectCtx, cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
+	err = mergeConnectCancelError(err, finishConnect())
 	if err != nil {
 		cnx.DeleteConsumeHandler(pc.consumerID)
 		pc.restoreClosedAckConns(closedAckConns)
@@ -2560,7 +3087,7 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 				ConsumerId: proto.Uint64(pc.consumerID),
 				RequestId:  proto.Uint64(requestID),
 			}
-			_, _ = pc.client.rpcClient.RequestOnCnx(cnx, requestID,
+			_, _ = pc.client.rpcClient.RequestOnCnx(context.Background(), cnx, requestID,
 				pb.BaseCommand_CLOSE_CONSUMER, cmdClose)
 		}
 		return err
@@ -2576,9 +3103,14 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 
 	switch msgType {
 	case pb.BaseCommand_SUCCESS:
-		// notify the dispatcher we have connection
+		// notify the dispatcher we have connection, tagged with the generation
+		// of this subscribe attempt. The close case keeps the send from leaking
+		// when the dispatcher has already exited.
 		go func() {
-			pc.connectedCh <- struct{}{}
+			select {
+			case pc.connectedCh <- gen:
+			case <-pc.closeCh:
+			}
 		}()
 		return nil
 	case pb.BaseCommand_ERROR:
@@ -2599,9 +3131,15 @@ func (pc *partitionConsumer) clearQueueAndGetNextMessage() *trackingMessageID {
 	wg.Add(1)
 	var msgID *trackingMessageID
 
-	pc.clearQueueCh <- func(id *trackingMessageID) {
+	select {
+	case pc.clearQueueCh <- func(id *trackingMessageID) {
 		msgID = id
 		wg.Done()
+	}:
+	// Close() cancels the context first. Without it, the events loop would wait
+	// forever for a dispatcher that may never have been started.
+	case <-pc.ctx.Done():
+		return nil
 	}
 
 	wg.Wait()
@@ -2659,6 +3197,92 @@ func getPreviousMessage(mid *trackingMessageID) *trackingMessageID {
 	}
 }
 
+// initializeAvailablePermits starts a fresh broker permit window for the
+// subscribe attempt identified by gen. The receiver queue size is sampled and
+// the initial grant is queued under permitMu, so a concurrent resize is either
+// folded into the sample or applied to the window after it is granted; it can
+// never book debt against the previous window. This mirrors the Java client's
+// initializeReceiverQueuePermits. A notification from a superseded attempt, or
+// a second notification for the same attempt, is ignored.
+func (pc *partitionConsumer) initializeAvailablePermits(gen uint64) {
+	pc.permitMu.Lock()
+	defer pc.permitMu.Unlock()
+
+	if gen != pc.connectGen.Load() || pc.permitsInitialized {
+		pc.log.Debugf("ignoring superseded connection event gen=%d current=%d",
+			gen, pc.connectGen.Load())
+		return
+	}
+
+	pc.availablePermits.reset()
+
+	var initialPermits uint32
+	if pc.options.autoReceiverQueueSize {
+		initialPermits = uint32(pc.currentQueueSize.Load())
+	} else {
+		initialPermits = uint32(pc.maxQueueSize)
+	}
+
+	pc.log.Debugf("dispatcher requesting initial permits=%d", initialPermits)
+	pc.permitsInitialized = true
+	if pc.paused.Load() {
+		pc.availablePermits.addLocked(int32(initialPermits))
+	} else {
+		pc.enqueueFlowLocked(initialPermits)
+	}
+}
+
+// resizeCurrentQueueSize applies a resize and its permit delta under permitMu.
+// It returns false when another resize already changed the queue size.
+func (pc *partitionConsumer) resizeCurrentQueueSize(oldSize, newSize int32) bool {
+	pc.permitMu.Lock()
+	defer pc.permitMu.Unlock()
+
+	if !pc.currentQueueSize.CompareAndSwap(oldSize, newSize) {
+		return false
+	}
+	if pc.permitsInitialized {
+		// A negative balance is intentional debt that consumption repays, as in
+		// the Java client. Resizes before the initial grant are folded into it.
+		pc.availablePermits.addLocked(newSize - oldSize)
+	}
+	return true
+}
+
+// invalidateAvailablePermits closes the current broker permit window before the
+// connection is replaced or lost. Until initializeAvailablePermits grants the
+// new window, permit additions and FLOW commands are suppressed, so messages
+// consumed from the previous window cannot over-grant permits on the new
+// connection. The incrementing generation also supersedes pending connected
+// notifications from the attempt that is going away.
+func (pc *partitionConsumer) invalidateAvailablePermits() {
+	pc.permitMu.Lock()
+	defer pc.permitMu.Unlock()
+	pc.invalidateAvailablePermitsLocked()
+}
+
+// invalidateAvailablePermitsLocked is invalidateAvailablePermits for callers
+// that already hold permitMu. It returns the new generation.
+func (pc *partitionConsumer) invalidateAvailablePermitsLocked() uint64 {
+	gen := pc.connectGen.Inc()
+	pc.permitsInitialized = false
+	if pc.availablePermits != nil {
+		pc.availablePermits.reset()
+	}
+
+	// Grants of the closed window must not be sent on the connection that
+	// replaces it. The sender re-checks the generation before sending, so a
+	// grant it already dequeued is dropped as well.
+	pc.flowQueueMu.Lock()
+	pc.flowQueue = nil
+	pc.flowQueueMu.Unlock()
+	return gen
+}
+
+func (pc *partitionConsumer) isZeroQueueConsumer() bool {
+	return pc.options != nil && pc.options.enableZeroQueueConsumer
+}
+
 func (pc *partitionConsumer) expectMoreIncomingMessages() {
 	if !pc.options.autoReceiverQueueSize {
 		return
@@ -2668,9 +3292,8 @@ func (pc *partitionConsumer) expectMoreIncomingMessages() {
 		maxSize := int32(pc.options.receiverQueueSize)
 		newSize := int32(math.Min(float64(maxSize), float64(oldSize*2)))
 		usagePercent := pc.client.memLimit.CurrentUsagePercent()
-		if usagePercent < receiverQueueExpansionMemThreshold && newSize > oldSize {
-			pc.currentQueueSize.CompareAndSwap(oldSize, newSize)
-			pc.availablePermits.add(newSize - oldSize)
+		if usagePercent < receiverQueueExpansionMemThreshold && newSize > oldSize &&
+			pc.resizeCurrentQueueSize(oldSize, newSize) {
 			pc.log.Debugf("update currentQueueSize from %d -> %d", oldSize, newSize)
 		}
 	}
@@ -2694,9 +3317,7 @@ func (pc *partitionConsumer) shrinkReceiverQueueSize() {
 	oldSize := pc.currentQueueSize.Load()
 	minSize := int32(math.Min(float64(initialReceiverQueueSize), float64(pc.options.receiverQueueSize)))
 	newSize := int32(math.Max(float64(minSize), float64(oldSize/2)))
-	if newSize < oldSize {
-		pc.currentQueueSize.CompareAndSwap(oldSize, newSize)
-		pc.availablePermits.add(newSize - oldSize)
+	if newSize < oldSize && pc.resizeCurrentQueueSize(oldSize, newSize) {
 		pc.log.Debugf("update currentQueueSize from %d -> %d", oldSize, newSize)
 	}
 }
@@ -2767,7 +3388,7 @@ func (pc *partitionConsumer) discardCorruptedMessage(msgID *pb.MessageIdData,
 		"validationError": validationError,
 	}).Error("Discarding corrupted message")
 
-	err := pc.client.rpcClient.RequestOnCnxNoWait(pc._getConn(),
+	err := pc.client.rpcClient.RequestOnCnxNoWait(context.Background(), pc._getConn(),
 		pb.BaseCommand_ACK, &pb.CommandAck{
 			ConsumerId:      proto.Uint64(pc.consumerID),
 			MessageId:       []*pb.MessageIdData{msgID},
@@ -2843,6 +3464,13 @@ func (pc *partitionConsumer) _getConn() internal.Connection {
 	//            Before the first successful subscribe, conn may be nil.
 	//            We leave this cast unchecked and panic() if the invariant is broken.
 	return *pc.conn.Load()
+}
+
+func (pc *partitionConsumer) loadConn() internal.Connection {
+	if v := pc.conn.Load(); v != nil {
+		return *v
+	}
+	return nil
 }
 
 func convertToMessageIDData(msgID *trackingMessageID) *pb.MessageIdData {

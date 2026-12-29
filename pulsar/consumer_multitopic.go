@@ -38,14 +38,22 @@ func reconsumeLaterWithMultipleTopics(
 	customProperties map[string]string,
 	delay time.Duration,
 ) {
+	if consumer := consumerForMessageTopic(consumers, log, msg); consumer != nil {
+		consumer.ReconsumeLaterWithCustomProperties(msg, customProperties, delay)
+	}
+}
+
+// consumerForMessageTopic returns the internal consumer of the topic msg was received from,
+// or nil if there is none.
+func consumerForMessageTopic(consumers map[string]Consumer, log log.Logger, msg Message) Consumer {
 	names, err := validateTopicNames(msg.Topic())
 	if err != nil {
 		log.Errorf("validate msg topic %q failed: %v", msg.Topic(), err)
-		return
+		return nil
 	}
 	if len(names) != 1 {
 		log.Errorf("invalid msg topic %q names: %+v ", msg.Topic(), names)
-		return
+		return nil
 	}
 
 	tn := names[0]
@@ -57,11 +65,10 @@ func reconsumeLaterWithMultipleTopics(
 		// this can happen when the consumer is configured to consume from a specific partition
 		if consumer, ok = consumers[tn.Name]; !ok {
 			log.Warnf("consumer of topic %s not exist unexpectedly", msg.Topic())
-			return
+			return nil
 		}
 	}
-
-	consumer.ReconsumeLaterWithCustomProperties(msg, customProperties, delay)
+	return consumer
 }
 
 type multiTopicConsumer struct {

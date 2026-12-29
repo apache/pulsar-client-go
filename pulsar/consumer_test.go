@@ -2393,9 +2393,9 @@ func TestWithoutDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, msg)
 	assert.Equal(t, msg.ProducerName(), RLQProducerName)
-	consumer.Nack(msg)
 
-	// Create DLQ consumer
+	// Create the DLQ consumer before the nack, so that its subscription exists
+	// when the message is routed to the DLQ.
 	dlqConsumer, err := client.Subscribe(ConsumerOptions{
 		Topic:            dlqTopic,
 		SubscriptionName: subscriptionName,
@@ -2403,13 +2403,14 @@ func TestWithoutDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	defer dlqConsumer.Close()
 
+	consumer.Nack(msg)
+
 	// Validate the name of the DLQ producer
 	msg, err = dlqConsumer.Receive(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, msg)
 	defer dlqConsumer.Nack(msg)
 
-	assert.Nil(t, err)
-	assert.NotNil(t, msg)
-	assert.Nil(t, err)
 	assert.Equal(t, msg.ProducerName(), DLQProducerName)
 }
 
@@ -2480,9 +2481,9 @@ func TestWithDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, msg)
 	assert.Equal(t, msg.ProducerName(), RLQProducerName)
-	consumer.Nack(msg)
 
-	// Create DLQ consumer
+	// Create the DLQ consumer before the nack, so that its subscription exists
+	// when the message is routed to the DLQ.
 	dlqConsumer, err := client.Subscribe(ConsumerOptions{
 		Topic:            dlqTopic,
 		SubscriptionName: subscriptionName,
@@ -2490,12 +2491,14 @@ func TestWithDeadLetterTopicDeadLetterTopicProducerName(t *testing.T) {
 	assert.Nil(t, err)
 	defer dlqConsumer.Close()
 
+	consumer.Nack(msg)
+
 	// Validate the name of the DLQ producer
 	msg, err = dlqConsumer.Receive(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, msg)
 	defer dlqConsumer.Nack(msg)
 
-	assert.Nil(t, err)
-	assert.NotNil(t, msg)
 	regex := regexp.MustCompile(fmt.Sprintf("%s-%s-%s-[a-z]{5}-DLQ", topic, subscriptionName, consumerName))
 	assert.True(t, regex.MatchString(msg.ProducerName()))
 }
@@ -4332,7 +4335,7 @@ func TestRSAEncryptionFailure(t *testing.T) {
 		URL: serviceURL,
 	})
 	assert.Nil(t, err)
-	client.Close()
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-enc-%v", time.Now().Nanosecond())
 
@@ -4872,7 +4875,7 @@ func TestAvailablePermitsLeak(t *testing.T) {
 		URL: serviceURL,
 	})
 	assert.Nil(t, err)
-	client.Close()
+	defer client.Close()
 
 	topic := fmt.Sprintf("my-topic-test-ap-leak-%v", time.Now().Nanosecond())
 
@@ -4952,7 +4955,7 @@ func TestConsumerWithBackoffPolicy(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: serviceURL,
 	})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	defer client.Close()
 
 	topicName := newTopicName()
@@ -4966,29 +4969,35 @@ func TestConsumerWithBackoffPolicy(t *testing.T) {
 			return bo
 		},
 	})
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	defer _consumer.Close()
 
-	partitionConsumerImp := _consumer.(*consumer).partitionConsumers()[0]
-	// 1 s
-	startTime := time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+	requireConsumerReconnectBackoff(t, _consumer.(*consumer).partitionConsumers()[0], bo)
+}
 
-	// 2 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+func requireConsumerReconnectBackoff(t *testing.T, pc *partitionConsumer, bo *testBackoffPolicy) {
+	t.Helper()
 
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second} {
+		// Close only the broker-side consumer before timing the synchronous reconnect.
+		// Otherwise the duplicate consumer ID can force an extra backoff and retry.
+		requestID := pc.client.rpcClient.NewRequestID()
+		_, err := pc.client.rpcClient.RequestOnCnx(t.Context(), pc._getConn(), requestID,
+			pb.BaseCommand_CLOSE_CONSUMER, &pb.CommandCloseConsumer{
+				ConsumerId: proto.Uint64(pc.consumerID),
+				RequestId:  proto.Uint64(requestID),
+			})
+		require.NoError(t, err)
 
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+		start := time.Now()
+		pc.reconnectToBroker(nil)
+		elapsed := time.Since(start)
+
+		require.Equal(t, i+1, bo.retryTime, "expected one backoff per reconnect")
+		require.Equal(t, want, bo.curBackoff)
+		require.GreaterOrEqual(t, elapsed, want)
+		require.LessOrEqual(t, elapsed, want+time.Second)
+	}
 }
 
 func TestAckWithMessageID(t *testing.T) {
@@ -5840,6 +5849,87 @@ func TestConsumerUnsubscribeThenCloseReleasesGoroutines(t *testing.T) {
 		"goroutines grew from %d to %d over %d unsubscribe+close cycles", baseline, runtime.NumGoroutine(), cycles)
 }
 
+// TestFailedSubscribeClosesRouterGoroutines verifies that a Subscribe failing
+// after the DLQ and retry routers were created does not leave their run()
+// goroutines behind. newConsumer creates the routers before it knows the
+// consumer can be created, and a failed consumer is never registered in
+// client.handlers, so nothing else ever closes them. The trigger is the topic
+// lookup of client.TopicPartitions failing inside newInternalConsumer for a
+// single-topic consumer.
+func TestFailedSubscribeClosesRouterGoroutines(t *testing.T) {
+	const topic = "persistent://public/default/router-leak-topic"
+	dlqPolicy := func() *DLQPolicy {
+		return &DLQPolicy{
+			MaxDeliveries:    3,
+			DeadLetterTopic:  topic + "-DLQ",
+			RetryLetterTopic: topic + "-RETRY",
+		}
+	}
+
+	tests := []struct {
+		name    string
+		options ConsumerOptions
+	}{
+		{
+			name: "dlq",
+			options: ConsumerOptions{
+				Topic:            topic,
+				SubscriptionName: "router-leak-sub",
+				DLQ:              dlqPolicy(),
+			},
+		},
+		{
+			// RetryEnable turns the single topic into two topics, so this goes through newMultiTopicConsumer
+			// and starts both the DLQ and the retry router.
+			name: "dlq and retry",
+			options: ConsumerOptions{
+				Topic:            topic,
+				SubscriptionName: "router-leak-sub",
+				DLQ:              dlqPolicy(),
+				RetryEnable:      true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The lookup service fails every topic lookup, so the consumer creation fails right after
+			// newConsumer created the routers and started their run() goroutines.
+			c := &client{
+				lookupService: &failingTopicLookup{},
+				log:           plog.DefaultNopLogger(),
+			}
+
+			// Each failed Subscribe must not leak the router goroutines it started.
+			const attempts = 20
+			baseline := runtime.NumGoroutine()
+			for i := 0; i < attempts; i++ {
+				consumer, err := newConsumer(c, tt.options)
+				require.Error(t, err, "Subscribe must fail when the topic lookup fails")
+				require.Nil(t, consumer)
+			}
+
+			// Poll in this goroutine: assert.Eventually runs its condition in goroutines of its own, which
+			// would be counted by runtime.NumGoroutine.
+			deadline := time.Now().Add(5 * time.Second)
+			for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			assert.LessOrEqual(t, runtime.NumGoroutine(), baseline,
+				"failed Subscribe leaked router goroutines over %d attempts", attempts)
+		})
+	}
+}
+
+// failingTopicLookup fails every GetPartitionedTopicMetadata call.
+type failingTopicLookup struct {
+	internal.LookupService
+}
+
+func (l *failingTopicLookup) GetPartitionedTopicMetadata(_ string) (*internal.PartitionedTopicMetadata, error) {
+	return nil, errors.New("topic lookup failed")
+}
+
 func TestConsumerGetLastMessageIDs(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,
@@ -6366,7 +6456,7 @@ func grabConnRetryingServiceNotReady(t *testing.T, pc *partitionConsumer) {
 	t.Helper()
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		err = pc.grabConn("")
+		err = pc.grabConn(assignedBrokerTarget{})
 		if err == nil || !strings.Contains(err.Error(), "ServiceNotReady") {
 			break
 		}
@@ -6531,6 +6621,111 @@ func TestInternalTopicSubscribeToPartitionsPublishesConsumersBeforeDispatchingMe
 	}
 }
 
+// partitionUpdateFailsRPCClient makes the SUBSCRIBE for a newly added partition fail,
+// simulating a transient lookup/subscribe error while partitions are being added to an
+// existing consumer. It also answers the id and CLOSE_CONSUMER requests that creating and
+// closing partition consumers send.
+type partitionUpdateFailsRPCClient struct {
+	internal.RPCClient
+	lookupResult *internal.LookupResult
+	subscribeErr error
+	requestID    atomic.Uint64
+	consumerID   atomic.Uint64
+}
+
+func (r *partitionUpdateFailsRPCClient) NewRequestID() uint64 { return r.requestID.Add(1) }
+
+func (r *partitionUpdateFailsRPCClient) NewProducerID() uint64 { return r.requestID.Add(1) }
+
+func (r *partitionUpdateFailsRPCClient) NewConsumerID() uint64 { return r.consumerID.Add(1) }
+
+func (r *partitionUpdateFailsRPCClient) RequestOnCnxNoWait(
+	_ context.Context, _ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message,
+) error {
+	return nil
+}
+
+func (r *partitionUpdateFailsRPCClient) RequestOnCnx(
+	_ context.Context, _ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+) (*internal.RPCResult, error) {
+	switch cmdType {
+	case pb.BaseCommand_SUBSCRIBE:
+		return nil, r.subscribeErr
+	case pb.BaseCommand_CLOSE_CONSUMER:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("unexpected command type %v", cmdType)
+	}
+}
+
+func (r *partitionUpdateFailsRPCClient) LookupService(_ string) (internal.LookupService, error) {
+	return &grabConnMockLookup{result: r.lookupResult}, nil
+}
+
+// TestFailedPartitionUpdateDoesNotCloseRunningPartitionConsumers verifies that when
+// internalTopicSubscribeToPartitions fails to create the consumer for a new partition, the
+// cleanup closes only the consumers created in that call and leaves the partition consumers
+// that were already running untouched. Closing the existing consumers would leave the parent
+// consumer holding closed partition consumers in c.consumers and stop delivery from them,
+// because the error path returns before c.consumers is updated and background discovery does
+// not recreate them (the stored partition count has not changed).
+// See https://github.com/apache/pulsar-client-go/issues/1741
+func TestFailedPartitionUpdateDoesNotCloseRunningPartitionConsumers(t *testing.T) {
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+
+	rpcClient := &partitionUpdateFailsRPCClient{
+		lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+		subscribeErr: errors.New("subscribe timed out"),
+	}
+
+	// An already-running partition consumer for partition 0. It is fully set up so that
+	// Close() completes (a running events loop) and closing it is observable through its state.
+	oldPC := &partitionConsumer{
+		client: &client{
+			rpcClient: rpcClient,
+			log:       plog.DefaultNopLogger(),
+		},
+		topic:                "persistent://public/default/test-topic-partition-0",
+		name:                 "test-consumer",
+		consumerID:           100,
+		options:              &partitionConsumerOpts{subscription: "test-sub"},
+		log:                  plog.DefaultNopLogger(),
+		compressionProviders: sync.Map{},
+		metrics:              newTestMetrics(),
+		queueCh:              make(chan []*message, 1),
+		eventsCh:             make(chan interface{}, 10),
+		connectClosedCh:      make(chan *connectionClosed, 1),
+		closeCh:              make(chan struct{}),
+		eventsLoopDone:       make(chan struct{}),
+		ackGroupingTracker:   newNonPersistentAckGroupingTracker(),
+	}
+	oldPC.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, oldPC)
+	oldPC.ctx, oldPC.cancelFunc = context.WithCancel(context.Background())
+	oldPC._setConn(dummyConnection{})
+	oldPC.setConsumerState(consumerReady)
+	go oldPC.runEventsLoop()
+	t.Cleanup(oldPC.Close)
+
+	// The topic grows from 1 to 2 partitions; creating the consumer for partition 1 fails.
+	c := newInternalTopicPartitionTestConsumer(internalTopicPartitionTestConsumerOptions{
+		conn:             dummyConnection{},
+		rpcClient:        rpcClient,
+		partitions:       2,
+		log:              plog.DefaultNopLogger(),
+		consumerOptions:  ConsumerOptions{SubscriptionName: "test-sub", NackPrecisionBit: ptr(defaultNackPrecisionBit)},
+		initialConsumers: []*partitionConsumer{oldPC},
+		dlq:              &dlqRouter{},
+	})
+
+	err = c.internalTopicSubscribeToPartitions()
+	require.Error(t, err, "creating the consumer for the new partition must fail")
+
+	// The failed update must not have closed the already-running partition consumer.
+	require.Equal(t, consumerState(consumerReady), oldPC.getConsumerState(),
+		"a failed partition update must not close the partition consumers that are already running")
+}
+
 type internalTopicPartitionTestConsumerOptions struct {
 	conn             internal.Connection
 	rpcClient        internal.RPCClient
@@ -6651,7 +6846,7 @@ func (r *partitionExpansionRaceRPCClient) NewConsumerID() uint64 {
 }
 
 func (r *partitionExpansionRaceRPCClient) RequestOnCnxNoWait(
-	_ internal.Connection, cmdType pb.BaseCommand_Type, msg proto.Message,
+	_ context.Context, _ internal.Connection, cmdType pb.BaseCommand_Type, msg proto.Message,
 ) error {
 	if cmdType == pb.BaseCommand_FLOW {
 		flow := msg.(*pb.CommandFlow)
@@ -6663,7 +6858,7 @@ func (r *partitionExpansionRaceRPCClient) RequestOnCnxNoWait(
 }
 
 func (r *partitionExpansionRaceRPCClient) RequestOnCnx(
-	_ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
+	_ context.Context, _ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, msg proto.Message,
 ) (*internal.RPCResult, error) {
 	switch cmdType {
 	case pb.BaseCommand_SUBSCRIBE:
@@ -6727,12 +6922,12 @@ func (r *blockingSubscribeRPCClient) NewConsumerID() uint64 {
 }
 
 func (r *blockingSubscribeRPCClient) RequestOnCnxNoWait(
-	_ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message) error {
+	_ context.Context, _ internal.Connection, _ pb.BaseCommand_Type, _ proto.Message) error {
 	return nil
 }
 
 func (r *blockingSubscribeRPCClient) RequestOnCnx(
-	_ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
+	_ context.Context, _ internal.Connection, _ uint64, cmdType pb.BaseCommand_Type, _ proto.Message,
 ) (*internal.RPCResult, error) {
 	switch cmdType {
 	case pb.BaseCommand_SUBSCRIBE:
@@ -7180,7 +7375,7 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	pc := &partitionConsumer{
 		topic:                      "persistent://public/default/test-topic",
 		eventsCh:                   eventsCh,
-		dispatcherSeekingControlCh: make(chan struct{}, 1),
+		dispatcherSeekingControlCh: make(chan bool, 1),
 		log:                        plog.DefaultNopLogger(),
 	}
 	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
@@ -7221,6 +7416,400 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	// Ack paths keep rejecting IDs without a partition index.
 	assert.Error(t, c.AckID(EarliestMessageID()))
 	assert.Error(t, c.AckIDCumulative(LatestMessageID()))
+}
+
+// TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh verifies that Seek does not hang
+// when another goroutine receives from the consumer at the same time. The drain loop in
+// consumer.Seek checks len(c.messageCh) and then receives from it; if the receiver goroutine
+// takes the last buffered message between the two operations, the receive blocks on the
+// emptied channel. Since pauseDispatchMessage has put the dispatcher into seeking mode,
+// nothing sends to messageCh anymore and Seek never returns.
+// See https://github.com/apache/pulsar-client-go/issues/1667.
+func TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh(t *testing.T) {
+	const iterations = 80
+	blocked := 0
+	for i := 0; i < iterations; i++ {
+		eventsCh := make(chan interface{}, 1)
+		pc := &partitionConsumer{
+			topic:                      "persistent://public/default/test-topic",
+			eventsCh:                   eventsCh,
+			dispatcherSeekingControlCh: make(chan bool, 1),
+			log:                        plog.DefaultNopLogger(),
+		}
+		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+
+		c := &consumer{
+			topic:     "persistent://public/default/test-topic",
+			messageCh: make(chan ConsumerMessage, 1000),
+		}
+		c.consumers.Store([]*partitionConsumer{pc})
+
+		// Fill the consumer's message channel so the drain loop has work to do while
+		// the receiver goroutine races it for the buffered messages.
+		for j := 0; j < cap(c.messageCh); j++ {
+			c.messageCh <- ConsumerMessage{}
+		}
+
+		// A goroutine standing in for the application's receive loop
+		// (for m := range consumer.Chan() or a Receive() call).
+		recvDone := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case _, ok := <-c.messageCh:
+					if !ok {
+						return
+					}
+				case <-recvDone:
+					return
+				}
+			}
+		}()
+
+		// A goroutine standing in for the dispatcher's events loop: it takes the
+		// seek request off eventsCh and completes it.
+		go func() {
+			if event, ok := <-eventsCh; ok {
+				if req, isSeek := event.(*seekRequest); isSeek {
+					close(req.doneCh)
+				}
+			}
+		}()
+
+		seekDone := make(chan error, 1)
+		go func() {
+			seekDone <- c.Seek(EarliestMessageID())
+		}()
+
+		select {
+		case <-seekDone:
+			// Seek completed as expected.
+		case <-time.After(500 * time.Millisecond):
+			// Seek is stuck in the drain loop waiting on the emptied messageCh.
+			// Nothing will ever send to messageCh again while the dispatcher is
+			// paused for the seek, so it can never return.
+			blocked++
+		}
+		close(recvDone)
+	}
+	assert.Equal(t, 0, blocked,
+		"Seek was blocked in the drain loop in %d of %d iterations", blocked, iterations)
+}
+
+// TestDrainMessageChClosedChannel verifies that drainMessageCh returns on a closed channel
+// instead of spinning on its always-ready receive.
+func TestDrainMessageChClosedChannel(t *testing.T) {
+	ch := make(chan ConsumerMessage, 10)
+	for i := 0; i < 5; i++ {
+		ch <- ConsumerMessage{}
+	}
+	close(ch)
+
+	done := make(chan struct{})
+	go func() {
+		drainMessageCh(ch)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drainMessageCh did not return on a closed channel")
+	}
+	assert.Equal(t, 0, len(ch))
+}
+
+// TestSeekFailureKeepsMessagesQueuedForApplication verifies that a failed
+// Seek does not discard the messages the dispatcher already placed into the
+// shared messageCh: when Seek returns an error without a reconnection, the
+// application must still receive the messages that were queued before the
+// seek (apache/pulsar-client-go#1712).
+func TestSeekFailureKeepsMessagesQueuedForApplication(t *testing.T) {
+	eventsCh := make(chan interface{}, 1)
+	pc := &partitionConsumer{
+		topic:                      "persistent://public/default/test-topic",
+		eventsCh:                   eventsCh,
+		dispatcherSeekingControlCh: make(chan bool, 2),
+		log:                        plog.DefaultNopLogger(),
+	}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 4),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+
+	// The dispatcher has already delivered two messages into the shared
+	// channel and the application has not called Receive yet.
+	for _, payload := range []string{"m1", "m2"} {
+		c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte(payload)}}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.Seek(EarliestMessageID())
+	}()
+
+	// The SEEK request fails without closing the connection (for example a
+	// RequestOnCnx timeout), so no reconnection happens.
+	select {
+	case event := <-eventsCh:
+		req, ok := event.(*seekRequest)
+		require.True(t, ok, "expected a seek request, got %T", event)
+		req.err = internal.ErrRequestTimeOut
+		close(req.doneCh)
+	case err := <-errCh:
+		t.Fatalf("Seek did not reach the partition consumer: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for the seek request")
+	}
+
+	// Seek reports the failure to the application.
+	require.ErrorIs(t, <-errCh, internal.ErrRequestTimeOut)
+
+	// The failed seek paused the dispatcher and then resumed it, as no reconnection follows.
+	assert.True(t, <-pc.dispatcherSeekingControlCh, "expected the pause signal first")
+	assert.False(t, <-pc.dispatcherSeekingControlCh, "expected the resume signal after the failed seek")
+
+	// The dispatcher keeps delivering into the same channel.
+	c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte("m4")}}
+
+	// The messages that were queued before the failed seek must still be
+	// delivered to the application, in order, before the new message.
+	for _, want := range []string{"m1", "m2", "m4"} {
+		select {
+		case cm := <-c.messageCh:
+			assert.Equal(t, want, string(cm.Payload()),
+				"message lost or reordered after the failed seek")
+		case <-time.After(3 * time.Second):
+			t.Fatalf("message %q was never delivered after the failed seek", want)
+		}
+	}
+}
+
+// TestSeekByTimeFailureKeepsMessagesQueuedForApplication is the SeekByTime
+// counterpart of TestSeekFailureKeepsMessagesQueuedForApplication: a failed
+// SeekByTime must not discard the messages already queued for the application
+// (apache/pulsar-client-go#1712).
+func TestSeekByTimeFailureKeepsMessagesQueuedForApplication(t *testing.T) {
+	eventsCh := make(chan interface{}, 1)
+	pc := &partitionConsumer{
+		topic:                      "persistent://public/default/test-topic",
+		eventsCh:                   eventsCh,
+		dispatcherSeekingControlCh: make(chan bool, 2),
+		log:                        plog.DefaultNopLogger(),
+	}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 4),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+
+	// The dispatcher has already delivered two messages into the shared
+	// channel and the application has not called Receive yet.
+	for _, payload := range []string{"m1", "m2"} {
+		c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte(payload)}}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.SeekByTime(time.Now())
+	}()
+
+	// The SEEK request fails without closing the connection (for example a
+	// RequestOnCnx timeout), so no reconnection happens.
+	select {
+	case event := <-eventsCh:
+		req, ok := event.(*seekByTimeRequest)
+		require.True(t, ok, "expected a seek-by-time request, got %T", event)
+		req.err = internal.ErrRequestTimeOut
+		close(req.doneCh)
+	case err := <-errCh:
+		t.Fatalf("SeekByTime did not reach the partition consumer: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for the seek-by-time request")
+	}
+
+	// SeekByTime reports the failure to the application.
+	require.Error(t, <-errCh)
+
+	// The failed seek paused the dispatcher and then resumed it, as no reconnection follows.
+	assert.True(t, <-pc.dispatcherSeekingControlCh, "expected the pause signal first")
+	assert.False(t, <-pc.dispatcherSeekingControlCh, "expected the resume signal after the failed seek")
+
+	// The dispatcher keeps delivering into the same channel.
+	c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte("m4")}}
+
+	// The messages that were queued before the failed seek must still be
+	// delivered to the application, in order, before the new message.
+	for _, want := range []string{"m1", "m2", "m4"} {
+		select {
+		case cm := <-c.messageCh:
+			assert.Equal(t, want, string(cm.Payload()),
+				"message lost or reordered after the failed seek")
+		case <-time.After(3 * time.Second):
+			t.Fatalf("message %q was never delivered after the failed seek", want)
+		}
+	}
+}
+
+// TestSeekSuccessDiscardsMessagesQueuedForApplication verifies that the messages queued before a
+// successful Seek are still discarded: they belong to the old position.
+func TestSeekSuccessDiscardsMessagesQueuedForApplication(t *testing.T) {
+	eventsCh := make(chan interface{}, 1)
+	pc := &partitionConsumer{
+		topic:                      "persistent://public/default/test-topic",
+		eventsCh:                   eventsCh,
+		dispatcherSeekingControlCh: make(chan bool, 1),
+		log:                        plog.DefaultNopLogger(),
+	}
+	pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 4),
+	}
+	c.consumers.Store([]*partitionConsumer{pc})
+	for _, payload := range []string{"m1", "m2"} {
+		c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte(payload)}}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.Seek(EarliestMessageID())
+	}()
+	select {
+	case event := <-eventsCh:
+		req, ok := event.(*seekRequest)
+		require.True(t, ok, "expected a seek request, got %T", event)
+		close(req.doneCh)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for the seek request")
+	}
+	require.NoError(t, <-errCh)
+
+	assert.Empty(t, c.messageCh, "the messages queued before a successful seek must be discarded")
+}
+
+// TestSeekByTimePartialFailureKeepsMessagesOfFailedPartition verifies that when SeekByTime fails on
+// some partitions only, the messages queued by those partitions are kept, while the messages of the
+// partitions that were sought are discarded.
+func TestSeekByTimePartialFailureKeepsMessagesOfFailedPartition(t *testing.T) {
+	const topic = "persistent://public/default/test-topic"
+	var pcs []*partitionConsumer
+	for i := 0; i < 2; i++ {
+		pc := &partitionConsumer{
+			topic:                      topic,
+			partitionIdx:               int32(i),
+			eventsCh:                   make(chan interface{}, 1),
+			dispatcherSeekingControlCh: make(chan bool, 2),
+			log:                        plog.DefaultNopLogger(),
+		}
+		pc.ackGroupingTracker = newAckGroupingTracker(&AckGroupingOptions{MaxSize: 0}, nil, nil, nil)
+		pcs = append(pcs, pc)
+	}
+
+	c := &consumer{
+		topic:     topic,
+		messageCh: make(chan ConsumerMessage, 4),
+	}
+	c.consumers.Store(pcs)
+	for _, m := range []struct {
+		payload   string
+		partition int32
+	}{{"p0-1", 0}, {"p1-1", 1}, {"p0-2", 0}, {"p1-2", 1}} {
+		c.messageCh <- ConsumerMessage{Message: &message{
+			payLoad: []byte(m.payload),
+			msgID:   newMessageID(1, 1, 0, m.partition, 0),
+		}}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.SeekByTime(time.Now())
+	}()
+	// partition 0 is sought, partition 1 fails
+	for i, pc := range pcs {
+		select {
+		case event := <-pc.eventsCh:
+			req, ok := event.(*seekByTimeRequest)
+			require.True(t, ok, "expected a seek-by-time request, got %T", event)
+			if i == 1 {
+				req.err = internal.ErrRequestTimeOut
+			}
+			close(req.doneCh)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for the seek-by-time request of partition %d", i)
+		}
+	}
+	require.Error(t, <-errCh)
+
+	var got []string
+	for len(c.messageCh) > 0 {
+		got = append(got, string((<-c.messageCh).Payload()))
+	}
+	assert.Equal(t, []string{"p1-1", "p1-2"}, got)
+}
+
+// nackRecordingConsumer is a Consumer stub that only records the messages passed to Nack.
+type nackRecordingConsumer struct {
+	Consumer
+	nacked []string
+}
+
+func (n *nackRecordingConsumer) Nack(msg Message) {
+	n.nacked = append(n.nacked, string(msg.Payload()))
+}
+
+// TestRestoreMessageChNacksMessagesThatNoLongerFit verifies that when the shared channel was refilled
+// by another consumer while the seek was in flight, the messages that do not fit back are negatively
+// acknowledged instead of being dropped or blocking the caller.
+func TestRestoreMessageChNacksMessagesThatNoLongerFit(t *testing.T) {
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 2),
+	}
+	c.messageCh <- ConsumerMessage{Message: &message{payLoad: []byte("pre-existing")}}
+
+	owner := &nackRecordingConsumer{}
+	msgs := make([]ConsumerMessage, 0, 3)
+	for _, payload := range []string{"a", "b", "c"} {
+		msgs = append(msgs, ConsumerMessage{Consumer: owner, Message: &message{payLoad: []byte(payload)}})
+	}
+
+	c.restoreMessageCh(msgs)
+
+	var got []string
+	for len(c.messageCh) > 0 {
+		got = append(got, string((<-c.messageCh).Payload()))
+	}
+	assert.Equal(t, []string{"pre-existing", "a"}, got)
+	assert.Equal(t, []string{"b", "c"}, owner.nacked)
+}
+
+// TestRestoreMessageChAfterCloseDoesNotSend verifies that restoring the messages of a failed seek does not
+// send to the application channel once the consumer is closed: after Close returns the application may close
+// its own MessageChannel, and a send then would panic.
+func TestRestoreMessageChAfterCloseDoesNotSend(t *testing.T) {
+	c := &consumer{
+		topic:     "persistent://public/default/test-topic",
+		messageCh: make(chan ConsumerMessage, 2),
+		closeCh:   make(chan struct{}),
+	}
+	owner := &nackRecordingConsumer{}
+	msgs := []ConsumerMessage{
+		{Consumer: owner, Message: &message{payLoad: []byte("a")}},
+		{Consumer: owner, Message: &message{payLoad: []byte("b")}},
+	}
+
+	// Close has returned, and the application closed the channel it supplied.
+	close(c.closeCh)
+	close(c.messageCh)
+
+	assert.NotPanics(t, func() { c.restoreMessageCh(msgs) })
+	assert.Empty(t, owner.nacked)
 }
 
 func TestConsumerNonPersistentTopicReceiveAfterAck(t *testing.T) {

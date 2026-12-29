@@ -163,7 +163,8 @@ type timedAckGroupingTracker struct {
 	lastCumulativeAck     MessageID
 	cumulativeAckRequired int32
 
-	exitCh chan struct{}
+	exitCh    chan struct{}
+	closeOnce sync.Once
 }
 
 func (t *timedAckGroupingTracker) add(id MessageID) {
@@ -275,14 +276,17 @@ func (t *timedAckGroupingTracker) clearPendingAcks() map[position]*bitset.BitSet
 	return pendingAcks
 }
 
+// close is idempotent: Close() and Unsubscribe() can reach it concurrently.
 func (t *timedAckGroupingTracker) close() {
-	if t.ticker != nil {
-		t.ticker.Stop()
-	}
-	t.flushAndClean()
-	if t.exitCh != nil {
-		close(t.exitCh)
-	}
+	t.closeOnce.Do(func() {
+		if t.ticker != nil {
+			t.ticker.Stop()
+		}
+		t.flushAndClean()
+		if t.exitCh != nil {
+			close(t.exitCh)
+		}
+	})
 }
 
 func toMsgIDDataList(pendingAcks map[position]*bitset.BitSet) []*pb.MessageIdData {

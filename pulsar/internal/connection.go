@@ -69,8 +69,8 @@ type ConnectionListener interface {
 	// ReceivedSendReceipt receive and process the return value of the send command.
 	ReceivedSendReceipt(response *pb.CommandSendReceipt)
 
-	// ConnectionClosed close the TCP connection.
-	ConnectionClosed(closeProducer *pb.CommandCloseProducer)
+	// ConnectionClosed is invoked when the broker closes the producer or connection.
+	ConnectionClosed(cnx Connection, closeProducer *pb.CommandCloseProducer)
 
 	// SetRedirectedClusterURI set the redirected cluster URI for lookups
 	SetRedirectedClusterURI(redirectedClusterURI string)
@@ -78,8 +78,17 @@ type ConnectionListener interface {
 
 // Connection is a interface of client cnx.
 type Connection interface {
-	SendRequest(requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error))
-	SendRequestNoWait(req *pb.BaseCommand) error
+	// SendRequest reports the outcome through callback. It does not apply a
+	// client-side timeout: ctx is only observed before and while enqueueing,
+	// in which case the callback receives context.Cause(ctx). Once enqueued,
+	// cancellation does not remove the pending request. A closed connection
+	// yields ErrConnectionClosed.
+	SendRequest(ctx context.Context, requestID uint64, req *pb.BaseCommand, callback func(*pb.BaseCommand, error))
+	// SendRequestNoWait does not apply a client-side timeout: ctx is only
+	// observed before and while enqueueing, in which case it returns
+	// context.Cause(ctx). Once enqueued, cancellation has no effect.
+	// A closed connection yields ErrConnectionClosed.
+	SendRequestNoWait(ctx context.Context, req *pb.BaseCommand) error
 	CloseRequest(requestID uint64, err error)
 	WriteData(ctx context.Context, data Buffer)
 	RegisterListener(id uint64, listener ConnectionListener) error
@@ -167,6 +176,9 @@ type connection struct {
 
 	incomingRequestsWG sync.WaitGroup
 	incomingRequestsCh chan *request
+	connectCtx         context.Context
+	cancelConnect      context.CancelFunc
+	connectWG          sync.WaitGroup
 	closeCh            chan struct{}
 	readyCh            chan struct{}
 	writeRequestsCh    chan *dataRequest
@@ -202,6 +214,7 @@ type connectionOptions struct {
 }
 
 func newConnection(opts connectionOptions) *connection {
+	connectCtx, cancelConnect := context.WithCancel(context.Background())
 	cnx := &connection{
 		connectionTimeout:    opts.connectionTimeout,
 		keepAliveInterval:    opts.keepAliveInterval,
@@ -215,6 +228,8 @@ func newConnection(opts connectionOptions) *connection {
 		tlsOptions:           opts.tls,
 		auth:                 opts.auth,
 
+		connectCtx:         connectCtx,
+		cancelConnect:      cancelConnect,
 		closeCh:            make(chan struct{}),
 		readyCh:            make(chan struct{}),
 		incomingRequestsCh: make(chan *request, 10),
@@ -252,11 +267,23 @@ func (c *connection) start() {
 		return
 	}
 
+	c.mu.Lock()
+	if c.closed() {
+		c.mu.Unlock()
+		return
+	}
+	c.connectWG.Add(1)
+	c.mu.Unlock()
+
 	// Each connection gets its own goroutine that will
 	go func() {
 		defer c.recoverPanic()
 
-		if c.connect() {
+		connected := func() bool {
+			defer c.connectWG.Done()
+			return c.connect()
+		}()
+		if connected {
 			if c.doHandshake() {
 				c.metrics.ConnectionsOpened.Inc()
 				c.run()
@@ -265,13 +292,18 @@ func (c *connection) start() {
 				c.Close()
 			}
 		} else {
-			c.metrics.ConnectionsEstablishmentErrors.Inc()
+			if !c.closed() {
+				c.metrics.ConnectionsEstablishmentErrors.Inc()
+			}
 			c.Close()
 		}
 	}()
 }
 
 func (c *connection) connect() bool {
+	if c.closed() {
+		return false
+	}
 	c.log.Info("Connecting to broker")
 
 	var (
@@ -280,13 +312,14 @@ func (c *connection) connect() bool {
 		tlsConfig *tls.Config
 	)
 
+	d := &net.Dialer{}
+	if c.connectionTimeout > 0 {
+		d.Timeout = c.connectionTimeout
+	}
+
 	if c.tlsOptions == nil {
 		// Clear text connection
-		if c.connectionTimeout.Nanoseconds() > 0 {
-			cnx, err = net.DialTimeout("tcp", c.physicalAddr.Host, c.connectionTimeout)
-		} else {
-			cnx, err = net.Dial("tcp", c.physicalAddr.Host)
-		}
+		cnx, err = d.DialContext(c.connectCtx, "tcp", c.physicalAddr.Host)
 	} else {
 		// TLS connection
 		tlsConfig, err = c.getTLSConfig()
@@ -295,19 +328,26 @@ func (c *connection) connect() bool {
 			return false
 		}
 
-		// time.Duration is initialized to 0 by default, net.Dialer's default timeout is no timeout
-		// therefore if c.connectionTimeout is 0, it means no timeout
-		d := &net.Dialer{Timeout: c.connectionTimeout}
-		cnx, err = tls.DialWithDialer(d, "tcp", c.physicalAddr.Host, tlsConfig)
+		tlsDialer := &tls.Dialer{
+			NetDialer: d,
+			Config:    tlsConfig,
+		}
+		cnx, err = tlsDialer.DialContext(c.connectCtx, "tcp", c.physicalAddr.Host)
 	}
 
 	if err != nil {
-		c.log.WithError(err).Warn("Failed to connect to broker.")
-		c.Close()
+		if !c.closed() {
+			c.log.WithError(err).Warn("Failed to connect to broker.")
+		}
 		return false
 	}
 
 	c.mu.Lock()
+	if c.closed() {
+		c.mu.Unlock()
+		_ = cnx.Close()
+		return false
+	}
 	c.cnx = cnx
 	c.log = c.log.SubLogger(log.Fields{"local_addr": c.cnx.LocalAddr()})
 	c.log.Info("TCP connection established")
@@ -317,6 +357,9 @@ func (c *connection) connect() bool {
 }
 
 func (c *connection) doHandshake() bool {
+	if c.closed() {
+		return false
+	}
 	// Send 'Connect' command to initiate handshake
 	authData, err := c.auth.GetData()
 	if err != nil {
@@ -366,6 +409,9 @@ func (c *connection) doHandshake() bool {
 	c.log.Info("Connection is ready")
 	c.setLastDataReceived(time.Now())
 	c.setStateReady()
+	if c.closed() {
+		return false
+	}
 	close(c.readyCh) // broadcast the readiness of the connection.
 	return true
 }
@@ -690,8 +736,17 @@ func (c *connection) registerIncomingRequest() bool {
 	return true
 }
 
-func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
+// SendRequest enqueues a request and reports the outcome through callback.
+// It does not apply a client-side timeout: ctx is only observed before and
+// while enqueueing, in which case the callback receives context.Cause(ctx).
+// Once enqueued, cancellation does not remove the pending request. A closed
+// connection yields ErrConnectionClosed.
+func (c *connection) SendRequest(ctx context.Context, requestID uint64, req *pb.BaseCommand,
 	callback func(command *pb.BaseCommand, err error)) {
+	if err := context.Cause(ctx); err != nil {
+		callback(nil, err)
+		return
+	}
 	if !c.registerIncomingRequest() {
 		callback(req, ErrConnectionClosed)
 		return
@@ -701,7 +756,8 @@ func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
 	select {
 	case <-c.closeCh:
 		callback(req, ErrConnectionClosed)
-
+	case <-ctx.Done():
+		callback(nil, context.Cause(ctx))
 	case c.incomingRequestsCh <- &request{
 		id:       &requestID,
 		cmd:      req,
@@ -710,7 +766,14 @@ func (c *connection) SendRequest(requestID uint64, req *pb.BaseCommand,
 	}
 }
 
-func (c *connection) SendRequestNoWait(req *pb.BaseCommand) error {
+// SendRequestNoWait enqueues a request without waiting for a response.
+// It does not apply a client-side timeout: ctx is only observed before and
+// while enqueueing, in which case it returns context.Cause(ctx). Once enqueued,
+// cancellation has no effect. A closed connection yields ErrConnectionClosed.
+func (c *connection) SendRequestNoWait(ctx context.Context, req *pb.BaseCommand) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if !c.registerIncomingRequest() {
 		return ErrConnectionClosed
 	}
@@ -719,7 +782,8 @@ func (c *connection) SendRequestNoWait(req *pb.BaseCommand) error {
 	select {
 	case <-c.closeCh:
 		return ErrConnectionClosed
-
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	case c.incomingRequestsCh <- &request{
 		id:       nil,
 		cmd:      req,
@@ -1032,7 +1096,7 @@ func (c *connection) handleCloseProducer(closeProducer *pb.CommandCloseProducer)
 	producer, ok := c.deletePendingProducers(producerID)
 	// did we find a producer?
 	if ok {
-		producer.ConnectionClosed(closeProducer)
+		producer.ConnectionClosed(c, closeProducer)
 	} else {
 		c.log.WithField("producerID", producerID).Warn("Producer with ID not found while closing producer")
 	}
@@ -1142,16 +1206,19 @@ func (c *connection) WaitForClose() <-chan struct{} {
 func (c *connection) Close() {
 	c.closeOnce.Do(func() {
 		listeners, consumerHandlers, cnx := c.closeAndEmptyObservers()
+		c.cancelConnect()
 
 		if cnx != nil {
 			_ = cnx.Close()
 		}
 
+		c.connectWG.Wait()
+
 		close(c.closeCh)
 
 		// notify producers connection closed
 		for _, listener := range listeners {
-			listener.ConnectionClosed(nil)
+			listener.ConnectionClosed(c, nil)
 		}
 
 		// notify consumers connection closed

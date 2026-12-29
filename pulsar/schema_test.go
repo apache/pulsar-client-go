@@ -335,6 +335,28 @@ func TestProtoNativeSchema(t *testing.T) {
 	defer consumer.Close()
 }
 
+func TestAvroMapRoundTrip(t *testing.T) {
+	schema, err := NewAvroSchemaWithValidation(`{"type":"map","values":"string"}`, nil)
+	require.NoError(t, err)
+	original := map[string]string{"key": "value"}
+	data, err := schema.Encode(original)
+	require.NoError(t, err)
+	var result map[string]string
+	require.NoError(t, schema.Decode(data, &result))
+	assert.Equal(t, original, result)
+}
+
+func TestAvroMapEntryLimit(t *testing.T) {
+	schema, err := NewAvroSchemaWithValidation(`{"type":"map","values":"string"}`, nil)
+	require.NoError(t, err)
+	data, err := schema.Encode(map[string]string{"one": "a", "two": "b"})
+	require.NoError(t, err)
+	var result map[string]string
+	require.Error(t, newAvroDecoder(1).Unmarshal(schema.Codec, data, &result))
+	require.NoError(t, newAvroDecoder(2).Unmarshal(schema.Codec, data, &result))
+	assert.Len(t, result, 2)
+}
+
 func TestAvroSchema(t *testing.T) {
 	client := createClient()
 	defer client.Close()
@@ -849,6 +871,58 @@ func TestBatchSplitsUntypedAndTypedSchemaWithoutProducerSchema(t *testing.T) {
 					assert.NotEmpty(t, msg.SchemaVersion(), "INT32 message must carry its schema version")
 				}
 				consumer.Ack(msg)
+			}
+		})
+	}
+}
+
+func TestMessageCarriesSchemaVersionWithAndWithoutBatching(t *testing.T) {
+	client := createClient()
+	defer client.Close()
+
+	type exampleWithNote struct {
+		ID   int
+		Name string
+		Note string
+	}
+	exampleWithNoteSchemaDef := "{\"type\":\"record\",\"name\":\"Example\",\"namespace\":\"test\"," +
+		"\"fields\":[{\"name\":\"ID\",\"type\":\"int\"},{\"name\":\"Name\",\"type\":\"string\"}," +
+		"{\"name\":\"Note\",\"type\":\"string\",\"default\":\"\"}]}"
+
+	for _, disableBatching := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableBatching=%v", disableBatching), func(t *testing.T) {
+			topic := fmt.Sprintf("issue-1622-schema-version-%d", time.Now().UnixNano())
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			// The broker registers the two schemas as versions 0 and 1 of the topic's schema.
+			sends := []struct {
+				schema Schema
+				value  interface{}
+			}{
+				{NewAvroSchema(exampleSchemaDef, nil), testAvro{ID: 1, Name: "first"}},
+				{NewAvroSchema(exampleWithNoteSchemaDef, nil), exampleWithNote{ID: 2, Name: "second", Note: "n"}},
+			}
+			for _, send := range sends {
+				producer, err := client.CreateProducer(ProducerOptions{
+					Topic:           topic,
+					Schema:          send.schema,
+					DisableBatching: disableBatching,
+				})
+				require.NoError(t, err)
+				_, err = producer.Send(ctx, &ProducerMessage{Value: send.value})
+				require.NoError(t, err)
+				producer.Close()
+			}
+
+			reader, err := client.CreateReader(ReaderOptions{Topic: topic, StartMessageID: EarliestMessageID()})
+			require.NoError(t, err)
+			defer reader.Close()
+
+			for _, expectedVersion := range [][]byte{{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 1}} {
+				msg, err := reader.Next(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, expectedVersion, msg.SchemaVersion())
 			}
 		})
 	}

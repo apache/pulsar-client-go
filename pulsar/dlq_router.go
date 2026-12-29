@@ -34,7 +34,8 @@ type dlqRouter struct {
 	producer          Producer
 	policy            *DLQPolicy
 	messageCh         chan ConsumerMessage
-	closeCh           chan interface{}
+	ctx               context.Context
+	cancel            context.CancelFunc
 	topicName         string
 	subscriptionName  string
 	consumerName      string
@@ -59,6 +60,7 @@ func newDlqRouter(client Client, policy *DLQPolicy, topicName, subscriptionName,
 		backOffPolicyFunc: boFunc,
 		log:               logger,
 	}
+	r.ctx, r.cancel = context.WithCancel(context.Background())
 
 	if policy != nil {
 		if policy.MaxDeliveries <= 0 {
@@ -70,7 +72,6 @@ func newDlqRouter(client Client, policy *DLQPolicy, topicName, subscriptionName,
 		}
 
 		r.messageCh = make(chan ConsumerMessage)
-		r.closeCh = make(chan interface{}, 1)
 		r.log = logger.SubLogger(log.Fields{"dlq-topic": policy.DeadLetterTopic})
 		go r.run()
 	}
@@ -109,6 +110,11 @@ func (r *dlqRouter) run() {
 		case cm := <-r.messageCh:
 			r.log.WithField("msgID", cm.ID()).Debug("Got message for DLQ")
 			producer := r.getProducer(cm.Consumer.(*consumer).options.Schema)
+			if producer == nil {
+				// The router was closed while the producer was being created
+				r.log.Debug("Closed DLQ router before the producer was created")
+				return
+			}
 			msg := cm.Message.(*message)
 			msgID := msg.ID()
 			producer.SendAsync(context.Background(), &ProducerMessage{
@@ -131,7 +137,7 @@ func (r *dlqRouter) run() {
 				}
 			})
 
-		case <-r.closeCh:
+		case <-r.ctx.Done():
 			if r.producer != nil {
 				r.producer.Close()
 			}
@@ -142,10 +148,10 @@ func (r *dlqRouter) run() {
 }
 
 func (r *dlqRouter) close() {
-	// Attempt to write on the close channel, without blocking
-	select {
-	case r.closeCh <- nil:
-	default:
+	// Cancel the context to stop the router, including a producer creation that is being retried.
+	// cancel is nil when the router was not created by the constructor (the router is not running).
+	if r.cancel != nil {
+		r.cancel()
 	}
 }
 
@@ -158,6 +164,11 @@ func (r *dlqRouter) getProducer(schema Schema) Producer {
 	// Retry to create producer indefinitely
 	bo := r.backOffPolicyFunc()
 	opFn := func() (Producer, error) {
+		// Retry calls opFn once before it looks at the context, so a router that was closed
+		// before getting here must not start another producer creation.
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
 		opt := r.policy.ProducerOptions
 		opt.Topic = r.policy.DeadLetterTopic
 		opt.Schema = schema
@@ -176,14 +187,16 @@ func (r *dlqRouter) getProducer(schema Schema) Producer {
 		return r.client.CreateProducer(opt)
 	}
 
-	res, err := internal.Retry(context.Background(), opFn, func(err error) time.Duration {
+	res, err := internal.Retry(r.ctx, opFn, func(err error) time.Duration {
 		r.log.WithError(err).Error("Failed to create DLQ producer")
 		return bo.Next()
 	})
 
-	if err == nil {
-		r.producer = res
+	if err != nil {
+		// Only fails when the router is closed
+		return nil
 	}
+	r.producer = res
 
 	return res
 }

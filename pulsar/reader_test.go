@@ -938,40 +938,21 @@ func TestReaderWithBackoffPolicy(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: serviceURL,
 	})
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	defer client.Close()
 
 	bo := newTestBackoffPolicy(1*time.Second, 4*time.Second)
 	_reader, err := client.CreateReader(ReaderOptions{
-		Topic:          "my-topic",
+		Topic:          newTopicName(),
 		StartMessageID: LatestMessageID(),
 		BackoffPolicyFunc: func() backoff.Policy {
 			return bo
 		},
 	})
-	assert.NotNil(t, _reader)
-	assert.Nil(t, err)
+	require.NoError(t, err)
+	defer _reader.Close()
 
-	partitionConsumerImp := _reader.(*reader).c.partitionConsumers()[0]
-	// 1 s
-	startTime := time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
-
-	// 2 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
-
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
-
-	// 4 s
-	startTime = time.Now()
-	partitionConsumerImp.reconnectToBroker(nil)
-	assert.True(t, bo.IsExpectedIntervalFrom(startTime))
+	requireConsumerReconnectBackoff(t, _reader.(*reader).c.partitionConsumers()[0], bo)
 }
 
 func TestReaderGetLastMessageID(t *testing.T) {
@@ -1081,11 +1062,22 @@ func TestReaderHasNextRetryFailed(t *testing.T) {
 	c := make(chan interface{})
 	defer close(c)
 
-	// Close the consumer events loop and assign a mock eventsCh
+	// Replace the partition consumer by one whose eventsCh is the mock below and whose closeCh stays
+	// open, so that the mock plays a live events loop. The real consumer is closed first; its
+	// goroutines are never written to.
 	pc := r.(*reader).c.partitionConsumers()[0]
 	pc.Close()
-	pc.state.Store(consumerReady)
-	pc.eventsCh = c
+	mock := &partitionConsumer{
+		eventsCh:          c,
+		closeCh:           make(chan struct{}),
+		options:           pc.options,
+		metrics:           pc.metrics,
+		log:               pc.log,
+		client:            pc.client,
+		backoffPolicyFunc: pc.backoffPolicyFunc,
+	}
+	mock.setConsumerState(consumerReady)
+	r.(*reader).c.consumers.Store([]*partitionConsumer{mock})
 
 	go func() {
 		for e := range c {
