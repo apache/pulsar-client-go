@@ -60,6 +60,9 @@ type regexConsumer struct {
 
 	ticker *time.Ticker
 
+	// monitorWG lets Close wait for the monitor goroutine
+	monitorWG sync.WaitGroup
+
 	log log.Logger
 
 	consumerName string
@@ -113,7 +116,11 @@ func newRegexConsumer(c *client, opts ConsumerOptions, tn *internal.TopicName, p
 	}
 	rc.ticker = time.NewTicker(duration)
 
-	go rc.monitor()
+	rc.monitorWG.Add(1)
+	go func() {
+		defer rc.monitorWG.Done()
+		rc.monitor()
+	}()
 
 	return rc, nil
 }
@@ -331,6 +338,10 @@ func (c *regexConsumer) Close() {
 	c.closeOnce.Do(func() {
 		c.ticker.Stop()
 		close(c.closeCh)
+		// A topic discovery that is in flight can still create consumers, and they send to the message
+		// channel of the application. Wait for it, so that the consumers it registers are closed below.
+		// Do not hold consumersLock while waiting, because the discovery takes it.
+		c.monitorWG.Wait()
 
 		var wg sync.WaitGroup
 		c.consumersLock.Lock()
@@ -425,6 +436,10 @@ func (c *regexConsumer) discover() {
 	topics, err := c.topics()
 	if err != nil {
 		c.log.WithError(err).Errorf("Failed to discover topics")
+		return
+	}
+	if c.closed() {
+		// Close is waiting for this discovery and would close the new consumers right away
 		return
 	}
 	known := c.knownTopics()
