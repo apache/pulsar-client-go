@@ -96,6 +96,40 @@ func TestBatchBuilderFlushSetsHighestSequenceID(t *testing.T) {
 	require.Equal(t, uint64(7), meta.GetHighestSequenceId())
 }
 
+// The batch metadata takes the partition key of its first message together with its
+// partition_key_b64_encoded flag, so a binary key is not read as plain text.
+func TestBatchBuilderKeepsBase64EncodedPartitionKey(t *testing.T) {
+	b := newTestBatchBuilder(t, false)
+	defer b.Close()
+
+	gen := uint64(0)
+	b.Add(&pb.SingleMessageMetadata{
+		PayloadSize:            proto.Int32(4),
+		PartitionKey:           proto.String("AQID"),
+		PartitionKeyB64Encoded: proto.Bool(true),
+	}, &gen, []byte("test"), nil, nil, time.Now(), nil, false, false, 0, 0)
+
+	flushed := b.Flush()
+	require.NotNil(t, flushed)
+	require.NoError(t, flushed.Error)
+	_, meta := parseSendFrame(t, flushed.BatchData.ReadableSlice())
+	require.Equal(t, "AQID", meta.GetPartitionKey())
+	require.True(t, meta.GetPartitionKeyB64Encoded())
+
+	// The next batch starts with a plain key, so the flag must not carry over.
+	b.Add(&pb.SingleMessageMetadata{
+		PayloadSize:  proto.Int32(4),
+		PartitionKey: proto.String("plain"),
+	}, &gen, []byte("test"), nil, nil, time.Now(), nil, false, false, 0, 0)
+
+	flushed = b.Flush()
+	require.NotNil(t, flushed)
+	require.NoError(t, flushed.Error)
+	_, meta = parseSendFrame(t, flushed.BatchData.ReadableSlice())
+	require.Equal(t, "plain", meta.GetPartitionKey())
+	require.False(t, meta.GetPartitionKeyB64Encoded())
+}
+
 // Key-based sub-batches can interleave sequence ids (a: 1,3; b: 2,4), so advertising a
 // sub-batch's last id as highest_sequence_id could make the broker drop a later-sent
 // sub-batch with lower ids as a duplicate. They must not set highest_sequence_id.
