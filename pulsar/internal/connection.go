@@ -430,10 +430,12 @@ func (c *connection) IsProxied() bool {
 	return c.logicalAddr.Host != c.physicalAddr.Host
 }
 
-func (c *connection) waitUntilReady() error {
+func (c *connection) waitUntilReady(ctx context.Context) error {
 	select {
 	case <-c.readyCh:
-		return nil
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-c.closeCh:
 		// Connection has been closed while waiting for the readiness.
 		return errors.New("connection error")
