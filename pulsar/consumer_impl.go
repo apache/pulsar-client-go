@@ -148,6 +148,10 @@ func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr er
 	messageCh := options.MessageChannel
 	if options.MessageChannel == nil {
 		messageCh = make(chan ConsumerMessage, 10)
+	} else if options.EnableZeroQueueConsumer {
+		client.log.WithField("subscription", options.SubscriptionName).
+			Warn("With EnableZeroQueueConsumer, reading MessageChannel does not request messages. " +
+				"Use Consumer.Receive instead.")
 	}
 
 	if options.RetryEnable {

@@ -32,6 +32,8 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -1041,10 +1043,55 @@ func TestZeroQueueConsumer_SeekByTime(t *testing.T) {
 	}
 }
 
-// newZeroQueueConsumerForTest builds a zeroQueueConsumer wired to the
-// in-process spy fixtures from consumer_partition_test.go. The spy
-// connection never delivers messages, so Receive parks in its wait.
-func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
+func TestZeroQueueConsumerMessageChannelWarning(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		zeroQueue   bool
+		channel     chan ConsumerMessage
+		wantWarning bool
+	}{
+		{"both options", true, make(chan ConsumerMessage, 10), true},
+		{"zero queue only", true, nil, false},
+		{"message channel only", false, make(chan ConsumerMessage, 10), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newZeroQueueTestClient(t)
+			logger, hook := test.NewNullLogger()
+			logger.SetLevel(logrus.WarnLevel)
+			c.log = plog.NewLoggerWithLogrus(logger)
+
+			consumer, err := c.Subscribe(ConsumerOptions{
+				Topic:                   "topic-1",
+				SubscriptionName:        "sub",
+				EnableZeroQueueConsumer: tt.zeroQueue,
+				MessageChannel:          tt.channel,
+			})
+			require.NoError(t, err)
+			defer consumer.Close()
+
+			entries := hook.AllEntries()
+			if !tt.wantWarning {
+				assert.Empty(t, entries)
+				return
+			}
+			require.Len(t, entries, 1, "Subscribe should warn that reading MessageChannel alone cannot request messages")
+			assert.Equal(t, logrus.WarnLevel, entries[0].Level)
+			assert.Contains(t, entries[0].Message, "MessageChannel")
+			assert.Contains(t, entries[0].Message, "Receive")
+
+			// Applications that supply a channel and call Receive must still work.
+			msg := &message{conn: c.rpcClient.(*grabConnSpyRPCClient).cnx}
+			tt.channel <- ConsumerMessage{Consumer: consumer, Message: msg}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			got, err := consumer.Receive(ctx)
+			require.NoError(t, err)
+			assert.Same(t, msg, got)
+		})
+	}
+}
+
+func newZeroQueueTestClient(t *testing.T) *client {
 	t.Helper()
 	brokerURL, err := url.Parse("pulsar://localhost:6650")
 	require.NoError(t, err)
@@ -1056,13 +1103,22 @@ func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
 			PhysicalAddr: brokerURL,
 		},
 	}
-	c := &client{
-		cnxPool:   &grabConnMockPool{cnx: cnx},
-		rpcClient: rpc,
-		handlers:  internal.NewClientHandlers(),
-		log:       plog.DefaultNopLogger(),
-		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+	return &client{
+		cnxPool:       &grabConnMockPool{cnx: cnx},
+		rpcClient:     rpc,
+		lookupService: &partitionMetadataLookup{},
+		handlers:      internal.NewClientHandlers(),
+		log:           plog.DefaultNopLogger(),
+		metrics:       internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
 	}
+}
+
+// newZeroQueueConsumerForTest builds a zeroQueueConsumer wired to the
+// in-process spy fixtures from consumer_partition_test.go. The spy
+// connection never delivers messages, so Receive parks in its wait.
+func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
+	t.Helper()
+	c := newZeroQueueTestClient(t)
 	topic := "persistent://public/default/zero-queue-block-test"
 	zc, err := newZeroConsumer(c, ConsumerOptions{
 		Name:                    "c",
