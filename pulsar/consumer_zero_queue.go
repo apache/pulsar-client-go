@@ -78,12 +78,7 @@ func newZeroConsumer(client *client, options ConsumerOptions, topic string,
 		return nil, err
 	}
 	opts := newPartitionConsumerOpts(zc.topic, zc.consumerName, tn.Partition, zc.options)
-	opts.zeroQueueReconnectedPolicy = func(pc *partitionConsumer) {
-		if zc.waitingOnReceive.Load() {
-			pc.log.Info("zeroQueueConsumer reconnect, reset availablePermits")
-			pc.availablePermits.inc()
-		}
-	}
+	opts.zeroQueueReceivePending = zc.waitingOnReceive.Load
 	pc, err := newPartitionConsumer(zc, zc.client, opts, zc.messageCh, zc.dlq, zc.metrics, true)
 	if err != nil {
 		return nil, err
@@ -132,8 +127,12 @@ func (z *zeroQueueConsumer) Receive(ctx context.Context) (Message, error) {
 	}
 	z.receiveMu.Lock()
 	defer z.receiveMu.Unlock()
+	// Mark the Receive as waiting and add its permit in one step. Before the permit window
+	// is initialized the permit is dropped here and granted by initializeAvailablePermits.
+	z.pc.permitMu.Lock()
 	z.waitingOnReceive.Store(true)
-	z.pc.availablePermits.inc()
+	z.pc.availablePermits.addLocked(1)
+	z.pc.permitMu.Unlock()
 	for {
 		select {
 		case <-z.closeCh:

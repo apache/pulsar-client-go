@@ -175,11 +175,12 @@ type partitionConsumerOpts struct {
 	expireTimeOfIncompleteChunk time.Duration
 	autoAckIncompleteChunk      bool
 	// in failover mode, this callback will be called when consumer change
-	consumerEventListener      ConsumerEventListener
-	enableBatchIndexAck        bool
-	ackGroupingOptions         *AckGroupingOptions
-	enableZeroQueueConsumer    bool
-	zeroQueueReconnectedPolicy func(*partitionConsumer)
+	consumerEventListener   ConsumerEventListener
+	enableBatchIndexAck     bool
+	ackGroupingOptions      *AckGroupingOptions
+	enableZeroQueueConsumer bool
+	// zeroQueueReceivePending reports whether a Receive is waiting on a zero queue consumer.
+	zeroQueueReceivePending func() bool
 }
 
 type ConsumerEventListener interface {
@@ -395,7 +396,7 @@ func (p *availablePermits) add(delta int32) {
 // addLocked records consumed slots and queues a FLOW grant if the balance
 // crossed the threshold. Callers must hold permitMu.
 func (p *availablePermits) addLocked(delta int32) {
-	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+	if !p.pc.permitsInitialized {
 		return
 	}
 	p.permits.Add(delta)
@@ -416,7 +417,7 @@ func (p *availablePermits) flowIfNeedLocked() {
 	if p.pc.paused.Load() {
 		return
 	}
-	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+	if !p.pc.permitsInitialized {
 		return
 	}
 
@@ -455,7 +456,7 @@ func (p *availablePermits) flushLocked() {
 	if p.pc.paused.Load() {
 		return
 	}
-	if !p.pc.permitsInitialized && !p.pc.isZeroQueueConsumer() {
+	if !p.pc.permitsInitialized {
 		return
 	}
 
@@ -2194,7 +2195,13 @@ func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeCons
 	// The broker permit window belongs to the connection that is going away.
 	// Suppress permit additions and FLOW until the next connection grants a
 	// fresh window (see initializeAvailablePermits).
-	pc.invalidateAvailablePermits()
+	// A late notice for a connection the consumer has already left must not
+	// close the current window, because no reconnect follows it.
+	pc.permitMu.Lock()
+	if cur := pc.loadConn(); cnx == nil || cur == nil || cur == cnx {
+		pc.invalidateAvailablePermitsLocked()
+	}
+	pc.permitMu.Unlock()
 
 	// Trigger reconnection in the consumer goroutine
 	pc.log.Debug("connection closed and send to connectClosedCh")
@@ -2826,9 +2833,6 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			// Successfully reconnected
 			pc.log.Info("Reconnected consumer to broker")
 			bo.Reset()
-			if pc.options.enableZeroQueueConsumer && pc.options.zeroQueueReconnectedPolicy != nil {
-				pc.options.zeroQueueReconnectedPolicy(pc)
-			}
 			return struct{}{}, nil
 		}
 		if pc.ctx.Err() != nil {
@@ -3221,6 +3225,13 @@ func (pc *partitionConsumer) initializeAvailablePermits(gen uint64) {
 		initialPermits = uint32(pc.currentQueueSize.Load())
 	} else {
 		initialPermits = uint32(pc.maxQueueSize)
+	}
+	// A zero queue consumer has no initial window: the new subscription gets a permit only
+	// for a waiting Receive. It is granted here so that the reset above cannot drop it.
+	if pc.isZeroQueueConsumer() && pc.options.zeroQueueReceivePending != nil &&
+		pc.options.zeroQueueReceivePending() {
+		pc.log.Debug("requesting a permit for the pending receive")
+		initialPermits = 1
 	}
 
 	pc.log.Debugf("dispatcher requesting initial permits=%d", initialPermits)
