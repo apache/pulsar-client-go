@@ -153,6 +153,7 @@ type partitionConsumerOpts struct {
 	priorityLevel               int
 	receiverQueueSize           int
 	autoReceiverQueueSize       bool
+	sharedMessageChannel        bool
 	nackRedeliveryDelay         time.Duration
 	nackBackoffPolicy           NackBackoffPolicy
 	nackPrecisionBit            *int64
@@ -1513,7 +1514,7 @@ func (pc *partitionConsumer) clearZeroQueueMessageCh() {
 	if !pc.isZeroQueueConsumer() {
 		return
 	}
-	drainMessageCh(pc.messageCh)
+	drainMessagesForSeek(pc.messageCh, pc.parentConsumer)
 }
 
 func (pc *partitionConsumer) internalAck(req *ackRequest) {
@@ -2375,6 +2376,12 @@ func (pc *partitionConsumer) dispatcher() {
 	defer func() {
 		pc.log.Debug("exiting dispatch loop")
 	}()
+	var writer messageChannelWriter
+	if cap(pc.messageCh) > 0 && pc.options != nil && pc.options.sharedMessageChannel {
+		writer.register(pc.messageCh)
+		defer writer.unregister(pc.messageCh)
+	}
+
 	var messages []*message
 	for {
 		var queueCh chan []*message
@@ -2445,6 +2452,10 @@ func (pc *partitionConsumer) dispatcher() {
 			pc.releaseMessages(messages)
 			messages = nil
 			pc.initializeAvailablePermits(gen)
+
+		case resume := <-writer.pause:
+			// The drain releases the dispatcher before any broker round trip.
+			<-resume
 
 		case seeking, ok := <-pc.dispatcherSeekingControlCh:
 			if !ok {

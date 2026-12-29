@@ -7418,6 +7418,169 @@ func TestConsumerSeekWithoutPartitionIndexOnSinglePartitionConsumer(t *testing.T
 	assert.Error(t, c.AckIDCumulative(LatestMessageID()))
 }
 
+// Use real partition dispatchers on a shared channel, with a spy connection
+// for the seek requests and a buffered DLQ input we can inspect.
+func newSharedChannelConsumer(t *testing.T, ch chan ConsumerMessage, zeroQueue bool) Consumer {
+	t.Helper()
+	brokerURL, err := url.Parse("pulsar://localhost:6650")
+	require.NoError(t, err)
+	cnx := newSpyConnection()
+	c := &client{
+		cnxPool: &grabConnMockPool{cnx: cnx},
+		rpcClient: &grabConnSpyRPCClient{
+			cnx:          cnx,
+			lookupResult: &internal.LookupResult{LogicalAddr: brokerURL, PhysicalAddr: brokerURL},
+		},
+		lookupService: &partitionMetadataLookup{},
+		handlers:      internal.NewClientHandlers(),
+		metrics:       internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
+		log:           plog.DefaultNopLogger(),
+	}
+	opts := ConsumerOptions{
+		Topic:                   "persistent://public/default/test-topic",
+		SubscriptionName:        "sub",
+		Type:                    Shared,
+		MessageChannel:          ch,
+		EnableZeroQueueConsumer: zeroQueue,
+		NackPrecisionBit:        ptr(defaultNackPrecisionBit),
+		DLQ:                     &DLQPolicy{MaxDeliveries: 1, DeadLetterTopic: "test-dlq"},
+	}
+	if !zeroQueue {
+		opts.ReceiverQueueSize = 10
+	}
+	dlq := &dlqRouter{policy: opts.DLQ, messageCh: make(chan ConsumerMessage, 1), log: c.log}
+	sub, err := newInternalConsumer(c, opts, opts.Topic, ch, dlq, &retryRouter{}, false)
+	require.NoError(t, err)
+	t.Cleanup(sub.Close)
+	return sub
+}
+
+// With MaxDeliveries=1 even one Nack would route an unseen message to the DLQ
+// on redelivery. The application must get the original messages, in order.
+func TestConsumerSeekKeepsMessagesOfOtherConsumersSharingChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		zeroQueue bool
+		byTime    bool
+	}{
+		{"Seek", false, false},
+		{"SeekByTime", false, true},
+		{"ZeroQueueSeek", true, false},
+		{"ZeroQueueSeekByTime", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := make(chan ConsumerMessage, 4)
+			a := newSharedChannelConsumer(t, ch, tc.zeroQueue)
+			b := newSharedChannelConsumer(t, ch, false).(*consumer)
+			pc := b.partitionConsumers()[0]
+			// The initial connection event clears the dispatcher's local batch.
+			require.Eventually(t, func() bool {
+				pc.permitMu.Lock()
+				defer pc.permitMu.Unlock()
+				return pc.permitsInitialized
+			}, time.Second, time.Millisecond)
+
+			// Fill the channel and leave more messages waiting in B's dispatcher.
+			// Restoring B's messages must not wait for the application to read.
+			ch <- ConsumerMessage{Consumer: a, Message: &message{}}
+			want := make([]*message, cap(ch)+1)
+			for i := range want {
+				want[i] = &message{msgID: newMessageID(1, int64(i), -1, 0, 0)}
+			}
+			pc.queueCh <- append([]*message(nil), want...)
+			require.Eventually(t, func() bool { return len(ch) == cap(ch) }, time.Second, time.Millisecond)
+
+			done := make(chan error, 1)
+			go func() {
+				if tc.byTime {
+					done <- a.SeekByTime(time.Now())
+				} else {
+					done <- a.Seek(EarliestMessageID())
+				}
+			}()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("seek blocked on a full shared channel")
+			}
+
+			pc.nackTracker.Lock()
+			nacks := pc.nackTracker.negativeAcks.Size()
+			pc.nackTracker.Unlock()
+			assert.Zero(t, nacks)
+			for i, msg := range want {
+				select {
+				case cm := <-ch:
+					require.Same(t, b, cm.Consumer)
+					require.Same(t, msg, cm.Message, "message %d", i)
+					assert.Zero(t, cm.RedeliveryCount())
+				case <-time.After(time.Second):
+					t.Fatalf("missing message %d", i)
+				}
+			}
+			assert.Empty(t, ch)
+			assert.Empty(t, b.dlq.Chan())
+		})
+	}
+}
+
+func TestConcurrentSeeksOnSharedChannel(t *testing.T) {
+	ch := make(chan ConsumerMessage, 300)
+	a := newSharedChannelConsumer(t, ch, false)
+	b := newSharedChannelConsumer(t, ch, true)
+	closing := newSharedChannelConsumer(t, ch, false)
+	other := &nackRecordingConsumer{}
+	for i := 0; i < cap(ch)/3; i++ {
+		ch <- ConsumerMessage{Consumer: a, Message: &message{}}
+		ch <- ConsumerMessage{Consumer: b, Message: &message{}}
+		ch <- ConsumerMessage{Consumer: other, Message: &message{msgID: newMessageID(1, int64(i), -1, 0, 0)}}
+	}
+
+	// A dispatcher exiting while either seek drains the channel must
+	// release the seek even if it no longer services its control channel.
+	done := make(chan error, 3)
+	go func() { done <- a.Seek(EarliestMessageID()) }()
+	go func() { done <- b.SeekByTime(time.Now()) }()
+	go func() {
+		closing.Close()
+		done <- nil
+	}()
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("concurrent seeks and close blocked each other")
+		}
+	}
+
+	require.Len(t, ch, cap(ch)/3)
+	for i := 0; i < cap(ch)/3; i++ {
+		cm := <-ch
+		require.Same(t, other, cm.Consumer)
+		assert.Equal(t, int64(i), cm.ID().EntryID())
+	}
+	assert.Empty(t, other.nacked)
+}
+
+// Close permits the application to close its channel. A later seek must
+// neither drain another consumer's messages nor try to put them back.
+func TestSeekAfterCloseLeavesSharedChannelAlone(t *testing.T) {
+	ch := make(chan ConsumerMessage, 1)
+	c := newSharedChannelConsumer(t, ch, false)
+	other := &nackRecordingConsumer{}
+	ch <- ConsumerMessage{Consumer: other, Message: &message{}}
+	c.Close()
+	close(ch)
+
+	require.Error(t, c.Seek(EarliestMessageID()))
+	require.Error(t, c.SeekByTime(time.Now()))
+	require.Len(t, ch, 1)
+	assert.Same(t, other, (<-ch).Consumer)
+	assert.Empty(t, other.nacked)
+}
+
 // TestConsumerSeekDoesNotBlockWhenReceiverEmptiesMessageCh verifies that Seek does not hang
 // when another goroutine receives from the consumer at the same time. The drain loop in
 // consumer.Seek checks len(c.messageCh) and then receives from it; if the receiver goroutine
@@ -7713,14 +7876,19 @@ func TestSeekByTimePartialFailureKeepsMessagesOfFailedPartition(t *testing.T) {
 
 	c := &consumer{
 		topic:     topic,
-		messageCh: make(chan ConsumerMessage, 4),
+		messageCh: make(chan ConsumerMessage, 5),
 	}
 	c.consumers.Store(pcs)
+	// Another consumer's partition 0 must survive even though ours succeeds.
+	other := &nackRecordingConsumer{}
+	c.messageCh <- ConsumerMessage{Consumer: other, Message: &message{
+		payLoad: []byte("other"), msgID: newMessageID(1, 1, 0, 0, 0),
+	}}
 	for _, m := range []struct {
 		payload   string
 		partition int32
 	}{{"p0-1", 0}, {"p1-1", 1}, {"p0-2", 0}, {"p1-2", 1}} {
-		c.messageCh <- ConsumerMessage{Message: &message{
+		c.messageCh <- ConsumerMessage{Consumer: c, Message: &message{
 			payLoad: []byte(m.payload),
 			msgID:   newMessageID(1, 1, 0, m.partition, 0),
 		}}
@@ -7750,7 +7918,8 @@ func TestSeekByTimePartialFailureKeepsMessagesOfFailedPartition(t *testing.T) {
 	for len(c.messageCh) > 0 {
 		got = append(got, string((<-c.messageCh).Payload()))
 	}
-	assert.Equal(t, []string{"p1-1", "p1-2"}, got)
+	assert.Equal(t, []string{"other", "p1-1", "p1-2"}, got)
+	assert.Empty(t, other.nacked)
 }
 
 // nackRecordingConsumer is a Consumer stub that only records the messages passed to Nack.
