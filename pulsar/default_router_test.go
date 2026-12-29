@@ -147,3 +147,48 @@ func TestDefaultRouterNoRoutingBecauseOnlyOnePartition(t *testing.T) {
 	assert.Equal(t, 0, p4)
 	assert.Equal(t, 0, p5)
 }
+
+func TestDefaultRouterKeepsPartitionsWithDefaultHashingScheme(t *testing.T) {
+	uuidKey := "9e3779b1-8d4a-4f6b-9e2c-000000009e37"
+	v0210Partitions := []struct {
+		scheme    HashingScheme
+		message   ProducerMessage
+		partition int
+	}{
+		{JavaStringHash, ProducerMessage{Key: "hello"}, 0},
+		{JavaStringHash, ProducerMessage{Key: "order-0"}, 4},
+		{JavaStringHash, ProducerMessage{Key: uuidKey}, 1},
+		{JavaStringHash, ProducerMessage{Key: "Ünïcødé-0"}, 0},
+		{JavaStringHash, ProducerMessage{Key: "order-0", OrderingKey: uuidKey}, 1},
+		{Murmur3_32Hash, ProducerMessage{Key: "order-0"}, 5},
+		{Murmur3_32Hash, ProducerMessage{Key: "order-0", OrderingKey: uuidKey}, 4},
+	}
+
+	for _, p := range v0210Partitions {
+		router := newDefaultRouterForScheme(p.scheme, 20, 100, oneHourPublishMaxDelay, false)
+		assert.Equal(t, p.partition, router(&p.message, 7), "scheme %d, message %+v", p.scheme, p.message)
+	}
+}
+
+func TestDefaultRouterRoutesLikeJavaClientWithJavaCompatibleStringHash(t *testing.T) {
+	// The partitions are the ones the Java client's default router in Pulsar 4.0.14 picks
+	// on a topic with 7 partitions.
+	uuidKey := "9e3779b1-8d4a-4f6b-9e2c-000000009e37"
+	javaPartitions := []struct {
+		message   ProducerMessage
+		partition int
+	}{
+		{ProducerMessage{Key: "hello"}, 0},
+		{ProducerMessage{Key: "test"}, 1},
+		{ProducerMessage{Key: "order-0"}, 2},
+		{ProducerMessage{Key: uuidKey}, 6},
+		{ProducerMessage{Key: "Ünïcødé-0"}, 4},
+		{ProducerMessage{Key: "key-😀"}, 5},
+		{ProducerMessage{Key: "order-0", OrderingKey: uuidKey}, 2},
+	}
+
+	router := newDefaultRouterForScheme(JavaCompatibleStringHash, 20, 100, oneHourPublishMaxDelay, false)
+	for _, p := range javaPartitions {
+		assert.Equal(t, p.partition, router(&p.message, 7), "message %+v", p.message)
+	}
+}
