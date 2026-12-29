@@ -57,6 +57,13 @@ func (r *txnRecorder) snapshot() []pb.TxnAction {
 // without talking to a broker.
 func newRecordedTxn(t *testing.T, endErr error) (*transaction, *txnRecorder) {
 	t.Helper()
+	return newRecordedTxnWithTimeouts(t, endErr, 30*time.Second, txnTimeout)
+}
+
+func newRecordedTxnWithTimeouts(
+	t *testing.T, endErr error, opTimeout, ttl time.Duration,
+) (*transaction, *txnRecorder) {
+	t.Helper()
 	recorder := &txnRecorder{endErr: endErr}
 	handler := &transactionHandler{
 		partition:       0,
@@ -79,12 +86,12 @@ func newRecordedTxn(t *testing.T, endErr error) (*transaction, *txnRecorder) {
 		}
 	}()
 	tc := &transactionCoordinatorClient{
-		client:    &client{operationTimeout: 30 * time.Second},
+		client:    &client{operationTimeout: opTimeout},
 		handlers:  []*transactionHandler{handler},
 		semaphore: internal.NewSemaphore(1000),
 		log:       log.DefaultNopLogger(),
 	}
-	return newTransaction(TxnID{MostSigBits: 0, LeastSigBits: 42}, tc, txnTimeout), recorder
+	return newTransaction(TxnID{MostSigBits: 0, LeastSigBits: 42}, tc, ttl), recorder
 }
 
 // TestTransactionAbortAfterFailedOp reproduces apache/pulsar-client-go#1678:
@@ -197,4 +204,152 @@ func TestTransactionAbortRefusedAfterEndRejected(t *testing.T) {
 	requireResult(t, txn.Abort(context.Background()), InvalidStatus)
 	require.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, recorder.snapshot())
 	require.Equal(t, TxnError, txn.GetState())
+}
+
+func abortInBackground(ctx context.Context, txn *transaction) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- txn.Abort(ctx) }()
+	return done
+}
+
+func TestTransactionCommitOpTimeoutAllowsAbortAfterFailedOp(t *testing.T) {
+	txn, recorder := newRecordedTxnWithTimeouts(t, nil, 80*time.Millisecond, txnTimeout)
+	require.NoError(t, txn.registerSendOrAckOp())
+	require.NoError(t, txn.registerSendOrAckOp())
+
+	commit := commitInBackground(context.Background(), txn)
+	waitForState(t, txn, TxnCommitting)
+
+	txn.endSendOrAckOp(errors.New("send failed"))
+	requireResult(t, awaitResult(t, commit), TimeoutError)
+	require.Empty(t, recorder.snapshot())
+	require.Equal(t, TxnError, txn.GetState())
+
+	txn.endSendOrAckOp(nil)
+
+	requireResult(t, txn.Commit(context.Background()), InvalidStatus)
+	require.Empty(t, recorder.snapshot())
+
+	require.NoError(t, txn.Abort(context.Background()))
+	require.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, recorder.snapshot())
+	require.Equal(t, TxnAborted, txn.GetState())
+}
+
+func TestTransactionLocalOpTimeoutKeepsOpenTxnAbortable(t *testing.T) {
+	t.Run("commit_wait_timeout", func(t *testing.T) {
+		txn, recorder := newRecordedTxnWithTimeouts(t, nil, 50*time.Millisecond, txnTimeout)
+		require.NoError(t, txn.registerSendOrAckOp())
+
+		requireResult(t, txn.Commit(context.Background()), TimeoutError)
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnOpen, txn.GetState())
+
+		txn.endSendOrAckOp(nil)
+		require.NoError(t, txn.Abort(context.Background()))
+		require.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, recorder.snapshot())
+		require.Equal(t, TxnAborted, txn.GetState())
+	})
+
+	t.Run("abort_wait_timeout", func(t *testing.T) {
+		txn, recorder := newRecordedTxnWithTimeouts(t, nil, 50*time.Millisecond, txnTimeout)
+		require.NoError(t, txn.registerSendOrAckOp())
+
+		requireResult(t, txn.Abort(context.Background()), TimeoutError)
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnOpen, txn.GetState())
+
+		txn.endSendOrAckOp(nil)
+		require.NoError(t, txn.Abort(context.Background()))
+		require.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, recorder.snapshot())
+		require.Equal(t, TxnAborted, txn.GetState())
+	})
+
+	t.Run("abort_wait_timeout_after_failed_op", func(t *testing.T) {
+		txn, recorder := newRecordedTxnWithTimeouts(t, nil, 80*time.Millisecond, txnTimeout)
+		require.NoError(t, txn.registerSendOrAckOp())
+		require.NoError(t, txn.registerSendOrAckOp())
+
+		abort := abortInBackground(context.Background(), txn)
+		waitForState(t, txn, TxnAborting)
+
+		txn.endSendOrAckOp(errors.New("send failed"))
+		requireResult(t, awaitResult(t, abort), TimeoutError)
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnError, txn.GetState())
+
+		txn.endSendOrAckOp(nil)
+		requireResult(t, txn.Commit(context.Background()), InvalidStatus)
+		require.Empty(t, recorder.snapshot())
+
+		require.NoError(t, txn.Abort(context.Background()))
+		require.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, recorder.snapshot())
+		require.Equal(t, TxnAborted, txn.GetState())
+	})
+}
+
+func TestTransactionExpiryRemainsTxnTimeout(t *testing.T) {
+	t.Run("expired_during_commit_wait", func(t *testing.T) {
+		txn, recorder := newRecordedTxnWithTimeouts(t, nil, 80*time.Millisecond, txnTimeout)
+		require.NoError(t, txn.registerSendOrAckOp())
+		require.NoError(t, txn.registerSendOrAckOp())
+
+		commit := commitInBackground(context.Background(), txn)
+		waitForState(t, txn, TxnCommitting)
+
+		txn.expire()
+		txn.endSendOrAckOp(errors.New("send failed"))
+		requireResult(t, awaitResult(t, commit), TimeoutError)
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnTimeout, txn.GetState())
+
+		txn.endSendOrAckOp(nil)
+		requireResult(t, txn.Abort(context.Background()), InvalidStatus)
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnTimeout, txn.GetState())
+	})
+
+	t.Run("expired_before_failed_op_releases_commit", func(t *testing.T) {
+		txn, recorder := newRecordedTxn(t, nil)
+		require.NoError(t, txn.registerSendOrAckOp())
+
+		commit := commitInBackground(context.Background(), txn)
+		waitForState(t, txn, TxnCommitting)
+
+		txn.expire()
+		txn.endSendOrAckOp(errors.New("send failed"))
+		err := awaitResult(t, commit)
+		requireResult(t, err, InvalidStatus)
+		require.ErrorContains(t, err, TxnTimeout.String())
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnTimeout, txn.GetState())
+
+		requireResult(t, txn.Abort(context.Background()), InvalidStatus)
+		require.Empty(t, recorder.snapshot())
+		require.Equal(t, TxnTimeout, txn.GetState())
+	})
+
+	t.Run("expired_after_failed_op", func(t *testing.T) {
+		txn, recorder := newRecordedTxnWithTimeouts(t, nil, 30*time.Second, 100*time.Millisecond)
+		require.NoError(t, txn.registerSendOrAckOp())
+		txn.endSendOrAckOp(errors.New("send failed"))
+		require.Equal(t, TxnError, txn.GetState())
+
+		waitForState(t, txn, TxnTimeout)
+		requireResult(t, txn.Abort(context.Background()), InvalidStatus)
+		require.Empty(t, recorder.snapshot())
+	})
+
+	t.Run("expired_does_not_overwrite_end_rejected", func(t *testing.T) {
+		txn, recorder := newRecordedTxn(t, newError(TransactionNoFoundError, "not found"))
+		require.NoError(t, txn.registerSendOrAckOp())
+		txn.endSendOrAckOp(errors.New("send failed"))
+
+		requireResult(t, txn.Abort(context.Background()), TransactionNoFoundError)
+		require.Equal(t, TxnError, txn.GetState())
+
+		txn.expire()
+		require.Equal(t, TxnError, txn.GetState())
+		requireResult(t, txn.Abort(context.Background()), InvalidStatus)
+		require.Equal(t, []pb.TxnAction{pb.TxnAction_ABORT}, recorder.snapshot())
+	})
 }
