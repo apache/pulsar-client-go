@@ -23,6 +23,118 @@
 
 All notable changes to this project will be documented in this file.
 
+[0.22.0] 2026-12-29
+
+## What's Changed
+
+* [test] Avoid infinite retries in the blue-green migration test ([#1502](https://github.com/apache/pulsar-client-go/pull/1502)) by @nodece
+* [feat] Add `RemoveBacklogQuotaByType` to the pulsaradmin namespace API ([#1525](https://github.com/apache/pulsar-client-go/pull/1525)) by @freeznet
+* [fix] Initialize the batch acknowledgment tracker from the broker's acknowledgment set on redelivery ([#1521](https://github.com/apache/pulsar-client-go/pull/1521)) by @Shawyeok
+* [fix] Use the resolved partition topic for single-partition consumers with a zero receiver queue size ([#1531](https://github.com/apache/pulsar-client-go/pull/1531)) by @Technoboy-
+* [feat] Add PIP-401 `batchingConfig` to `ProducerConfig` in pulsaradmin ([#1530](https://github.com/apache/pulsar-client-go/pull/1530)) by @david-streamlio
+* [fix] Preserve an explicit receiver queue size of zero in pulsaradmin ([#1529](https://github.com/apache/pulsar-client-go/pull/1529)) by @freeznet
+* [ci] Upgrade GitHub Actions and check the ASF allowlist ([#1538](https://github.com/apache/pulsar-client-go/pull/1538)) by @lhotari
+* [fix] Support uncompressed blocks written by LZ4 v2 ([#1539](https://github.com/apache/pulsar-client-go/pull/1539)) by @zjxxzjwang
+* [test] Adapt admin and transaction tests to changes in broker behavior ([#1545](https://github.com/apache/pulsar-client-go/pull/1545)) by @crossoverJie
+* [fix] Prevent a deadlock in `TableView.IsEmpty()` ([#1542](https://github.com/apache/pulsar-client-go/pull/1542)) by @zjxxzjwang
+* [fix] Bound peer-controlled sizes in the connection reader and recover from panics in connection goroutines ([#1533](https://github.com/apache/pulsar-client-go/pull/1533)) by @zknill
+* [fix] Fix seeking to the earliest or latest message on non-partitioned topics ([#1551](https://github.com/apache/pulsar-client-go/pull/1551)) by @Thanatos9404
+* [fix] Recover `WaitForExclusive` producers fenced by a stale topic epoch ([#1552](https://github.com/apache/pulsar-client-go/pull/1552)) by @nodece
+* [fix] Fix a race over pending item ownership when processing send receipts ([#1547](https://github.com/apache/pulsar-client-go/pull/1547)) by @key-qinllin
+* [fix] Release partition consumer resources after `Unsubscribe` ([#1556](https://github.com/apache/pulsar-client-go/pull/1556)) by @giokara-work
+* [fix] Correct the consumer processing time metric ([#1550](https://github.com/apache/pulsar-client-go/pull/1550)) by @Thanatos9404
+* [fix] Return a copy from `TableView.Entries()` to prevent data races and external mutation ([#1544](https://github.com/apache/pulsar-client-go/pull/1544)) by @zjxxzjwang
+* [test] Authenticate the replication clusters test for Pulsar 5.0 ([#1563](https://github.com/apache/pulsar-client-go/pull/1563)) by @crossoverJie
+* [fix] Exit `watchReaderForNewMessages` silently on normal shutdown and skip nil messages on errors ([#1557](https://github.com/apache/pulsar-client-go/pull/1557)) by @zjxxzjwang
+* [fix] Cancel the reader context in `TableView.Close()` to prevent deadlocks ([#1558](https://github.com/apache/pulsar-client-go/pull/1558)) by @zjxxzjwang
+* [fix] Prevent consumers from reserving excess memory for batched messages ([#1564](https://github.com/apache/pulsar-client-go/pull/1564)) by @PDGGK
+* [fix] Redeliver all expired negative acknowledgment buckets in one tick and stabilize the test ([#1572](https://github.com/apache/pulsar-client-go/pull/1572)) by @crossoverJie
+* [fix] Fix deserialization of encrypted batches without compression ([#1569](https://github.com/apache/pulsar-client-go/pull/1569)) by @EdwardShen125
+* [fix] Pass `nil` to TableView listeners for tombstone messages ([#1567](https://github.com/apache/pulsar-client-go/pull/1567)) by @zjxxzjwang
+* [feat] Add `Pause`, `Resume`, and `Paused` to `Consumer` ([#1507](https://github.com/apache/pulsar-client-go/pull/1507)) by @PavelZeger
+* [improve] Default OAuth2 to the `client_credentials` grant type ([#1577](https://github.com/apache/pulsar-client-go/pull/1577)) by @umrndem
+* [test] Use `require` for receive checks in `TestChunkReconsumeLater` ([#1610](https://github.com/apache/pulsar-client-go/pull/1610)) by @codelipenghui
+* [fix] Cancel in-flight acknowledgment requests when the broker closes the consumer ([#1562](https://github.com/apache/pulsar-client-go/pull/1562)) by @EdwardShen125
+* [fix] Wrap the context error when a send context ends while waiting for resources ([#1608](https://github.com/apache/pulsar-client-go/pull/1608)) by @codelipenghui
+* [fix] Keep `dataChan` and `cmdChan` open when the producer closes itself ([#1599](https://github.com/apache/pulsar-client-go/pull/1599)) by @codelipenghui
+* [fix] Prevent semaphore `Release` from blocking when it races with a canceled `Acquire` ([#1592](https://github.com/apache/pulsar-client-go/pull/1592)) by @codelipenghui
+* [fix] Remove the consumer handler before sending the close notification ([#1579](https://github.com/apache/pulsar-client-go/pull/1579)) by @EdwardShen125
+* [fix] Use a no-op acknowledgment grouping tracker for non-persistent topics ([#1561](https://github.com/apache/pulsar-client-go/pull/1561)) by @EdwardShen125
+* [fix] Initialize `LastSequenceID` from `ProducerSuccess` on connection ([#1603](https://github.com/apache/pulsar-client-go/pull/1603)) by @codelipenghui
+* [fix] Handle `REACHED_END_OF_TOPIC` without closing the connection ([#1591](https://github.com/apache/pulsar-client-go/pull/1591)) by @codelipenghui
+* [fix] Prevent a panic in `Subscribe` for very small or negative nack delays ([#1593](https://github.com/apache/pulsar-client-go/pull/1593)) by @codelipenghui
+* [improve] Deprecate `SysPropertyOriginMessageID` in favor of `PropertyOriginMessageID` ([#1594](https://github.com/apache/pulsar-client-go/pull/1594)) by @codelipenghui
+* [fix] Accept partition index `-1` for single-partition consumers ([#1609](https://github.com/apache/pulsar-client-go/pull/1609)) by @codelipenghui
+* [fix] Omit schema information for `BYTES` and `NONE` schemas ([#1606](https://github.com/apache/pulsar-client-go/pull/1606)) by @codelipenghui
+* [test] Fix `TestUpdateDynamicConfigurationWithCustomURL` on Pulsar 5.x ([#1605](https://github.com/apache/pulsar-client-go/pull/1605)) by @codelipenghui
+* [test] Tolerate `ServiceNotReady` when resubscribing in `TestSelectConnectionForSameConsumer` ([#1607](https://github.com/apache/pulsar-client-go/pull/1607)) by @codelipenghui
+* [test] Update `ConsumerHandler` mocks for consumer close and end-of-topic handling ([#1618](https://github.com/apache/pulsar-client-go/pull/1618)) by @codelipenghui
+* [fix] Set `highest_sequence_id` on batches and track it in `LastSequenceID` ([#1601](https://github.com/apache/pulsar-client-go/pull/1601)) by @codelipenghui
+* [fix] Make `Producer.Close()` wait for the producer to close ([#1614](https://github.com/apache/pulsar-client-go/pull/1614)) by @codelipenghui
+* [feat] Add `ClientOptions.RequestRetryMaxBackoff` to cap request retry delays ([#1560](https://github.com/apache/pulsar-client-go/pull/1560)) by @EdwardShen125
+* [improve] Add context support to `Connection.SendRequest` and `RPCClient.RequestOnCnx` ([#1617](https://github.com/apache/pulsar-client-go/pull/1617)) by @crossoverJie
+* [fix] Prevent permit drift when resizing auto-scaled receiver queues ([#1580](https://github.com/apache/pulsar-client-go/pull/1580)) by @nodece
+* [fix] Stabilize reconnection and topic lookup during blue-green cluster migration ([#1611](https://github.com/apache/pulsar-client-go/pull/1611)) by @crossoverJie
+* [test] Fix pulsar package tests affected by receiver queue resizing and blue-green migration changes ([#1655](https://github.com/apache/pulsar-client-go/pull/1655)) by @codelipenghui
+* [fix] Reserve client memory for undecrypted messages in auto-scaled receiver queues ([#1646](https://github.com/apache/pulsar-client-go/pull/1646)) by @codelipenghui
+* [fix] Continue flushing other batches when one batch exceeds the maximum message size ([#1647](https://github.com/apache/pulsar-client-go/pull/1647)) by @codelipenghui
+* [test] Subscribe the DLQ consumer before sending a negative acknowledgment in DLQ producer name tests ([#1648](https://github.com/apache/pulsar-client-go/pull/1648)) by @codelipenghui
+* [fix] Release buffered message memory when a consumer with an auto-scaled queue closes ([#1644](https://github.com/apache/pulsar-client-go/pull/1644)) by @codelipenghui
+* [fix] Release memory for dropped local batches when a consumer with an auto-scaled queue reconnects ([#1645](https://github.com/apache/pulsar-client-go/pull/1645)) by @codelipenghui
+* [fix] Return an error when `GetLastMessageID` races with consumer shutdown ([#1653](https://github.com/apache/pulsar-client-go/pull/1653)) by @codelipenghui
+* [fix] Make closing the timed acknowledgment grouping tracker idempotent ([#1659](https://github.com/apache/pulsar-client-go/pull/1659)) by @codelipenghui
+* [fix] Prevent `Close` from blocking on the negative acknowledgment tracker when the event queue is full ([#1660](https://github.com/apache/pulsar-client-go/pull/1660)) by @codelipenghui
+* [fix] Correct prefetched message and byte gauges for skipped or dropped messages ([#1665](https://github.com/apache/pulsar-client-go/pull/1665)) by @codelipenghui
+* [fix] Fail event loop requests promptly when the consumer is closing ([#1654](https://github.com/apache/pulsar-client-go/pull/1654)) by @codelipenghui
+* [fix] Prevent `Close` from blocking on a concurrent `Receive` for zero-queue consumers ([#1676](https://github.com/apache/pulsar-client-go/pull/1676)) by @codelipenghui
+* [fix] Prevent partition consumer shutdown from hanging while reconnection waits for a dispatcher ([#1669](https://github.com/apache/pulsar-client-go/pull/1669)) by @codelipenghui
+* [fix] Prevent `Seek` and `SeekByTime` from blocking on concurrent receives ([#1668](https://github.com/apache/pulsar-client-go/pull/1668)) by @codelipenghui
+* [fix] Hold `consumersLock` when `regexConsumer.GetLastMessageIDs` reads the consumers map ([#1711](https://github.com/apache/pulsar-client-go/pull/1711)) by @codelipenghui
+* [fix] Close DLQ and retry routers when consumer creation fails ([#1709](https://github.com/apache/pulsar-client-go/pull/1709)) by @codelipenghui
+* [fix] Prevent `ReconsumeLater` from blocking after consumer shutdown ([#1688](https://github.com/apache/pulsar-client-go/pull/1688)) by @codelipenghui
+* [fix] Close open readers when `CreateTableView` fails ([#1719](https://github.com/apache/pulsar-client-go/pull/1719)) by @codelipenghui
+* [fix] Release the connection pool and transaction handlers when `NewClient` fails ([#1718](https://github.com/apache/pulsar-client-go/pull/1718)) by @codelipenghui
+* [fix] Fetch `KEY_VALUE` and date and time schemas over HTTP lookup ([#1695](https://github.com/apache/pulsar-client-go/pull/1695)) by @codelipenghui
+* [fix] Allow `Abort` and prevent `Commit` after a failed send or acknowledgment ([#1681](https://github.com/apache/pulsar-client-go/pull/1681)) by @codelipenghui
+* [fix] Preserve queued messages when `Seek` or `SeekByTime` fails ([#1713](https://github.com/apache/pulsar-client-go/pull/1713)) by @codelipenghui
+* [fix] Prevent `Unsubscribe` and `Seek` from blocking on a concurrent `Receive` for zero-queue consumers ([#1684](https://github.com/apache/pulsar-client-go/pull/1684)) by @codelipenghui
+* [fix] Prevent `Seek` and `SeekByTime` from blocking after consumer shutdown ([#1663](https://github.com/apache/pulsar-client-go/pull/1663)) by @codelipenghui
+* [fix] Release `consumersLock` before a regex consumer reconsumes a message ([#1701](https://github.com/apache/pulsar-client-go/pull/1701)) by @codelipenghui
+* [fix] Keep shared retry and DLQ routers open when one internal consumer closes ([#1700](https://github.com/apache/pulsar-client-go/pull/1700)) by @codelipenghui
+* [fix] Count messages sent to the DLQ by `ReconsumeLater` in the `dlq_messages` metric ([#1680](https://github.com/apache/pulsar-client-go/pull/1680)) by @codelipenghui
+* [fix] Count DLQ messages when they reach the DLQ router ([#1671](https://github.com/apache/pulsar-client-go/pull/1671)) by @codelipenghui
+* [test] Verify TLS negotiation of the X25519MLKEM768 hybrid key exchange ([#1722](https://github.com/apache/pulsar-client-go/pull/1722)) by @codelipenghui
+* [fix] Prevent `TableView.Close()` from blocking while a partition update drains a new partition ([#1715](https://github.com/apache/pulsar-client-go/pull/1715)) by @codelipenghui
+* [fix] Allow retries of `Commit` and `Abort` after a retryable `END_TXN` error ([#1689](https://github.com/apache/pulsar-client-go/pull/1689)) by @codelipenghui
+* [fix] Close producers and consumers registered after `Client.Close()` ([#1740](https://github.com/apache/pulsar-client-go/pull/1740)) by @codelipenghui
+* [fix] Wait for the dispatcher when closing a partition consumer ([#1732](https://github.com/apache/pulsar-client-go/pull/1732)) by @codelipenghui
+* [fix] Close transaction coordinator handlers in `Client.Close()` ([#1721](https://github.com/apache/pulsar-client-go/pull/1721)) by @codelipenghui
+* [fix] Prevent a panic when a partition stops reconnecting during subscription ([#1677](https://github.com/apache/pulsar-client-go/pull/1677)) by @codelipenghui
+* [fix] Resume message dispatch when `Seek` or `SeekByTime` fails ([#1702](https://github.com/apache/pulsar-client-go/pull/1702)) by @codelipenghui
+* [fix] Stop DLQ and retry routers when their producer cannot be created ([#1724](https://github.com/apache/pulsar-client-go/pull/1724)) by @codelipenghui
+* [fix] Keep existing partition consumers running when a partition update fails ([#1742](https://github.com/apache/pulsar-client-go/pull/1742)) by @codelipenghui
+* [fix] Reject `GetConnection` on a closed connection pool ([#1733](https://github.com/apache/pulsar-client-go/pull/1733)) by @dragonknightk
+* [fix] Update the Avro decoder and bound map allocations ([#1752](https://github.com/apache/pulsar-client-go/pull/1752)) by @Technoboy-
+* [feat] Support namespace delayed delivery policies in pulsaradmin ([#1549](https://github.com/apache/pulsar-client-go/pull/1549)) by @freeznet
+* [fix] Set `schema_version` on unbatched messages ([#1625](https://github.com/apache/pulsar-client-go/pull/1625)) by @kaminski-dev
+* [feat] Add `JavaCompatibleStringHash` for key routing compatible with the Java client ([#1624](https://github.com/apache/pulsar-client-go/pull/1624)) by @kaminski-dev
+* [feat] Support a configurable `HashingScheme` in the single-partition router ([#1627](https://github.com/apache/pulsar-client-go/pull/1627)) by @kaminski-dev
+
+## New Contributors
+
+* @Shawyeok made their first contribution in [#1521](https://github.com/apache/pulsar-client-go/pull/1521)
+* @Technoboy- made their first contribution in [#1531](https://github.com/apache/pulsar-client-go/pull/1531)
+* @david-streamlio made their first contribution in [#1530](https://github.com/apache/pulsar-client-go/pull/1530)
+* @zknill made their first contribution in [#1533](https://github.com/apache/pulsar-client-go/pull/1533)
+* @Thanatos9404 made their first contribution in [#1551](https://github.com/apache/pulsar-client-go/pull/1551)
+* @key-qinllin made their first contribution in [#1547](https://github.com/apache/pulsar-client-go/pull/1547)
+* @giokara-work made their first contribution in [#1556](https://github.com/apache/pulsar-client-go/pull/1556)
+* @PDGGK made their first contribution in [#1564](https://github.com/apache/pulsar-client-go/pull/1564)
+* @EdwardShen125 made their first contribution in [#1569](https://github.com/apache/pulsar-client-go/pull/1569)
+* @umrndem made their first contribution in [#1577](https://github.com/apache/pulsar-client-go/pull/1577)
+* @dragonknightk made their first contribution in [#1733](https://github.com/apache/pulsar-client-go/pull/1733)
+* @kaminski-dev made their first contribution in [#1625](https://github.com/apache/pulsar-client-go/pull/1625)
+
 [0.21.0] 2026-07-15
 
 ## What's Changed
