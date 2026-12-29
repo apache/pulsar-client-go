@@ -1954,8 +1954,9 @@ func TestReceivedSendReceiptUpdatesLastSequenceIDToHighest(t *testing.T) {
 // each message's metadata and payload, which the broker limits to the max message size.
 type frameRecordingConnection struct {
 	dummyConnection
-	sends    []*pb.CommandSend
-	msgSizes []int
+	sends     []*pb.CommandSend
+	metadatas []*pb.MessageMetadata
+	msgSizes  []int
 }
 
 func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Buffer) {
@@ -1968,6 +1969,13 @@ func (c *frameRecordingConnection) WriteData(_ context.Context, data internal.Bu
 	c.sends = append(c.sends, cmd.GetSend())
 	// [TOTAL_SIZE] [CMD_SIZE][CMD] [MAGIC_NUMBER][CHECKSUM] [METADATA_SIZE][METADATA] [PAYLOAD]
 	c.msgSizes = append(c.msgSizes, len(frame)-8-int(cmdSize)-2-4-4)
+	metadataStart := 8 + cmdSize + 2 + 4 + 4
+	metadataSize := binary.BigEndian.Uint32(frame[metadataStart-4 : metadataStart])
+	metadata := &pb.MessageMetadata{}
+	if err := proto.Unmarshal(frame[metadataStart:metadataStart+metadataSize], metadata); err != nil {
+		panic(err)
+	}
+	c.metadatas = append(c.metadatas, metadata)
 }
 
 func newSequenceTestProducer(t *testing.T, cnx internal.Connection) *partitionProducer {
@@ -1996,10 +2004,16 @@ func newSequenceTestProducer(t *testing.T, cnx internal.Connection) *partitionPr
 // prepareSend runs the part of SendAsync that happens on the caller's goroutine, before the
 // request is handed to the producer event loop.
 func prepareSend(t *testing.T, p *partitionProducer, msg *ProducerMessage, flushImmediately bool) *sendRequest {
+	return prepareSendWithSchemaVersion(t, p, msg, flushImmediately, nil)
+}
+
+func prepareSendWithSchemaVersion(t *testing.T, p *partitionProducer, msg *ProducerMessage, flushImmediately bool,
+	schemaVersion []byte) *sendRequest {
 	sr := &sendRequest{
 		pool: &sync.Pool{}, msg: msg, producer: p, callbackOnce: &sync.Once{},
 		flushImmediately: flushImmediately, publishTime: time.Now(), chunkID: -1,
 		uncompressedPayload: msg.Payload, uncompressedSize: int64(len(msg.Payload)),
+		schemaVersion: schemaVersion,
 	}
 	p.updateMetaData(sr)
 	require.NoError(t, p.updateChunkInfo(sr))
@@ -2272,4 +2286,76 @@ func TestChunkingProducerSendsExactFitMessageWithOneQueueSlot(t *testing.T) {
 	require.Len(t, cnx.sends, 1)
 	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
 	require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+}
+
+func TestSendCarriesSchemaVersionInMetadata(t *testing.T) {
+	schemaVersion := []byte{0, 0, 0, 0, 0, 0, 0, 3}
+	tests := []struct {
+		name    string
+		options func(*ProducerOptions)
+		msg     *ProducerMessage
+	}{
+		{name: "batched", msg: &ProducerMessage{Payload: []byte("m")}},
+		{
+			name:    "batching disabled",
+			options: func(o *ProducerOptions) { o.DisableBatching = true },
+			msg:     &ProducerMessage{Payload: []byte("m")},
+		},
+		{
+			name: "delayed delivery on a batching producer",
+			msg:  &ProducerMessage{Payload: []byte("m"), DeliverAfter: time.Minute},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := &frameRecordingConnection{}
+			p := newSequenceTestProducer(t, cnx)
+			if tt.options != nil {
+				tt.options(p.options)
+			}
+
+			p.internalSend(prepareSendWithSchemaVersion(t, p, tt.msg, true, schemaVersion))
+
+			require.Len(t, cnx.metadatas, 1)
+			require.Equal(t, schemaVersion, cnx.metadatas[0].GetSchemaVersion())
+		})
+	}
+}
+
+// The producer sizes the chunks with the schema version in the metadata. Otherwise it would send
+// a message one byte over the limit whole, in a frame above the max message size.
+func TestChunkSizingCountsSchemaVersion(t *testing.T) {
+	schemaVersion := []byte{0, 0, 0, 0, 0, 0, 0, 3}
+	schemaVersionFieldSize := proto.Size(&pb.MessageMetadata{SchemaVersion: schemaVersion})
+
+	for _, tt := range []struct {
+		name           string
+		extraBytes     int
+		expectedChunks int
+	}{
+		{name: "fits exactly", extraBytes: 0, expectedChunks: 1},
+		{name: "one byte over", extraBytes: 1, expectedChunks: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cnx := &frameRecordingConnection{}
+			p := newSequenceTestProducer(t, cnx)
+			p.options.EnableChunking = true
+			p.options.DisableBatching = true
+
+			msg := &ProducerMessage{}
+			msg.Payload = make([]byte, exactFitPayloadSize(p, msg, 0)-schemaVersionFieldSize+tt.extraBytes)
+			sr := prepareSendWithSchemaVersion(t, p, msg, false, schemaVersion)
+			require.Equal(t, tt.expectedChunks, sr.totalChunks)
+
+			p.internalSend(sr)
+
+			require.Len(t, cnx.metadatas, tt.expectedChunks)
+			for i, metadata := range cnx.metadatas {
+				require.Equal(t, schemaVersion, metadata.GetSchemaVersion(), "chunk %d", i)
+			}
+			if tt.expectedChunks == 1 {
+				require.Equal(t, int(cnx.GetMaxMessageSize()), cnx.msgSizes[0])
+			}
+		})
+	}
 }
