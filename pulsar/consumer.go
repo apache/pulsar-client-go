@@ -192,8 +192,9 @@ type ConsumerOptions struct {
 	// Default is false
 	RetryEnable bool
 
-	// MessageChannel sets a `MessageChannel` for the consumer
-	// When a message is received, it will be pushed to the channel for consumption
+	// MessageChannel sets the channel to which the consumer sends received messages.
+	// When EnableZeroQueueConsumer is true, use Consumer.Receive to consume messages.
+	// Reading from this channel directly does not request messages from the broker.
 	MessageChannel chan ConsumerMessage
 
 	// ReceiverQueueSize sets the size of the consumer receive queue.
@@ -205,6 +206,8 @@ type ConsumerOptions struct {
 
 	// EnableZeroQueueConsumer, if enabled, the ReceiverQueueSize will be 0.
 	// Notice: only non-partitioned topic is supported.
+	// Call Consumer.Receive to request each message, even if MessageChannel is set.
+	// Consumer.Chan is not supported in this mode.
 	// Default is false.
 	EnableZeroQueueConsumer bool
 
