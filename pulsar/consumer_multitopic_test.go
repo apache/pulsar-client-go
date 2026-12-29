@@ -422,3 +422,60 @@ func TestMultiTopicAckIDListTimeout(t *testing.T) {
 		pc._setConn(conn)
 	}
 }
+
+type blockingPauseConsumer struct {
+	*consumer
+	started    chan struct{}
+	resumeDone chan struct{}
+}
+
+func (c *blockingPauseConsumer) Pause() {
+	close(c.started)
+	// Let Resume overtake Pause if it can. When the calls are serialized,
+	// Resume waits for us to finish, so release Pause after a short delay.
+	select {
+	case <-c.resumeDone:
+	case <-time.After(100 * time.Millisecond):
+	}
+	c.consumer.Pause()
+}
+
+func TestConcurrentPauseResumeAcrossTopics(t *testing.T) {
+	for name, newConsumer := range map[string]func(map[string]Consumer) Consumer{
+		"Topics":        func(m map[string]Consumer) Consumer { return &multiTopicConsumer{consumers: m} },
+		"TopicsPattern": func(m map[string]Consumer) Consumer { return &regexConsumer{consumers: m} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pc := &partitionConsumer{}
+			pc.availablePermits = &availablePermits{pc: pc}
+			blocked := &blockingPauseConsumer{
+				consumer:   &consumer{},
+				started:    make(chan struct{}),
+				resumeDone: make(chan struct{}),
+			}
+			blocked.consumers.Store([]*partitionConsumer{pc})
+			topics := map[string]Consumer{"topic-1": blocked, "topic-2": &consumer{}}
+			c := newConsumer(topics)
+
+			pauseDone := make(chan struct{})
+			go func() {
+				c.Pause()
+				close(pauseDone)
+			}()
+			select {
+			case <-blocked.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Pause did not reach the topic consumer")
+			}
+			c.Resume()
+			close(blocked.resumeDone)
+			<-pauseDone
+
+			assert.False(t, c.Paused())
+			for topic, con := range topics {
+				assert.Equal(t, c.Paused(), con.Paused(), "paused state of %s", topic)
+			}
+			assert.Equal(t, c.Paused(), pc.paused.Load(), "paused state of topic-1's partition")
+		})
+	}
+}

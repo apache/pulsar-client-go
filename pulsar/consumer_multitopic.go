@@ -86,7 +86,8 @@ type multiTopicConsumer struct {
 	closeOnce sync.Once
 	closeCh   chan struct{}
 
-	paused atomic.Bool
+	pauseMu sync.Mutex // serialize changing paused and applying it to all topics
+	paused  atomic.Bool
 
 	log log.Logger
 }
@@ -372,6 +373,9 @@ func (c *multiTopicConsumer) Name() string {
 }
 
 func (c *multiTopicConsumer) Pause() {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
+
 	c.paused.Store(true)
 	for _, con := range c.consumers {
 		con.Pause()
@@ -379,6 +383,9 @@ func (c *multiTopicConsumer) Pause() {
 }
 
 func (c *multiTopicConsumer) Resume() {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
+
 	c.paused.Store(false)
 	for _, con := range c.consumers {
 		con.Resume()

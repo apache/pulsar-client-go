@@ -364,22 +364,20 @@ func (c *regexConsumer) Name() string {
 
 func (c *regexConsumer) Pause() {
 	c.consumersLock.Lock()
-	c.paused.Store(true)
-	consumers := c.snapshotConsumers()
-	c.consumersLock.Unlock()
+	defer c.consumersLock.Unlock()
 
-	for _, con := range consumers {
+	c.paused.Store(true)
+	for _, con := range c.consumers {
 		con.Pause()
 	}
 }
 
 func (c *regexConsumer) Resume() {
 	c.consumersLock.Lock()
-	c.paused.Store(false)
-	consumers := c.snapshotConsumers()
-	c.consumersLock.Unlock()
+	defer c.consumersLock.Unlock()
 
-	for _, con := range consumers {
+	c.paused.Store(false)
+	for _, con := range c.consumers {
 		con.Resume()
 	}
 }
