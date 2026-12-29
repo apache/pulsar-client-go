@@ -63,6 +63,25 @@ func TestRetryEnableZeroQueueConsumer(t *testing.T) {
 	assert.ErrorContains(t, err, "ZeroQueueConsumer is not supported with RetryEnable")
 }
 
+func TestZeroQueueConsumerRejectsAutoScaledReceiverQueueSize(t *testing.T) {
+	c := newZeroQueueTestClient(t)
+	c.lookupService = &partitionMetadataLookup{}
+	c.memLimit = internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+	defer c.handlers.Close()
+
+	consumer, err := c.Subscribe(ConsumerOptions{
+		Topic:                             "topic-1",
+		SubscriptionName:                  "my-sub",
+		Type:                              Shared,
+		EnableZeroQueueConsumer:           true,
+		EnableAutoScaledReceiverQueueSize: true,
+	})
+	var pulsarErr *Error
+	require.ErrorAs(t, err, &pulsarErr)
+	assert.Equal(t, InvalidConfiguration, pulsarErr.Result())
+	assert.Nil(t, consumer)
+}
+
 func TestNormalZeroQueueConsumer(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		URL: lookupURL,
@@ -1041,10 +1060,7 @@ func TestZeroQueueConsumer_SeekByTime(t *testing.T) {
 	}
 }
 
-// newZeroQueueConsumerForTest builds a zeroQueueConsumer wired to the
-// in-process spy fixtures from consumer_partition_test.go. The spy
-// connection never delivers messages, so Receive parks in its wait.
-func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
+func newZeroQueueTestClient(t *testing.T) *client {
 	t.Helper()
 	brokerURL, err := url.Parse("pulsar://localhost:6650")
 	require.NoError(t, err)
@@ -1056,13 +1072,21 @@ func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
 			PhysicalAddr: brokerURL,
 		},
 	}
-	c := &client{
+	return &client{
 		cnxPool:   &grabConnMockPool{cnx: cnx},
 		rpcClient: rpc,
 		handlers:  internal.NewClientHandlers(),
 		log:       plog.DefaultNopLogger(),
 		metrics:   internal.NewMetricsProvider(4, nil, prometheus.NewRegistry()),
 	}
+}
+
+// newZeroQueueConsumerForTest builds a zeroQueueConsumer wired to the
+// in-process spy fixtures from consumer_partition_test.go. The spy
+// connection never delivers messages, so Receive parks in its wait.
+func newZeroQueueConsumerForTest(t *testing.T) *zeroQueueConsumer {
+	t.Helper()
+	c := newZeroQueueTestClient(t)
 	topic := "persistent://public/default/zero-queue-block-test"
 	zc, err := newZeroConsumer(c, ConsumerOptions{
 		Name:                    "c",

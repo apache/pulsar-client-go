@@ -206,6 +206,8 @@ type ConsumerOptions struct {
 	// EnableZeroQueueConsumer, if enabled, the ReceiverQueueSize will be 0.
 	// Notice: only non-partitioned topic is supported.
 	// Default is false.
+	//
+	// Subscribe returns InvalidConfiguration if RetryEnable or EnableAutoScaledReceiverQueueSize is also enabled.
 	EnableZeroQueueConsumer bool
 
 	// EnableAutoScaledReceiverQueueSize, if enabled, the consumer receive queue will be auto-scaled
