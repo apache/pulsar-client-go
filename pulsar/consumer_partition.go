@@ -2487,6 +2487,10 @@ func (pc *partitionConsumer) dispatcher() {
 			// drain the message queue on any new connection by sending a
 			// special nil message to the channel so we know when to stop dropping messages
 			var nextMessageInQueue *trackingMessageID
+			if len(messages) > 0 {
+				// these messages left queueCh, but the application has not seen them
+				nextMessageInQueue = firstMessageID(messages[0])
+			}
 			go func() {
 				pc.queueCh <- nil
 			}()
@@ -2496,7 +2500,7 @@ func (pc *partitionConsumer) dispatcher() {
 				if m == nil {
 					break
 				} else if nextMessageInQueue == nil {
-					nextMessageInQueue = toTrackingMessageID(m[0].msgID)
+					nextMessageInQueue = firstMessageID(m[0])
 				}
 				pc.releasePrefetched(m)
 				if pc.options.autoReceiverQueueSize {
@@ -3147,8 +3151,8 @@ func (pc *partitionConsumer) clearQueueAndGetNextMessage() *trackingMessageID {
 }
 
 /**
- * Clear the internal receiver queue and returns the message id of what was the 1st message in the queue that was
- * not seen by the application
+ * Clear the internal receiver queue and returns the message id to restart from: just before the 1st message that was
+ * not seen by the application, or that message itself when startMessageIDInclusive is set
  */
 func (pc *partitionConsumer) clearReceiverQueue() *trackingMessageID {
 	nextMessageInQueue := pc.clearQueueAndGetNextMessage()
@@ -3158,6 +3162,10 @@ func (pc *partitionConsumer) clearReceiverQueue() *trackingMessageID {
 	}
 
 	if nextMessageInQueue != nil {
+		if pc.options.startMessageIDInclusive {
+			// the consumer starts at this message, so the previous one would be delivered again
+			return nextMessageInQueue
+		}
 		return getPreviousMessage(nextMessageInQueue)
 	} else if pc.lastDequeuedMsg != nil {
 		// If the queue was empty we need to restart from the message just after the last one that has been dequeued
@@ -3166,6 +3174,14 @@ func (pc *partitionConsumer) clearReceiverQueue() *trackingMessageID {
 	}
 	// No message was received or dequeued by this consumer. Next message would still be the startMessageId
 	return pc.startMessageID.get()
+}
+
+// firstMessageID returns the message id of m, or that of its first chunk when m was sent in chunks.
+func firstMessageID(m *message) *trackingMessageID {
+	if cmid, ok := m.msgID.(*chunkMessageID); ok {
+		return toTrackingMessageID(cmid.firstChunkID)
+	}
+	return toTrackingMessageID(m.msgID)
 }
 
 func getPreviousMessage(mid *trackingMessageID) *trackingMessageID {
