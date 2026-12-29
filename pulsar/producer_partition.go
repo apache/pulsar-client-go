@@ -391,7 +391,11 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 		return err
 	}
 
-	p.producerName = res.Response.ProducerSuccess.GetProducerName()
+	// The event loop and the callers of Name() read producerName and encryptor without a lock, so they are only set
+	// when the producer is created, and not on a reconnect.
+	if p.producerName == "" {
+		p.producerName = res.Response.ProducerSuccess.GetProducerName()
+	}
 	if res.Response.ProducerSuccess.TopicEpoch != nil {
 		p.topicEpoch = proto.Uint64(res.Response.ProducerSuccess.GetTopicEpoch())
 	} else {
@@ -399,13 +403,15 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 		p.topicEpoch = nil
 	}
 
-	if p.options.Encryption != nil {
-		p.encryptor = internalcrypto.NewProducerEncryptor(p.options.Encryption.Keys,
-			p.options.Encryption.KeyReader,
-			p.options.Encryption.MessageCrypto,
-			p.options.Encryption.ProducerCryptoFailureAction, p.log)
-	} else {
-		p.encryptor = internalcrypto.NewNoopEncryptor()
+	if p.encryptor == nil {
+		if p.options.Encryption != nil {
+			p.encryptor = internalcrypto.NewProducerEncryptor(p.options.Encryption.Keys,
+				p.options.Encryption.KeyReader,
+				p.options.Encryption.MessageCrypto,
+				p.options.Encryption.ProducerCryptoFailureAction, p.log)
+		} else {
+			p.encryptor = internalcrypto.NewNoopEncryptor()
+		}
 	}
 
 	if p.sequenceIDGenerator == nil {

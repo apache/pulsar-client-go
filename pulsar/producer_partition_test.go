@@ -1351,6 +1351,67 @@ func (r *reconnectTestRPC) RequestOnCnx(ctx context.Context, cnx internal.Connec
 	return r.closeTestRPC.RequestOnCnx(ctx, cnx, id, cmd, msg)
 }
 
+// gatedReconnectRPC is reconnectTestRPC with a PRODUCER command that is answered only after release is closed.
+type gatedReconnectRPC struct {
+	reconnectTestRPC
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *gatedReconnectRPC) RequestOnCnx(ctx context.Context, cnx internal.Connection, id uint64,
+	cmd pb.BaseCommand_Type, msg proto.Message) (*internal.RPCResult, error) {
+	if cmd == pb.BaseCommand_PRODUCER {
+		close(r.entered)
+		<-r.release
+	}
+	return r.reconnectTestRPC.RequestOnCnx(ctx, cnx, id, cmd, msg)
+}
+
+// Regression for #1780: the reconnect goroutine handles the broker's answer while the event loop serializes a message
+// and the application calls Name(). Both read the producer name, and the event loop also reads the encryptor, so the
+// reconnect must not write them. The race detector reports it if it does.
+func TestReconnectWhileSendingDoesNotRace(t *testing.T) {
+	// reconnectTestRPC always answers with the name "test".
+	for _, tc := range []struct {
+		name         string
+		producerName string
+	}{
+		{"broker returns the same name", "test"},
+		{"broker returns another name", "original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newNonBatchingTestProducer(t, 1)
+			p.producerName = tc.producerName
+			p.backOffPolicyFunc = backoff.NewDefaultBackoff
+			conn := &countingWriteConnection{}
+			p._setConn(conn)
+			rpc := &gatedReconnectRPC{
+				reconnectTestRPC: reconnectTestRPC{cnx: conn},
+				entered:          make(chan struct{}),
+				release:          make(chan struct{}),
+			}
+			p.client.rpcClient = rpc
+			p.client.cnxPool = &grabConnMockPool{cnx: conn}
+			startEventLoop(p)
+			defer p.Close()
+
+			p.ConnectionClosed(conn, nil)
+			awaitSignal(t, rpc.entered, "the reconnect to send the PRODUCER command")
+
+			// SendAsync comes before the release: its state check would otherwise order the send after the reconnect.
+			p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("queued")},
+				func(MessageID, *ProducerMessage, error) {})
+			close(rpc.release)
+			require.Equal(t, tc.producerName, p.Name())
+
+			require.Eventually(t, func() bool {
+				return p.getProducerState() == producerReady && conn.writes.Load() == 1
+			}, 5*time.Second, time.Millisecond, "the producer did not reconnect and write the message")
+			require.Equal(t, tc.producerName, p.Name())
+		})
+	}
+}
+
 // peekSignalQueue signals peeked on each Peek until stop is closed, so a test can follow the polls of the send
 // timeout.
 type peekSignalQueue struct {
