@@ -135,8 +135,6 @@ All notable changes to this project will be documented in this file.
 * @dragonknightk made their first contribution in [#1733](https://github.com/apache/pulsar-client-go/pull/1733)
 * @kaminski-dev made their first contribution in [#1625](https://github.com/apache/pulsar-client-go/pull/1625)
 
-[Full Changelog](https://github.com/apache/pulsar-client-go/compare/v0.21.0...v0.22.0)
-
 [0.21.0] 2026-07-15
 
 ## What's Changed
