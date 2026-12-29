@@ -59,6 +59,9 @@ type consumer struct {
 	disableForceTopicCreation bool
 
 	paused atomic.Bool
+	// pauseMu makes changing paused and applying it to the partition consumers one step, so that
+	// a partition consumer added in the meantime cannot keep an outdated state.
+	pauseMu sync.Mutex
 
 	// channel used to deliver message to clients
 	messageCh chan ConsumerMessage
@@ -388,6 +391,8 @@ func (c *consumer) Name() string {
 }
 
 func (c *consumer) Pause() {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
 	c.paused.Store(true)
 	for _, pc := range c.partitionConsumers() {
 		pc.pause()
@@ -395,6 +400,8 @@ func (c *consumer) Pause() {
 }
 
 func (c *consumer) Resume() {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
 	c.paused.Store(false)
 	for _, pc := range c.partitionConsumers() {
 		pc.resume()
@@ -523,6 +530,7 @@ func (c *consumer) internalTopicSubscribeToPartitions() error {
 		return err
 	}
 
+	c.pauseMu.Lock()
 	c.consumers.Store(append([]*partitionConsumer(nil), newConsumers...))
 	for partitionIdx := startPartition; partitionIdx < newNumPartitions; partitionIdx++ {
 		if c.paused.Load() {
@@ -530,6 +538,7 @@ func (c *consumer) internalTopicSubscribeToPartitions() error {
 		}
 		newConsumers[partitionIdx].startDispatcher()
 	}
+	c.pauseMu.Unlock()
 	if newNumPartitions < oldNumPartitions {
 		c.metrics.ConsumersPartitions.Set(float64(newNumPartitions))
 	} else {
