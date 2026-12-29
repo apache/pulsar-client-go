@@ -186,3 +186,21 @@ func TestMessageStringOnBatchMessage(t *testing.T) {
 
 	assert.Equal(t, "1:2:4:3", id.String())
 }
+
+func TestMessageGetSchemaValue(t *testing.T) {
+	payload := []byte("hello")
+	for name, msg := range map[string]*message{
+		"configured schema": {payLoad: payload, schema: NewBytesSchema(nil)},
+		"versioned schema": {
+			payLoad:         payload,
+			schemaVersion:   []byte{1},
+			schemaInfoCache: &schemaInfoCache{cache: map[string]Schema{"01": NewBytesSchema(nil)}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var value []byte
+			assert.NoError(t, msg.GetSchemaValue(&value))
+			assert.Equal(t, payload, value)
+		})
+	}
+}
