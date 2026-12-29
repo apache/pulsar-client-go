@@ -1564,6 +1564,175 @@ func TestUnsubscribeReleasesPartitionConsumer(t *testing.T) {
 	pc.Close()
 }
 
+// newConsumerWithInFlightUnsubscribe builds a consumer with one partition consumer whose UNSUBSCRIBE request
+// blocks in the RPC client until release is called, and then fails with unsubscribeErr (nil means success).
+// inFlight is closed once the request is in the RPC client, so the partition consumer is in consumerClosing.
+func newConsumerWithInFlightUnsubscribe(unsubscribeErr error) (
+	c *consumer, pc *partitionConsumer, rpc *grabConnSpyRPCClient, inFlight <-chan struct{}, release func()) {
+	cnx := newSpyConnection()
+	unsubscribeInFlight := make(chan struct{})
+	unsubscribeReleased := make(chan struct{})
+	var signalOnce sync.Once
+	rpc = &grabConnSpyRPCClient{
+		cnx: cnx,
+		duringUnsubscribe: func() error {
+			signalOnce.Do(func() { close(unsubscribeInFlight) })
+			<-unsubscribeReleased
+			return unsubscribeErr
+		},
+	}
+	pc = newGrabConnTestConsumer(cnx, rpc)
+	pc.eventsCh = make(chan interface{}, 10)
+	pc.closeCh = make(chan struct{})
+	pc.eventsLoopDone = make(chan struct{})
+	pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+	pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+	pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+	pc.setConsumerState(consumerReady)
+	pc.client.handlers = internal.NewClientHandlers()
+
+	go pc.runEventsLoop()
+
+	// Wrap the partition consumer in a parent consumer, the way newInternalConsumer does.
+	var partitionList atomic.Value
+	partitionList.Store([]*partitionConsumer{pc})
+	c = &consumer{
+		topic:                     pc.topic,
+		client:                    pc.client,
+		options:                   ConsumerOptions{SubscriptionName: "sub", Interceptors: defaultConsumerInterceptors},
+		consumers:                 partitionList,
+		messageCh:                 make(chan ConsumerMessage, 1),
+		closeCh:                   make(chan struct{}),
+		errorCh:                   make(chan error, 1),
+		consumerName:              "test-consumer",
+		disableForceTopicCreation: true, // the routers are not part of this test
+		stopDiscovery:             func() {},
+		log:                       log.DefaultNopLogger(),
+		metrics:                   newTestMetrics(),
+	}
+
+	var releaseOnce sync.Once
+	release = func() { releaseOnce.Do(func() { close(unsubscribeReleased) }) }
+	return c, pc, rpc, unsubscribeInFlight, release
+}
+
+// TestCloseWaitsForInFlightUnsubscribe verifies that consumer.Close() does not
+// return while a partition consumer's UNSUBSCRIBE request is still in flight.
+//
+// The events loop sets the partition consumer's state to consumerClosing and
+// keeps it there while the UNSUBSCRIBE request runs. partitionConsumer.Close()
+// used to return immediately in that state, so consumer.Close() returned while
+// the partition consumer's events loop, dispatcher and closeCh were still running.
+// An application that closes its own ConsumerOptions.MessageChannel after
+// Close() returns then gets "panic: send on closed channel" when the dispatcher
+// hands it the next prefetched message.
+// This is the regression test for https://github.com/apache/pulsar-client-go/issues/1736
+func TestCloseWaitsForInFlightUnsubscribe(t *testing.T) {
+	c, pc, _, unsubscribeInFlight, release := newConsumerWithInFlightUnsubscribe(nil)
+	defer release()
+
+	unsubscribed := make(chan error, 1)
+	go func() { unsubscribed <- c.Unsubscribe() }()
+
+	// Wait until the events loop has set the state to consumerClosing and the
+	// UNSUBSCRIBE request is in flight.
+	select {
+	case <-unsubscribeInFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the UNSUBSCRIBE request never reached the RPC client")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closed)
+	}()
+
+	// Close() must not return while the partition consumer is still running. If it
+	// does return, the partition consumer must already be closed.
+	select {
+	case <-closed:
+		select {
+		case <-pc.closeCh:
+			// The partition consumer was closed before Close() returned. Correct.
+		default:
+			t.Fatal("consumer.Close() returned while the partition consumer was still open: " +
+				"pc.closeCh is not closed and the dispatcher is still running")
+		}
+	case <-time.After(2 * time.Second):
+		// Close() is waiting for the in-progress unsubscribe. Correct.
+	}
+
+	// Let the unsubscribe finish: both calls return and the partition consumer is closed.
+	release()
+	select {
+	case err := <-unsubscribed:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Unsubscribe did not return after the UNSUBSCRIBE request was released")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the UNSUBSCRIBE request was released")
+	}
+	select {
+	case <-pc.closeCh:
+	default:
+		t.Fatal("the partition consumer is still open after Close() returned")
+	}
+}
+
+// TestCloseAfterFailedInFlightUnsubscribe verifies that consumer.Close() still closes the partition consumer when
+// the UNSUBSCRIBE request it was waiting for fails. The failed unsubscribe sets the state back to consumerReady and
+// nothing else would close the partition consumer afterwards.
+func TestCloseAfterFailedInFlightUnsubscribe(t *testing.T) {
+	unsubscribeErr := errors.New("unsubscribe failed")
+	c, pc, rpc, unsubscribeInFlight, release := newConsumerWithInFlightUnsubscribe(unsubscribeErr)
+	defer release()
+
+	unsubscribed := make(chan error, 1)
+	go func() { unsubscribed <- c.Unsubscribe() }()
+	select {
+	case <-unsubscribeInFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the UNSUBSCRIBE request never reached the RPC client")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closed)
+	}()
+
+	// Give Close() the time to run while the UNSUBSCRIBE request is in flight. The outcome does not matter here:
+	// without the fix it returns at once, with the fix it waits for the unsubscribe.
+	select {
+	case <-closed:
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case err := <-unsubscribed:
+		assert.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Unsubscribe did not return after the UNSUBSCRIBE request was released")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the UNSUBSCRIBE request was released")
+	}
+	select {
+	case <-pc.closeCh:
+	default:
+		t.Fatal("the partition consumer is still open after Close() returned")
+	}
+	assert.True(t, rpc.closeSentOnCnx.Load(), "CLOSE_CONSUMER must be sent after the unsubscribe failed")
+	assert.Equal(t, consumerState(consumerClosed), pc.getConsumerState())
+}
+
 // TestUnsubscribeWaitsForCloseToReleaseBufferedMessages verifies that unsubscribe does not return before the
 // events loop has finished closing the consumer. internalClose closes closeCh first, so that receivers blocked on
 // queueMu can finish, and only then releases the buffered messages: the caller must wait for that release.
@@ -1863,6 +2032,11 @@ type grabConnSpyRPCClient struct {
 	// simulate broker frames arriving while the RPC is in flight.
 	duringSubscribe func()
 
+	// duringUnsubscribe, when set, is called inside the UNSUBSCRIBE RPC so the
+	// test can keep the request in flight and race other operations against an
+	// unsubscribe that has not completed yet. Its error is the result of the request.
+	duringUnsubscribe func() error
+
 	// closeSentOnCnx is true if a CLOSE_CONSUMER was sent via RequestOnCnx
 	// (as opposed to RequestWithCnxKeySuffix which could pick a different connection).
 	closeSentOnCnx atomic.Bool
@@ -1899,6 +2073,11 @@ func (r *grabConnSpyRPCClient) RequestOnCnx(_ context.Context, _ internal.Connec
 		r.closeSentOnCnx.Store(true)
 		return nil, nil
 	case pb.BaseCommand_UNSUBSCRIBE:
+		if r.duringUnsubscribe != nil {
+			if err := r.duringUnsubscribe(); err != nil {
+				return nil, err
+			}
+		}
 		return &internal.RPCResult{}, nil
 	case pb.BaseCommand_SEEK:
 		return &internal.RPCResult{}, nil
