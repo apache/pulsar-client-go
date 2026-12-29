@@ -20,6 +20,8 @@ package pulsar
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -1398,5 +1400,93 @@ func TestReaderEmptyPayloadNonemptyPropsNonBatch(t *testing.T) {
 
 		assert.Equal(t, map[string]string{"key": "value"}, msg.Properties())
 		assert.Equal(t, []byte{}, msg.Payload())
+	}
+}
+
+// A reader that reconnects goes on at the first message the application has not seen, also when the dispatcher has
+// already taken that message out of the receiver queue.
+func TestReaderReconnectDeliversEachMessageOnce(t *testing.T) {
+	const numMessages = 30
+	for _, sent := range []struct {
+		name    string
+		options ProducerOptions
+	}{
+		{"unbatched", ProducerOptions{DisableBatching: true}},
+		{"batched", ProducerOptions{BatchingMaxMessages: 10, BatchingMaxPublishDelay: time.Minute}},
+		{"chunked", ProducerOptions{DisableBatching: true, EnableChunking: true, ChunkMaxMessageSize: 100}},
+	} {
+		for _, inclusive := range []bool{false, true} {
+			for _, readBefore := range []int{0, 3} {
+				name := fmt.Sprintf("%s/inclusive=%v/after %d messages", sent.name, inclusive, readBefore)
+				t.Run(name, func(t *testing.T) {
+					client, err := NewClient(ClientOptions{URL: lookupURL})
+					require.NoError(t, err)
+					defer client.Close()
+
+					topic := newTopicName()
+					options := sent.options
+					options.Topic = topic
+					producer, err := client.CreateProducer(options)
+					require.NoError(t, err)
+					defer producer.Close()
+
+					payload := func(i int) string { return fmt.Sprintf("%d-%s", i, strings.Repeat("x", 250)) }
+					var firstID MessageID
+					for i := 0; i < numMessages; i++ {
+						producer.SendAsync(context.Background(), &ProducerMessage{Payload: []byte(payload(i))},
+							func(id MessageID, _ *ProducerMessage, err error) {
+								assert.NoError(t, err)
+								if i == 0 {
+									firstID = id
+								}
+							})
+					}
+					require.NoError(t, producer.Flush())
+
+					startID, first := EarliestMessageID(), 0
+					if inclusive {
+						startID = firstID
+						if cmid, ok := firstID.(*chunkMessageID); ok {
+							startID = cmid.firstChunkID
+						}
+					}
+					r, err := client.CreateReader(ReaderOptions{
+						Topic:                   topic,
+						StartMessageID:          startID,
+						StartMessageIDInclusive: inclusive,
+					})
+					require.NoError(t, err)
+					defer r.Close()
+
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					next := func(i int) {
+						msg, err := r.Next(ctx)
+						require.NoError(t, err, "message %d", i)
+						require.Equal(t, payload(i), string(msg.Payload()))
+					}
+					for ; first < readBefore; first++ {
+						next(first)
+					}
+
+					// The dispatcher reads the queue only when it holds no message, so with one
+					// waiting in the queue it holds the next one.
+					pc := r.(*reader).c.partitionConsumers()[0]
+					require.Eventually(t, func() bool { return len(pc.queueCh) > 0 }, 10*time.Second, 10*time.Millisecond)
+
+					connection := pc.connectGen.Load()
+					makeHTTPCall(t, http.MethodPut, adminURL+"/admin/v2/persistent/public/default/"+topic+"/unload", "")
+					require.Eventually(t, func() bool {
+						pc.permitMu.Lock()
+						defer pc.permitMu.Unlock()
+						return pc.connectGen.Load() > connection && pc.permitsInitialized
+					}, 10*time.Second, 10*time.Millisecond)
+
+					for i := first; i < numMessages; i++ {
+						next(i)
+					}
+				})
+			}
+		}
 	}
 }
