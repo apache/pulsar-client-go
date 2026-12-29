@@ -104,6 +104,10 @@ func newConsumer(client *client, options ConsumerOptions) (_ Consumer, retErr er
 	}
 
 	if options.EnableZeroQueueConsumer {
+		if options.EnableAutoScaledReceiverQueueSize {
+			return nil, newError(InvalidConfiguration,
+				"ZeroQueueConsumer is not supported with EnableAutoScaledReceiverQueueSize")
+		}
 		options.ReceiverQueueSize = 0
 	}
 
