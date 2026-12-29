@@ -101,13 +101,9 @@ type batchContainer struct {
 	msgMetadata *pb.MessageMetadata
 	callbacks   []interface{}
 
-	// Sequence id of the last message added to the batch. The batch's sequence_id is the
-	// first message's, so this is what the broker needs as highest_sequence_id.
+	// Sequence id of the last message added to the batch. Flush writes it to highest_sequence_id;
+	// key-based sub-batches also use it as their outer sequence_id so interleaved keys stay ordered.
 	highestSequenceID uint64
-	// Whether Flush writes highestSequenceID to the SEND command and message metadata. Only the
-	// default builder does: key-based sub-batches can interleave sequence ids, so advertising a
-	// sub-batch's last id could make the broker drop a later sub-batch with lower ids as a duplicate.
-	setHighestSequenceID bool
 
 	compressionProvider compression.Provider
 	buffersPool         BuffersPool
@@ -168,7 +164,6 @@ func NewBatchBuilder(
 		maxMessages, maxBatchSize, maxMessageSize, producerName, producerID, compressionType,
 		level, bufferPool, metrics, logger, encryptor,
 	)
-	bc.setHighestSequenceID = true
 
 	return &bc, nil
 }
@@ -282,10 +277,8 @@ func (bc *batchContainer) Flush() *FlushBatch {
 
 	bc.msgMetadata.NumMessagesInBatch = proto.Int32(int32(bc.numMessages))
 	bc.cmdSend.Send.NumMessages = proto.Int32(int32(bc.numMessages))
-	if bc.setHighestSequenceID {
-		bc.msgMetadata.HighestSequenceId = proto.Uint64(bc.highestSequenceID)
-		bc.cmdSend.Send.HighestSequenceId = proto.Uint64(bc.highestSequenceID)
-	}
+	bc.msgMetadata.HighestSequenceId = proto.Uint64(bc.highestSequenceID)
+	bc.cmdSend.Send.HighestSequenceId = proto.Uint64(bc.highestSequenceID)
 
 	uncompressedSize := bc.buffer.ReadableBytes()
 	bc.msgMetadata.UncompressedSize = &uncompressedSize

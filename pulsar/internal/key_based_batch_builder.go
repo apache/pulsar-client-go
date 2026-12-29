@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/apache/pulsar-client-go/pulsar/internal/compression"
 	"github.com/apache/pulsar-client-go/pulsar/internal/crypto"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
@@ -202,20 +204,30 @@ func (bc *keyBasedBatchContainer) FlushBatches() []*FlushBatch {
 	bc.log.Debug("keyBasedBatchContainer flush: messages: ", bc.numMessages)
 	bc.batches.l.RLock()
 	defer bc.batches.l.RUnlock()
-	flushBatches := make([]*FlushBatch, 0, len(bc.batches.containers))
+	containers := make([]*batchContainer, 0, len(bc.batches.containers))
 	for _, container := range bc.batches.containers {
-		batch := container.Flush()
-		if batch == nil {
+		if container.numMessages == 0 {
 			continue
 		}
-		flushBatches = append(flushBatches, batch)
+		containers = append(containers, container)
+	}
+	// Interleaved keys can span overlapping sequence id ranges (for example A: [0, 2], B: [1]).
+	// Sort sub-batches by their last sequence id and write that id to both sequence_id and
+	// highest_sequence_id so frames arrive in increasing order for broker deduplication.
+	sort.Slice(containers, func(i, j int) bool {
+		return containers[i].highestSequenceID < containers[j].highestSequenceID
+	})
+
+	flushBatches := make([]*FlushBatch, 0, len(containers))
+	for _, container := range containers {
+		container.msgMetadata.SequenceId = proto.Uint64(container.highestSequenceID)
+		container.cmdSend.Send.SequenceId = proto.Uint64(container.highestSequenceID)
+		if batch := container.Flush(); batch != nil {
+			flushBatches = append(flushBatches, batch)
+		}
 	}
 
 	bc.reset()
-	// Sort items by sequenceID
-	sort.Slice(flushBatches, func(i, j int) bool {
-		return flushBatches[i].SequenceID < flushBatches[j].SequenceID
-	})
 	return flushBatches
 }
 
