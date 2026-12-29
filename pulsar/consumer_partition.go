@@ -2499,12 +2499,11 @@ func (pc *partitionConsumer) dispatcher() {
 					nextMessageInQueue = toTrackingMessageID(m[0].msgID)
 				}
 				pc.releasePrefetched(m)
-				if pc.options.autoReceiverQueueSize {
-					pc.incomingMessages.Sub(int32(len(m)))
-				}
+				pc.releaseMessages(m)
 			}
 
 			pc.releasePrefetched(messages)
+			pc.releaseMessages(messages)
 			messages = nil
 
 			clearQueueCb(nextMessageInQueue)
