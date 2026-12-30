@@ -25,17 +25,16 @@ TEST_LOG=/tmp/test-log-$(date +%s).log
 : "${TEST_RACE:=1}"
 : "${TEST_COVERAGE:=0}"
 
-# Build the test command dynamically
-TEST_CMD="go test"
+TEST_FLAGS=()
 if [ "$TEST_RACE" = "1" ]; then
-    TEST_CMD="$TEST_CMD -race"
+    TEST_FLAGS+=(-race)
 fi
 if [ "$TEST_COVERAGE" = "1" ]; then
-    TEST_CMD="$TEST_CMD -coverprofile=/tmp/coverage"
+    TEST_FLAGS+=(-coverprofile=/tmp/coverage)
 fi
-TEST_CMD="$TEST_CMD -timeout=5m -tags clustered -v -run 'Test.*ClusteredTestSuite|TestTransactionDisabled' -v ./pulsar"
 
-$TEST_CMD 2>&1 | tee $TEST_LOG
+go test "${TEST_FLAGS[@]}" -timeout=5m -tags clustered -v \
+    -run 'Test.*ClusteredTestSuite|TestTransactionDisabled' ./pulsar 2>&1 | tee "$TEST_LOG"
 retval=$?
 if [ $retval -ne 0 ]; then
     # Make it easier to find out which test failed
