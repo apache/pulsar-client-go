@@ -59,12 +59,25 @@ type readerConfig struct {
 	schema            pulsar.Schema
 }
 
+// exclusiveStart returns the id to give to a v4 reader so that it starts after start.
+//
+// The id of a message that is not in a batch has no batch index in Java, which reads back as -1,
+// while the v4 reader numbers the message 0 when it receives it. It compares the two to find the
+// messages up to its start, so with -1 it would deliver the message again. The sentinels, and an id
+// without an entry, name no message and stay as they are.
+func exclusiveStart(start pulsar.MessageID) pulsar.MessageID {
+	if start.BatchIdx() >= 0 || start.EntryID() < 0 || isLatestID(start) {
+		return start
+	}
+	return pulsar.NewMessageID(start.LedgerID(), start.EntryID(), 0, start.PartitionIdx())
+}
+
 // segmentReaderOptions returns the v4 options of a reader of seg that starts after start.
 func segmentReaderOptions(cfg readerConfig, seg readerSegment, start pulsar.MessageID) pulsar.ReaderOptions {
 	o := pulsar.ReaderOptions{
 		Topic:                   seg.attachTopic,
 		Name:                    fmt.Sprintf("%s-seg-%d", cfg.name, seg.id),
-		StartMessageID:          start,
+		StartMessageID:          exclusiveStart(start),
 		StartMessageIDInclusive: false,
 		ReceiverQueueSize:       cfg.receiverQueueSize,
 		Schema:                  cfg.schema,
