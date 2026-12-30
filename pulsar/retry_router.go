@@ -119,7 +119,10 @@ func (r *retryRouter) run() {
 					rm.consumerMsg.Consumer.Nack(rm.consumerMsg)
 				} else {
 					r.log.WithField("msgID", msgID).Debug("Succeed to send message to RLQ")
-					rm.consumerMsg.Consumer.AckID(msgID)
+					// The Producer ack might be coming from the connection go-routine that
+					// is also used by the consumer. In that case we would get a dead-lock
+					// if we'd try to ack. Same as the DLQ router.
+					go rm.consumerMsg.Consumer.AckID(msgID)
 				}
 			})
 
