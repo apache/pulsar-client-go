@@ -340,6 +340,118 @@ func TestCloseReleasesMemoryOfBufferedMessages(t *testing.T) {
 	}
 }
 
+// TestClearReceiverQueueReleasesMemoryReservations verifies that, with the auto-scaled receiver
+// queue, clearing the receiver queue on reconnect or seek releases both memory reservations and
+// incomingMessages for the dispatcher-held local batch and any batches queued in queueCh.
+func TestClearReceiverQueueReleasesMemoryReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		consumeBeforeClear int
+		clear              func(t *testing.T, pc *partitionConsumer)
+		waitPermitsAfter   bool
+	}{
+		{
+			name: "reconnect",
+			clear: func(_ *testing.T, pc *partitionConsumer) {
+				pc.reconnectToBroker(nil)
+			},
+			waitPermitsAfter: true,
+		},
+		{
+			name:               "reconnectWithPartiallyDispatchedBatch",
+			consumeBeforeClear: 3,
+			clear: func(_ *testing.T, pc *partitionConsumer) {
+				pc.reconnectToBroker(nil)
+			},
+			waitPermitsAfter: true,
+		},
+		{
+			name: "seek",
+			clear: func(t *testing.T, pc *partitionConsumer) {
+				require.NoError(t, pc.Seek(EarliestMessageID()))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brokerURL, err := url.Parse("pulsar://localhost:6650")
+			require.NoError(t, err)
+			cnx := newSpyConnection()
+			rpc := &grabConnSpyRPCClient{
+				cnx: cnx,
+				lookupResult: &internal.LookupResult{
+					LogicalAddr:  brokerURL,
+					PhysicalAddr: brokerURL,
+				},
+			}
+			memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
+			c := &client{
+				cnxPool:   &grabConnMockPool{cnx: cnx},
+				rpcClient: rpc,
+				log:       log.DefaultNopLogger(),
+				memLimit:  memLimit,
+			}
+			messageCh := make(chan ConsumerMessage)
+			opts := &partitionConsumerOpts{
+				topic:                 "persistent://public/default/test",
+				subscription:          "sub",
+				autoReceiverQueueSize: true,
+				receiverQueueSize:     1000,
+			}
+			pc, err := newPartitionConsumer(nil, c, opts, messageCh, &dlqRouter{}, newTestMetrics(), true)
+			require.NoError(t, err)
+			t.Cleanup(pc.Close)
+
+			waitPermitsInitialized := func() {
+				require.Eventually(t, func() bool {
+					pc.permitMu.Lock()
+					defer pc.permitMu.Unlock()
+					return pc.permitsInitialized
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			// Wait for the initial connectedCh event so it does not drop the first test batch.
+			waitPermitsInitialized()
+
+			// Deliver the first batch and let the dispatcher pull it into its local slice.
+			require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+			require.Eventually(t, func() bool { return len(pc.queueCh) == 0 },
+				5*time.Second, 10*time.Millisecond)
+
+			for i := 0; i < tc.consumeBeforeClear; i++ {
+				<-messageCh
+			}
+			remainingLocal := 10 - tc.consumeBeforeClear
+			wantLocalBytes := int64(remainingLocal * 5)
+			require.Eventually(t, func() bool {
+				return memLimit.CurrentUsage() == wantLocalBytes &&
+					pc.incomingMessages.Load() == int32(remainingLocal)
+			}, 5*time.Second, 10*time.Millisecond)
+
+			// Deliver a second batch; it remains buffered in queueCh while the dispatcher blocks on messageCh.
+			require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+			require.Len(t, pc.queueCh, 1)
+			require.Equal(t, wantLocalBytes+50, memLimit.CurrentUsage())
+			require.Equal(t, int32(remainingLocal+10), pc.incomingMessages.Load())
+
+			tc.clear(t, pc)
+
+			assert.Empty(t, pc.queueCh)
+			assert.Zero(t, memLimit.CurrentUsage())
+			assert.Zero(t, pc.incomingMessages.Load())
+
+			if tc.waitPermitsAfter {
+				// Let the reconnect's connectedCh event run as well to verify there is no double-release.
+				waitPermitsInitialized()
+				assert.Zero(t, memLimit.CurrentUsage())
+				assert.Zero(t, pc.incomingMessages.Load())
+			}
+
+			pc.Close()
+			assert.Zero(t, memLimit.CurrentUsage())
+			assert.Zero(t, pc.incomingMessages.Load())
+		})
+	}
+}
+
 // TestDispatcherDoesNotSendAfterConsumerClose verifies that once Close() has
 // returned, the dispatcher never sends to the application's MessageChannel
 // again: an application that supplied its own MessageChannel may close it
