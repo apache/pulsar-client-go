@@ -19,6 +19,7 @@ package pulsarv5
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"slices"
@@ -30,6 +31,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 )
 
 // The test keys of end-to-end encryption.
@@ -222,6 +226,47 @@ func TestCheckpointConsumerEarliestAndLatest(t *testing.T) {
 		assert.ElementsMatch(t, second, got, "%s receives the new messages", cc.Name())
 		requireCheckpointKeyOrder(t, got)
 		requireNoCheckpointMessage(t, cc, cc.Name()+" receives nothing else")
+	}
+}
+
+// TestCheckpointConsumerRestoresUnbatchedJavaPosition resumes from the position of a message that is
+// not in a batch, as Java writes it, without a batch index, and as Go does.
+func TestCheckpointConsumerRestoresUnbatchedJavaPosition(t *testing.T) {
+	ctx := testContext(t)
+	c := newTestClient(t)
+	topic := newTopicName(t, "checkpoint-unbatched")
+	createScalableTopic(t, topic, 1)
+	p := newStringProducer(ctx, t, c, topic)
+	for _, v := range []string{"a", "b", "c"} {
+		_, err := p.Send(ctx, &ProducerMessage[string]{Key: "key", Value: v})
+		require.NoError(t, err)
+	}
+
+	first := newStringCheckpointConsumer(ctx, t, c,
+		CheckpointConsumerOptions{Topic: topic, StartPosition: EarliestCheckpoint()})
+	receiveCheckpoint(t, first, 2)
+	positions := first.Checkpoint().positions
+	require.Len(t, positions, 1)
+	for seg, id := range positions {
+		for name, index := range map[string]*int32{"java": nil, "go": proto.Int32(0)} {
+			t.Run(name, func(t *testing.T) {
+				position, err := proto.Marshal(&pb.MessageIdData{
+					LedgerId:   proto.Uint64(uint64(id.LedgerID())),
+					EntryId:    proto.Uint64(uint64(id.EntryID())),
+					BatchIndex: index,
+				})
+				require.NoError(t, err)
+				b := binary.BigEndian.AppendUint32([]byte{checkpointTypeRegular}, 1)
+				b = binary.BigEndian.AppendUint64(b, uint64(seg))
+				cp, err := ParseCheckpoint(appendBlock(b, position))
+				require.NoError(t, err)
+
+				resumed := newStringCheckpointConsumer(ctx, t, c,
+					CheckpointConsumerOptions{Topic: topic, StartPosition: cp})
+				got := streamValues(t, receiveCheckpoint(t, resumed, 1))
+				assert.Equal(t, []string{"c"}, got, "the message after the checkpoint is received")
+			})
+		}
 	}
 }
 

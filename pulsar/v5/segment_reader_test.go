@@ -26,6 +26,24 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 )
 
+func TestSegmentReaderStartsAfterUnbatchedMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		start, want pulsar.MessageID
+	}{
+		{"no batch index", pulsar.NewMessageID(10, 20, -1, 3), pulsar.NewMessageID(10, 20, 0, 3)},
+		{"batch index", pulsar.NewMessageID(10, 20, 4, 3), pulsar.NewMessageID(10, 20, 4, 3)},
+		{"no entry", pulsar.NewMessageID(10, -1, -1, 0), pulsar.NewMessageID(10, -1, -1, 0)},
+		{"earliest", pulsar.EarliestMessageID(), pulsar.EarliestMessageID()},
+		{"latest", pulsar.LatestMessageID(), pulsar.LatestMessageID()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := segmentReaderOptions(readerConfig{}, readerSegment{}, tt.start)
+			assert.Equal(t, tt.want.Serialize(), got.StartMessageID.Serialize())
+		})
+	}
+}
+
 func TestSegmentReaderOptions(t *testing.T) {
 	cfg := readerConfig{
 		name:              "r",
