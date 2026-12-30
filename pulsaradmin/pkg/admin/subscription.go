@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -466,12 +467,9 @@ func getIndividualMsgsFromBatch(topic utils.TopicName, msgID *utils.MessageID, d
 			return nil, err
 		}
 
-		if len(singleMeta.Properties) > 0 {
-			for _, v := range singleMeta.Properties {
-				k := *v.Key
-				property := *v.Value
-				properties[k] = property
-			}
+		msgProperties := maps.Clone(properties)
+		for _, property := range singleMeta.Properties {
+			msgProperties[*property.Key] = *property.Value
 		}
 
 		// payload
@@ -484,7 +482,7 @@ func getIndividualMsgsFromBatch(topic utils.TopicName, msgID *utils.MessageID, d
 			Topic:      topic.String(),
 			MessageID:  *msgID,
 			Payload:    singlePayload,
-			Properties: properties,
+			Properties: msgProperties,
 		})
 	}
 
