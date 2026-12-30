@@ -19,6 +19,7 @@ package admin
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"sync"
@@ -28,8 +29,41 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin/config"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/utils"
+	"github.com/golang/protobuf/proto" //nolint:staticcheck
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestGetIndividualMsgsFromBatchProperties(t *testing.T) {
+	var data []byte
+	for _, properties := range [][]*utils.KeyValue{
+		{
+			{Key: proto.String("id"), Value: proto.String("1")},
+			{Key: proto.String("first"), Value: proto.String("only")},
+		},
+		{{Key: proto.String("id"), Value: proto.String("2")}},
+		nil,
+	} {
+		meta, err := proto.Marshal(&utils.SingleMessageMetadata{
+			Properties:  properties,
+			PayloadSize: proto.Int32(0),
+		})
+		require.NoError(t, err)
+		data = binary.BigEndian.AppendUint32(data, uint32(len(meta)))
+		data = append(data, meta...)
+	}
+
+	batchProperties := map[string]string{BatchHeader: "3", "id": "batch"}
+	messages, err := getIndividualMsgsFromBatch(utils.TopicName{}, &utils.MessageID{}, data, batchProperties)
+	require.NoError(t, err)
+	require.Len(t, messages, 3)
+	assert.Equal(t, map[string]string{BatchHeader: "3", "id": "1", "first": "only"}, messages[0].Properties)
+	assert.Equal(t, map[string]string{BatchHeader: "3", "id": "2"}, messages[1].Properties)
+	assert.Equal(t, map[string]string{BatchHeader: "3", "id": "batch"}, messages[2].Properties)
+
+	messages[2].Properties["id"] = "changed"
+	assert.Equal(t, "batch", batchProperties["id"])
+}
 
 func TestGetMessagesByID(t *testing.T) {
 
