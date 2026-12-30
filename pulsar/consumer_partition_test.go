@@ -462,6 +462,7 @@ func TestUndecryptedMessageReservesMemory(t *testing.T) {
 func newMemoryTestSegmentConsumer() (*partitionConsumer, internal.MemoryLimitController) {
 	memLimit := internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold)
 	pc := &partitionConsumer{
+		ctx:                  context.Background(),
 		client:               &client{memLimit: memLimit},
 		queueCh:              make(chan []*message, 10),
 		messageCh:            make(chan ConsumerMessage),
