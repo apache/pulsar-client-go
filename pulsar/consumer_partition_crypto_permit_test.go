@@ -24,6 +24,7 @@ import (
 
 	pulsarcrypto "github.com/apache/pulsar-client-go/pulsar/crypto"
 	"github.com/apache/pulsar-client-go/pulsar/internal"
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,4 +73,19 @@ func TestDecryptFailureFailReturnsPermit(t *testing.T) {
 		assert.Error(t, err)
 	}
 	assert.Equal(t, int32(receiverQueueSize), pc.availablePermits.get())
+
+	// A producer-batched entry arrives as one MESSAGE command but the broker
+	// charged one permit for each message in the batch, so a failed batch of 10
+	// must return all 10 permits, not one.
+	err := pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10))
+	assert.Error(t, err)
+	assert.Equal(t, int32(receiverQueueSize+10), pc.availablePermits.get())
+
+	// For a partly acknowledged batch the broker charged only the messages
+	// still pending: the set bits of the ack set.
+	ackSet := int64(1 | 1<<2 | 1<<9)
+	err = pc.MessageReceived(&pb.CommandMessage{AckSet: []int64{ackSet}},
+		internal.NewBufferWrapper(rawBatchMessage10))
+	assert.Error(t, err)
+	assert.Equal(t, int32(receiverQueueSize+10+3), pc.availablePermits.get())
 }
