@@ -1869,9 +1869,15 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	return nil
 }
 
-// enqueueMessages hands the messages to the dispatcher. When the consumer has closed, nothing will
+// enqueueMessages hands the messages, those of one entry, to the dispatcher, with the first chunk of
+// the earliest chunked message that is incomplete, if any. When the consumer has closed, nothing will
 // ever consume them, so their reserved memory is released here instead.
 func (pc *partitionConsumer) enqueueMessages(messages []*message) {
+	if first := pc.chunkedMsgCtxMap.oldestFirstChunkID(); first != nil {
+		for _, msg := range messages {
+			msg.incompleteChunkID = first
+		}
+	}
 	pc.queueMu.RLock()
 	defer pc.queueMu.RUnlock()
 	if pc.queueClosed {
@@ -1964,6 +1970,11 @@ func (pc *partitionConsumer) processMessageChunk(compressedPayload internal.Buff
 	// discard message if chunk is out-of-order
 	ctx := pc.chunkedMsgCtxMap.get(uuid)
 	if ctx == nil || ctx.chunkedMsgBuffer == nil || chunkID != ctx.lastChunkedMsgID+1 {
+		if chunkID == numChunks-1 {
+			// The application, which returns the permit of a last chunk when it takes the message, never
+			// takes one for this chunk. The permits of the other chunks have returned above.
+			pc.availablePermits.inc()
+		}
 		// Filter and ack duplicated chunks instead of discard ctx.
 		// For example:
 		//     Chunk-1 sequence ID: 0, chunk ID: 0, msgID: 1:1
@@ -3602,6 +3613,23 @@ func (c *chunkedMsgCtxMap) get(uuid string) *chunkedMsgCtx {
 		return nil
 	}
 	return c.chunkedMsgCtxs[uuid]
+}
+
+// oldestFirstChunkID returns the id of the earliest first chunk among the chunked messages that are
+// incomplete, or nil if there is none, as for a nil c.
+func (c *chunkedMsgCtxMap) oldestFirstChunkID() *messageID {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var oldest *messageID
+	for _, ctx := range c.chunkedMsgCtxs {
+		if id := ctx.firstChunkID(); id != nil && (oldest == nil || oldest.greater(id)) {
+			oldest = id
+		}
+	}
+	return oldest
 }
 
 func (c *chunkedMsgCtxMap) remove(uuid string) {

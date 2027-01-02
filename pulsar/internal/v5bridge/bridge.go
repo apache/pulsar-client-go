@@ -124,6 +124,11 @@ var (
 	// partition consumer to probe.
 	HasNextOrErr      func(reader any) (bool, error)
 	MessageSequenceID func(msg any) (int64, bool)
+	// IncompleteChunkID takes a pulsar.Message that a consumer received, and returns the
+	// pulsar.MessageID of the earliest first chunk among the chunked messages that were incomplete
+	// when it arrived: a reader that starts after that chunk cannot deliver them. It reports false if
+	// there was none, and for anything else.
+	IncompleteChunkID func(msg any) (any, bool)
 	// KeyBase64Encoded reports whether msg, a pulsar.Message that a consumer received, has a key
 	// that is the base64 text of a binary key (partition_key_b64_encoded); false for anything else.
 	KeyBase64Encoded func(msg any) bool

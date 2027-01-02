@@ -322,6 +322,9 @@ type message struct {
 	conn                internal.Connection
 	isNullValue         bool
 	sequenceID          int64
+	// incompleteChunkID is the id of the earliest first chunk among the chunked messages that were
+	// incomplete when the message arrived; nil if there was none.
+	incompleteChunkID *messageID
 }
 
 func (msg *message) Topic() string {

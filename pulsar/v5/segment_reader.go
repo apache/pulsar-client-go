@@ -37,6 +37,9 @@ type segmentReader interface {
 	// ReachedEndOfTopic reports whether the broker told the reader that it has read every message
 	// of its segment, which is sealed.
 	ReachedEndOfTopic() bool
+	// IncompleteChunkID returns the id of the earliest first chunk among the chunked messages that
+	// were incomplete when m, which Next returned, arrived; nil if there was none.
+	IncompleteChunkID(m pulsar.Message) pulsar.MessageID
 	Close()
 }
 
@@ -77,7 +80,7 @@ func segmentReaderOptions(cfg readerConfig, seg readerSegment, start pulsar.Mess
 	return o
 }
 
-// v4SegmentReader adds HasNextOrErr and ReachedEndOfTopic to a v4 reader.
+// v4SegmentReader adds HasNextOrErr, ReachedEndOfTopic and IncompleteChunkID to a v4 reader.
 type v4SegmentReader struct {
 	pulsar.Reader
 }
@@ -89,6 +92,13 @@ func (r v4SegmentReader) HasNextOrErr() (bool, error) {
 
 func (r v4SegmentReader) ReachedEndOfTopic() bool {
 	return v5bridge.ReachedEndOfTopic(r.Reader)
+}
+
+func (r v4SegmentReader) IncompleteChunkID(m pulsar.Message) pulsar.MessageID {
+	if id, ok := v5bridge.IncompleteChunkID(m); ok {
+		return id.(pulsar.MessageID)
+	}
+	return nil
 }
 
 // openSegmentReader opens a reader of seg that starts after start.

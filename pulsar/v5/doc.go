@@ -197,6 +197,13 @@
 // so its messages can be delivered again. Checkpoint still answers after Close, so an application
 // can close the consumer and then store the final checkpoint.
 //
+// A message that was published in chunks is delivered once its last chunk arrives, which can be after
+// other messages. While it is incomplete, the checkpoint stays before its first chunk, so that it is
+// not lost: a consumer that resumes from such a checkpoint receives the messages received since that
+// chunk again, and possibly those of the entry right before it. If the last chunk never arrives, the
+// consumer discards the incomplete message after up to a minute, and the checkpoint moves on with the
+// next message.
+//
 // In the example, process, store and load stand for the application's own functions:
 //
 //	c, err := pulsarv5.NewCheckpointConsumer(ctx, client, pulsarv5.StringSchema(),
