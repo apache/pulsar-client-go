@@ -165,23 +165,7 @@ func (p packages) DownloadWithContext(ctx context.Context, packageURL, destinati
 		}
 	}
 
-	_, err = os.Open(destinationFile)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("file %s already exists, please delete "+
-				"the file first or change the file name", destinationFile)
-		}
-	}
-	file, err := os.Create(destinationFile)
-	if err != nil {
-		return err
-	}
-
-	_, err = p.pulsar.Client.GetWithOptionsWithContext(ctx, endpoint, nil, nil, false, file)
-	if err != nil {
-		return err
-	}
-	return nil
+	return p.pulsar.download(ctx, endpoint, nil, destinationFile)
 }
 
 func (p packages) Upload(packageURL, filePath, description, contact string, properties map[string]string) error {
