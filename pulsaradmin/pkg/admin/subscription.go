@@ -22,6 +22,8 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,6 +32,7 @@ import (
 
 	"github.com/golang/protobuf/proto" //nolint:staticcheck
 
+	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/rest"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/utils"
 )
 
@@ -107,10 +110,12 @@ type Subscriptions interface {
 	// subscriptions of the persistent-topic
 	ExpireAllMessagesWithContext(context.Context, utils.TopicName, int64) error
 
-	// PeekMessages peeks messages from a topic subscription
+	// PeekMessages peeks at most the given number of messages from a topic subscription.
+	// It returns fewer messages, and no error, if the backlog is shorter than that.
 	PeekMessages(utils.TopicName, string, int) ([]*utils.Message, error)
 
-	// PeekMessagesWithContext peeks messages from a topic subscription
+	// PeekMessagesWithContext peeks at most the given number of messages from a topic subscription.
+	// It returns fewer messages, and no error, if the backlog is shorter than that.
 	PeekMessagesWithContext(context.Context, utils.TopicName, string, int) ([]*utils.Message, error)
 
 	// Deprecated: Use GetMessagesByID() instead
@@ -291,14 +296,33 @@ func (s *subscriptions) PeekMessagesWithContext(
 	for n > 0 {
 		m, err := s.peekNthMessage(ctx, topic, sName, count)
 		if err != nil {
+			if isEndOfBacklog(err, count) {
+				break
+			}
 			return nil, err
 		}
+		if len(m) == 0 {
+			return nil, fmt.Errorf("no messages in the response for position %d", count)
+		}
+		// a batch can hold more messages than are still wanted
+		m = m[:min(len(m), n)]
 		msgs = append(msgs, m...)
 		n -= len(m)
 		count++
 	}
 
 	return msgs, nil
+}
+
+// isEndOfBacklog tells whether peeking at pos failed because there is no message at that position.
+// A missing topic or subscription is a 404 too, but it already shows up at the first position,
+// where only the reason tells it apart from an empty backlog.
+func isEndOfBacklog(err error, pos int) bool {
+	var restErr rest.Error
+	if !errors.As(err, &restErr) || restErr.Code != http.StatusNotFound {
+		return false
+	}
+	return pos > 1 || restErr.Reason == "Message not found"
 }
 
 func (s *subscriptions) peekNthMessage(
