@@ -1885,23 +1885,23 @@ func brokerSendError(sendError *pb.CommandSendError) error {
 // matchesSendSequenceID reports whether a send error the broker returned for sequenceID is about this item.
 // The broker answers a batch with its highest_sequence_id when the SEND carried one, and with the first
 // sequence id otherwise, as for a key-based batch.
-func (pi *pendingItem) matchesSendSequenceID(sequenceID uint64) bool {
-	return sequenceID == pi.sequenceID || sequenceID == pi.highestSequenceID
+func (i *pendingItem) matchesSendSequenceID(sequenceID uint64) bool {
+	return sequenceID == i.sequenceID || sequenceID == i.highestSequenceID
 }
 
 // refusal returns the error the broker returned for this message, or nil while the broker has not refused it.
-func (pi *pendingItem) refusal() error {
-	pi.Lock()
-	defer pi.Unlock()
-	return pi.refused
+func (i *pendingItem) refusal() error {
+	i.Lock()
+	defer i.Unlock()
+	return i.refused
 }
 
 // setRefusal remembers the error the broker returned for this message. The first refusal is kept.
-func (pi *pendingItem) setRefusal(err error) {
-	pi.Lock()
-	defer pi.Unlock()
-	if pi.refused == nil {
-		pi.refused = err
+func (i *pendingItem) setRefusal(err error) {
+	i.Lock()
+	defer i.Unlock()
+	if i.refused == nil {
+		i.refused = err
 	}
 }
 
