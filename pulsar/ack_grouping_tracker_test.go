@@ -244,6 +244,56 @@ func TestFlushAndCleanResetsSentCumulativeAck(t *testing.T) {
 	assert.False(t, tracker.isDuplicate(&messageID{ledgerID: 3, entryID: 1}))
 }
 
+// TestResetDiscardsAcksWithoutSending verifies the reset that requestSeek and
+// internalSeekByTime call once the broker confirms a seek. Acks made while the
+// seek was in flight were accepted against the position flushAndClean reset
+// before the request, so reset must drop them without sending anything; sent
+// after the seek, an ack for a message the broker redelivers moves the cursor
+// forward again for later consumers.
+func TestResetDiscardsAcksWithoutSending(t *testing.T) {
+	var acker mockAcker
+	// A ticker keeps cumulative acks pending until flush is called, as with
+	// the default options; it does not fire during the test.
+	tracker := newAckGroupingTracker(&AckGroupingOptions{MaxSize: 1000, MaxTime: 10 * time.Hour}, nil,
+		func(id MessageID) { acker.ackCumulative(id) }, func(ids []*pb.MessageIdData) { acker.ack(ids) })
+	defer tracker.close()
+
+	sent := &messageID{ledgerID: 1, entryID: 10}
+	tracker.addCumulative(sent)
+	tracker.flushAndClean()
+	assert.Equal(t, int64(1), acker.getCumulativeLedgerID())
+
+	// The position was reset before the seek, so an ack made while the seek is
+	// in flight is accepted, both cumulative and individual.
+	late := &messageID{ledgerID: 1, entryID: 4}
+	tracker.addCumulative(late)
+	tracker.add(&messageID{ledgerID: 1, entryID: 6})
+
+	// The broker confirms the seek.
+	tracker.reset()
+
+	// Nothing the late ack queued may be sent.
+	tracker.flush()
+	assert.Equal(t, int64(1), acker.getCumulativeLedgerID())
+	assert.Equal(t, 0, len(acker.getLedgerIDs()))
+
+	// The messages redelivered from the new position are not duplicates.
+	assert.False(t, tracker.isDuplicate(sent))
+	assert.False(t, tracker.isDuplicate(late))
+	assert.False(t, tracker.isDuplicate(&messageID{ledgerID: 1, entryID: 6}))
+
+	// An ack queued before another reset is discarded as well, and acks made
+	// after the reset still work.
+	tracker.addCumulative(&messageID{ledgerID: 2, entryID: 1})
+	tracker.reset()
+	tracker.flush()
+	assert.Equal(t, int64(1), acker.getCumulativeLedgerID())
+	tracker.addCumulative(&messageID{ledgerID: 2, entryID: 1})
+	tracker.flush()
+	assert.Equal(t, int64(2), acker.getCumulativeLedgerID())
+	assert.True(t, tracker.isDuplicate(&messageID{ledgerID: 2, entryID: 1}))
+}
+
 func TestDuplicateAfterClose(t *testing.T) {
 	var acker mockAcker
 	tracker := newAckGroupingTracker(&AckGroupingOptions{MaxSize: 3, MaxTime: 0}, nil,
