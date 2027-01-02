@@ -743,11 +743,17 @@ func (pc *partitionConsumer) ackIDCommon(msgID MessageID, withResponse bool, txn
 	}
 
 	if cmid, ok := msgID.(*chunkMessageID); ok {
+		if txn == nil && withResponse {
+			// Send every chunk ID in one CommandAck with a request ID and wait once.
+			// ackIDListWithResponse records the processing time and keeps the chunk
+			// tracker entry until the broker accepts the ack.
+			return pc.unAckChunksTracker.ackWithResponse(cmid)
+		}
 		pc.observeProcessingTime(cmid)
 		if txn == nil {
-			return pc.unAckChunksTracker.ack(cmid, withResponse)
+			return pc.unAckChunksTracker.ack(cmid)
 		}
-		return pc.unAckChunksTracker.ackWithTxn(cmid, txn, withResponse)
+		return pc.unAckChunksTracker.ackWithTxn(cmid, txn)
 	}
 
 	trackingID := toTrackingMessageID(msgID)
@@ -1075,7 +1081,13 @@ func (pc *partitionConsumer) AckIDList(msgIDs []MessageID) error {
 		}
 		return nil
 	}
+	return pc.ackIDListWithResponse(msgIDs)
+}
 
+// ackIDListWithResponse sends every message ID in one CommandAck with a
+// request ID and waits for the broker's answer. A chunked message ID expands to
+// its chunk IDs and stays in the chunk tracker until the broker accepts them.
+func (pc *partitionConsumer) ackIDListWithResponse(msgIDs []MessageID) error {
 	chunkedMsgIDs := make([]*chunkMessageID, 0) // we need to remove them after acknowledging
 	pendingAcks := make(map[position]*bitset.BitSet)
 	validMsgIDs := make([]MessageID, 0, len(msgIDs))
@@ -3715,22 +3727,25 @@ func (u *unAckChunksTracker) remove(cmid *chunkMessageID) {
 	delete(u.chunkIDs, *cmid)
 }
 
-func (u *unAckChunksTracker) ack(cmid *chunkMessageID, withResponse bool) error {
-	return u.ackWithTxn(cmid, nil, withResponse)
+func (u *unAckChunksTracker) ack(cmid *chunkMessageID) error {
+	return u.ackWithTxn(cmid, nil)
 }
 
-func (u *unAckChunksTracker) ackWithTxn(cmid *chunkMessageID, txn Transaction, withResponse bool) error {
+func (u *unAckChunksTracker) ackWithResponse(cmid *chunkMessageID) error {
+	if len(u.get(cmid)) == 0 {
+		return nil
+	}
+	return u.pc.ackIDListWithResponse([]MessageID{cmid})
+}
+
+func (u *unAckChunksTracker) ackWithTxn(cmid *chunkMessageID, txn Transaction) error {
 	ids := u.get(cmid)
 	for _, id := range ids {
 		var err error
-		switch {
-		case txn != nil:
-			err = u.pc.AckIDWithTxn(id, txn)
-		case withResponse:
-			// AckWithResponse waits for the broker's answer, as a non-chunked ack does.
-			err = u.pc.AckIDWithResponse(id)
-		default:
+		if txn == nil {
 			err = u.pc.AckID(id)
+		} else {
+			err = u.pc.AckIDWithTxn(id, txn)
 		}
 		if err != nil {
 			return err
