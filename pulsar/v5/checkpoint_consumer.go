@@ -47,8 +47,10 @@ type CheckpointConsumerOptions struct {
 	// StartPosition is where the consumer starts reading each segment of the topic: after the
 	// position that it holds for the segment, or at the first message of a segment that it holds
 	// no position for. A checkpoint that CheckpointConsumer.Checkpoint returned, also through Bytes
-	// and ParseCheckpoint, resumes after the messages it covers. EarliestCheckpoint starts every
-	// segment at its first message.
+	// and ParseCheckpoint, resumes after the messages it covers, except that it can deliver again
+	// the messages received while a chunked message was incomplete, and those of the entry right before
+	// it, see CheckpointConsumer.Checkpoint. EarliestCheckpoint starts every segment at its first
+	// message.
 	//
 	// The zero value is LatestCheckpoint. It covers the segments that exist when the consumer is
 	// created: each of them starts after its last message when the consumer attaches it, and the
@@ -153,6 +155,9 @@ type checkpointSegment struct {
 	// position is the position of the checkpoint; nil until the start is resolved. It is replaced,
 	// never changed in place.
 	position pulsar.MessageID
+	// received is the id of the highest message received, or the start if none: position may be
+	// before it, see resumeAfter.
+	received pulsar.MessageID
 	gone     bool // the segment does not exist
 	// lastErr is the latest failure to open the segment, to resolve its start, or to probe its
 	// reader for a message left once the segment is sealed.
@@ -163,19 +168,21 @@ type checkpointSegment struct {
 	release chan struct{}
 	sealed  bool // the segment is sealed: its reader reads it to its end, then stops
 	drained bool // the segment, sealed, has been read to its end; it is not read again
-	// last is set once the segment has been read to its end: it is the position of the last message
-	// queued from the segment, detached from the reader, which is closed for good. The position
-	// becomes last once it reaches it, so that it keeps no reference to the closed reader.
+	// last is set once the segment has been read to its end: it is the id of the last message queued
+	// from the segment, detached from the reader, which is closed for good. The position becomes last
+	// once that message is received, so that it keeps no reference to the closed reader.
 	last pulsar.MessageID
 	// cancelRead ends the reads of the open reader, which then reads in sealed mode; nil if none.
 	cancelRead context.CancelFunc
 
 	// Used only by the segment's goroutine.
 	//
-	// resume is where the reader opens after: the start, then the last message queued. It is nil
-	// once the goroutine has stopped, so that it keeps no reference to a closed reader.
-	resume  pulsar.MessageID
-	backoff *backoff // paces the retries; reset after each successful open
+	// resume is where the reader opens after: the start, then the position of the last message
+	// queued. queued is the id of that message, or the start if none, and incomplete is what its
+	// reader returned for it from IncompleteChunkID. They are nil once the goroutine has stopped, so
+	// that they keep no reference to a closed reader.
+	resume, queued, incomplete pulsar.MessageID
+	backoff                    *backoff // paces the retries; reset after each successful open
 }
 
 // NewCheckpointConsumer creates a checkpoint consumer of o.Topic, and creates the topic if it does
@@ -654,9 +661,9 @@ func (c *CheckpointConsumer[T]) Messages(ctx context.Context) iter.Seq2[*Message
 	}
 }
 
-// advance moves the position of the segment of each of ms to the message, if it is higher. A
-// message whose segment has left the target since it was queued, or whose segment was read again
-// since, moves nothing.
+// advance moves the position of the segment of each of ms to the one of the message, if the message
+// is the highest received. A message whose segment has left the target since it was queued, or whose
+// segment was read again since, moves nothing.
 func (c *CheckpointConsumer[T]) advance(ms ...*Message[T]) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -665,11 +672,11 @@ func (c *CheckpointConsumer[T]) advance(ms ...*Message[T]) {
 		if sc == nil || sc.gone || c.segs[sc.seg.id] != sc {
 			continue
 		}
-		if id := m.id.v4ID(); compareV4(id, sc.position) > 0 {
+		if id := m.id.v4ID(); compareV4(id, sc.received) > 0 {
+			sc.position, sc.received = m.resume, id
 			if sc.drained && compareV4(id, sc.last) == 0 {
-				id = sc.last // the same position, detached from the closed reader
+				sc.position, sc.received = sc.last, sc.last // detached from the closed reader
 			}
-			sc.position = id
 		}
 	}
 }
@@ -677,8 +684,13 @@ func (c *CheckpointConsumer[T]) advance(ms ...*Message[T]) {
 // Checkpoint returns the position of each segment that the consumer reads, as one atomic snapshot:
 // the position of the highest message of the segment that Receive, ReceiveBatch or Messages has
 // returned, or the position at which the segment started if none. A consumer started with the
-// checkpoint reads each segment after its position. A segment that does not exist, or whose start
-// has not been resolved yet, has no position. Checkpoint still answers after Close.
+// checkpoint reads each segment after its position. While a message that was published in chunks
+// around the highest message is not complete, the position stays before its first chunk, so that
+// the consumer started with the checkpoint receives it: that consumer then also receives again the
+// messages received since that chunk, and it can receive again those of the entry right before it. If
+// the last chunk never arrives, the consumer discards the incomplete message after up to a minute, and
+// the position moves on with the next message. A segment that does not exist, or whose start has not
+// been resolved yet, has no position. Checkpoint still answers after Close.
 func (c *CheckpointConsumer[T]) Checkpoint() Checkpoint {
 	c.mu.Lock()
 	positions := make(map[int64]pulsar.MessageID, len(c.segs))

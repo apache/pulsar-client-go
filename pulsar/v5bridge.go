@@ -153,6 +153,13 @@ func init() {
 		}
 		return m.sequenceID, true
 	}
+	v5bridge.IncompleteChunkID = func(msg any) (any, bool) {
+		m, ok := msg.(*message)
+		if !ok || m == nil || m.incompleteChunkID == nil {
+			return nil, false
+		}
+		return m.incompleteChunkID, true
+	}
 	v5bridge.KeyBase64Encoded = func(msg any) bool {
 		m, ok := msg.(*message)
 		return ok && m != nil && m.keyB64Encoded

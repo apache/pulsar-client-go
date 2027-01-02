@@ -43,18 +43,18 @@ const (
 // returns.
 func (c *CheckpointConsumer[T]) run(sc *checkpointSegment) {
 	defer c.tasks.Done()
-	defer func() { sc.resume = nil }()
+	defer func() { sc.resume, sc.queued, sc.incomplete = nil, nil, nil }()
 	start, ok := c.resolveStart(sc)
 	if !ok {
 		return
 	}
 	c.mu.Lock()
 	if sc.position == nil {
-		sc.position = start
+		sc.position, sc.received = start, start
 	}
 	held := sc.held
 	c.mu.Unlock()
-	sc.resume = start
+	sc.resume, sc.queued = start, start
 	if held && !c.awaitRelease(sc) {
 		return
 	}
@@ -182,7 +182,10 @@ func (c *CheckpointConsumer[T]) read(readCtx context.Context, sc *checkpointSegm
 			}
 			return c.readerFailed(sc, err)
 		}
-		ok, err := c.queue.pushWith(sc.ctx, func() *Message[T] { return c.build(sc, m) })
+		if compareV4(m.ID(), sc.queued) <= 0 {
+			continue // already queued: the reader opened again before an incomplete chunked message
+		}
+		ok, err := c.queue.pushWith(sc.ctx, func() *Message[T] { return c.build(sc, r, m) })
 		if err != nil || !ok {
 			return readStopped
 		}
@@ -220,35 +223,63 @@ func (c *CheckpointConsumer[T]) isSealed(sc *checkpointSegment) bool {
 	return sc.sealed
 }
 
-// build returns the message to queue for m, read from sc, and makes m the message after which the
-// reader of sc opens again. The queue calls it with its lock held, so the message that the reader
-// opens after is the last one queued. Once sc.ctx has ended, build returns nil, which drops m.
-func (c *CheckpointConsumer[T]) build(sc *checkpointSegment, m pulsar.Message) *Message[T] {
+// build returns the message to queue for m, read from sc with r, and makes m the last message queued
+// from sc, and the position of m the one after which the reader of sc opens again. The queue calls it
+// with its lock held, so that the positions follow the order of the queue. Once sc.ctx has ended,
+// build returns nil, which drops m.
+func (c *CheckpointConsumer[T]) build(sc *checkpointSegment, r segmentReader, m pulsar.Message) *Message[T] {
 	if sc.ctx.Err() != nil {
 		return nil
 	}
-	sc.resume = m.ID()
+	incomplete := r.IncompleteChunkID(m)
+	sc.resume = resumeAfter(m.ID(), incomplete, sc.resume, sc.incomplete)
+	sc.queued, sc.incomplete = m.ID(), incomplete
 	msg := newMessage(m, newMessageID(sc.seg.id, m.ID()), c.topic, c.schema, c.ws)
-	msg.source = sc
+	msg.source, msg.resume = sc, sc.resume
 	return msg
+}
+
+// resumeAfter returns the position after which a reader receives every message that follows the
+// message id in its segment. incomplete is the id of the earliest first chunk among the chunked
+// messages that were incomplete when the message arrived, nil if there was none; last and
+// lastIncomplete are the position and the incomplete of the message before it.
+//
+// That position is id itself, unless a chunked message was incomplete: its last chunk, which is its
+// place in the segment, comes after id, but a reader needs its first chunk, which comes before id.
+// The position then stays before the first chunk, so that a reader that starts there receives the
+// messages in between again.
+func resumeAfter(id, incomplete, last, lastIncomplete pulsar.MessageID) pulsar.MessageID {
+	switch {
+	case incomplete == nil:
+		return id
+	case lastIncomplete == nil || compareV4(incomplete, lastIncomplete) == 0:
+		// The message before arrived before the first chunk, or has the same position.
+		return last
+	default:
+		// An earlier chunked message has completed. The message before may have arrived after the first
+		// chunk, so its id is too late, and its position is before the earlier one, which is no longer
+		// needed. So the position moves on even while chunked messages keep overlapping.
+		return pulsar.NewMessageID(incomplete.LedgerID(), incomplete.EntryID()-1, -1, incomplete.PartitionIdx())
+	}
 }
 
 // closeReader closes r, the reader of sc. If drained, the segment, sealed, has been read to its
 // end: it is not read again while it stays in the target, the segments that were held for it
-// alone are released, and its position becomes, once it reaches the last message queued from the
-// segment, a copy that keeps no reference to r.
+// alone are released, and its position becomes, once the last message queued from the segment is
+// received, a copy of the id of that message, which keeps no reference to r: a chunked message that
+// is still incomplete never completes.
 func (c *CheckpointConsumer[T]) closeReader(sc *checkpointSegment, r segmentReader, drained bool) {
 	var last pulsar.MessageID
 	if drained {
-		last = detachedID(sc.resume)
+		last = detachedID(sc.queued)
 	}
 	c.mu.Lock()
 	cancelRead := sc.cancelRead
 	sc.cancelRead = nil
 	if drained {
 		sc.drained, sc.last = true, last
-		if compareV4(sc.position, last) == 0 {
-			sc.position = last
+		if compareV4(sc.received, last) == 0 {
+			sc.position, sc.received = last, last
 		}
 		c.releaseLocked()
 	}

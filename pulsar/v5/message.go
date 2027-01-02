@@ -36,6 +36,9 @@ type Message[T any] struct {
 	// source is the segment of a checkpoint consumer that the message was read from, whose
 	// position the message moves once received; nil for the other consumers.
 	source *checkpointSegment
+	// resume is the position that a checkpoint consumer holds for source once the message, and no
+	// later one of source, is received; nil for the other consumers.
+	resume pulsar.MessageID
 }
 
 func newMessage[T any](m pulsar.Message, id MessageID, topic string, s *Schema[T], ws *writerSchemas) *Message[T] {

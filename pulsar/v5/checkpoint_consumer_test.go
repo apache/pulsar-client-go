@@ -278,6 +278,109 @@ func TestCheckpointSegmentReopensAfterReaderLoss(t *testing.T) {
 	assert.Equal(t, map[int64]pulsar.MessageID{1: m8}, positionsIn(t, cc.Checkpoint()))
 }
 
+// While a chunked message is incomplete, the position stays before its first chunk, and it moves on
+// once the message is received. Entries: 1 m, 2 a[0], 3 m, 4 b[0], 5 m, 6 a[1], 7 m, 8 b[1].
+func TestCheckpointStaysBeforeIncompleteChunk(t *testing.T) {
+	entry := func(n int64) pulsar.MessageID { return pulsar.NewMessageID(5, n, -1, 0) }
+	a, b := entry(2), entry(4)
+	deliver := func(r *fakeSegmentReader, from int64) {
+		for _, m := range []struct {
+			id    int64
+			first pulsar.MessageID
+		}{{1, nil}, {3, a}, {5, a}, {6, b}, {7, b}, {8, nil}} {
+			switch {
+			case m.id < from:
+			case m.first == nil:
+				r.deliver(entry(m.id), "m")
+			default:
+				r.deliverInside(m.first, entry(m.id))
+			}
+		}
+	}
+	want := []struct {
+		received, position int64
+	}{{1, 1}, {3, 1}, {5, 1}, {6, 3}, {7, 3}, {8, 8}}
+
+	t.Run("checkpoint", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		cc := startTestCheckpointConsumer(t, fr, EarliestCheckpoint(), 1)
+		deliver(fr.reader(1), 0)
+		for _, w := range want {
+			m, err := cc.Receive(testContext(t))
+			require.NoError(t, err)
+			require.Equal(t, entry(w.received), m.ID().v4ID())
+			assert.Equal(t, map[int64]pulsar.MessageID{1: entry(w.position)}, positionsIn(t, cc.Checkpoint()),
+				"after entry %d", w.received)
+		}
+	})
+
+	t.Run("no message before the chunk", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		start := entry(1)
+		cc := startTestCheckpointConsumer(t, fr, newCheckpoint(map[int64]pulsar.MessageID{1: start}), 1)
+		fr.reader(1).deliverInside(a, entry(3))
+		_, err := cc.Receive(testContext(t))
+		require.NoError(t, err)
+		assert.Equal(t, map[int64]pulsar.MessageID{1: start}, positionsIn(t, cc.Checkpoint()))
+	})
+
+	t.Run("reverse advance", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		cc := startTestCheckpointConsumer(t, fr, EarliestCheckpoint(), 1)
+		deliver(fr.reader(1), 0)
+		require.Eventually(t, func() bool { return queuedCount(cc.queue) == len(want) }, queueTestWait, time.Millisecond)
+		ms, err := cc.queue.popBatch(testContext(t), len(want))
+		require.NoError(t, err)
+		cc.advance(ms[3])
+		cc.advance(ms[0])
+		assert.Equal(t, map[int64]pulsar.MessageID{1: entry(3)}, positionsIn(t, cc.Checkpoint()))
+	})
+
+	t.Run("reader loss", func(t *testing.T) {
+		fr := newFakeSegmentReaders()
+		cc := startTestCheckpointConsumer(t, fr, EarliestCheckpoint(), 1)
+		first := fr.reader(1)
+		first.deliver(entry(1), "m")
+		first.deliverInside(a, entry(3))
+		require.Eventually(t, func() bool { return queuedCount(cc.queue) == 2 }, queueTestWait, time.Millisecond)
+		first.closeOnItsOwn()
+		require.Eventually(t, func() bool { return fr.attempts(1) == 2 }, queueTestWait, time.Millisecond)
+		assert.Equal(t, entry(1), fr.startsOf(1)[1], "the reader opens again before the first chunk")
+		deliver(fr.reader(1), 3)
+		for _, w := range want {
+			m, err := cc.Receive(testContext(t))
+			require.NoError(t, err)
+			assert.Equal(t, entry(w.received), m.ID().v4ID(), "each message is delivered once")
+		}
+		assert.Equal(t, map[int64]pulsar.MessageID{1: entry(8)}, positionsIn(t, cc.Checkpoint()))
+	})
+
+	for name, receivedFirst := range map[string]bool{"drained after the receive": true, "drained before": false} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeSegmentReaders()
+			cc := startLineageConsumer(t, fr, lineageTarget(1, []int64{1, 2}, map[int64][]int64{2: {1}}, 1),
+				testProbeInterval)
+			parent := fr.reader(1)
+			parent.deliverInside(a, entry(3))
+			receive := func() {
+				_, err := cc.Receive(testContext(t))
+				require.NoError(t, err)
+			}
+			if receivedFirst {
+				receive()
+				require.Equal(t, pulsar.EarliestMessageID(), cc.Checkpoint().startFor(1))
+			}
+			parent.setEnd(true)
+			require.Eventually(t, func() bool { return fr.attempts(2) == 1 }, queueTestWait, time.Millisecond)
+			if !receivedFirst {
+				receive()
+			}
+			assert.Equal(t, entry(3), cc.Checkpoint().startFor(1),
+				"the chunked message never completes: nothing is left to read again")
+		})
+	}
+}
+
 func TestCheckpointSegmentGone(t *testing.T) {
 	fr := newFakeSegmentReaders()
 	fr.fail(2, newError(CategoryNotFound, "no such segment", nil))
@@ -1094,6 +1197,8 @@ type fakeSegmentReader struct {
 	closes   int
 	hasNexts int // the calls of HasNextOrErr
 	waiters  int // the calls of Next waiting for a message
+	// incomplete maps the id of a message to what IncompleteChunkID returns for it.
+	incomplete map[pulsar.MessageID]pulsar.MessageID
 
 	lostOnce  sync.Once
 	lost      chan struct{} // closed by closeOnItsOwn
@@ -1110,6 +1215,18 @@ func (f *fakeSegmentReader) deliver(id pulsar.MessageID, payload string) {
 	f.msgs = append(f.msgs, receivedMessage{fakeV4Message: &fakeV4Message{payload: []byte(payload)}, id: id})
 	close(f.changed)
 	f.changed = make(chan struct{})
+}
+
+// deliverInside is deliver for a message that arrives while the chunked message whose first chunk has
+// the id first is incomplete.
+func (f *fakeSegmentReader) deliverInside(first, id pulsar.MessageID) {
+	f.mu.Lock()
+	if f.incomplete == nil {
+		f.incomplete = make(map[pulsar.MessageID]pulsar.MessageID)
+	}
+	f.incomplete[id] = first
+	f.mu.Unlock()
+	f.deliver(id, "m")
 }
 
 // closeOnItsOwn makes Next fail, as v4 does once it gives up reconnecting a reader, which it then
@@ -1202,6 +1319,12 @@ func (f *fakeSegmentReader) waiting() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.waiters > 0
+}
+
+func (f *fakeSegmentReader) IncompleteChunkID(m pulsar.Message) pulsar.MessageID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.incomplete[m.ID()]
 }
 
 func (f *fakeSegmentReader) ReachedEndOfTopic() bool {
