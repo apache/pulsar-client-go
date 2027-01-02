@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1633,6 +1634,20 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 		case crypto.ConsumerCryptoFailureActionFail:
 			pc.log.Errorf("consuming message failed due to decryption err: %v", err)
 			pc.NackID(newTrackingMessageID(int64(pbMsgID.GetLedgerId()), int64(pbMsgID.GetEntryId()), 0, 0, 0, nil))
+			// The message leaves the receiver queue without being dispatched, so
+			// give back the permits the broker charged for the entry: one per set
+			// bit in the ack set of a partly acknowledged batch, otherwise one per
+			// message in the batch.
+			charged := int32(1)
+			if words := response.GetAckSet(); len(words) > 0 {
+				charged = 0
+				for _, word := range words {
+					charged += int32(bits.OnesCount64(uint64(word)))
+				}
+			} else if msgMeta.NumMessagesInBatch != nil {
+				charged = msgMeta.GetNumMessagesInBatch()
+			}
+			pc.availablePermits.add(charged)
 			return err
 		case crypto.ConsumerCryptoFailureActionDiscard:
 			pc.discardCorruptedMessage(pbMsgID, pb.CommandAck_DecryptionError)
