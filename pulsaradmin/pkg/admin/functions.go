@@ -447,26 +447,7 @@ func (f *functions) DownloadFunction(path, destinationFile string) error {
 
 func (f *functions) DownloadFunctionWithContext(ctx context.Context, path, destinationFile string) error {
 	endpoint := f.pulsar.endpoint(f.basePath, "download")
-	_, err := os.Open(destinationFile)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("file %s already exists, please delete "+
-				"the file first or change the file name", destinationFile)
-		}
-	}
-	file, err := os.Create(destinationFile)
-	if err != nil {
-		return err
-	}
-
-	tmpMap := make(map[string]string)
-	tmpMap["path"] = path
-
-	_, err = f.pulsar.Client.GetWithOptionsWithContext(ctx, endpoint, nil, tmpMap, false, file)
-	if err != nil {
-		return err
-	}
-	return nil
+	return f.pulsar.download(ctx, endpoint, map[string]string{"path": path}, destinationFile)
 }
 
 func (f *functions) DownloadFunctionByNs(destinationFile, tenant, namespace, function string) error {
@@ -481,24 +462,7 @@ func (f *functions) DownloadFunctionByNsWithContext(
 	function string,
 ) error {
 	endpoint := f.pulsar.endpoint(f.basePath, tenant, namespace, function, "download")
-	_, err := os.Open(destinationFile)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("file %s already exists, please delete "+
-				"the file first or change the file name", destinationFile)
-		}
-	}
-	file, err := os.Create(destinationFile)
-	if err != nil {
-		return err
-	}
-
-	_, err = f.pulsar.Client.GetWithOptionsWithContext(ctx, endpoint, nil, nil, false, file)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return f.pulsar.download(ctx, endpoint, nil, destinationFile)
 }
 
 func (f *functions) StartFunction(tenant, namespace, name string) error {
