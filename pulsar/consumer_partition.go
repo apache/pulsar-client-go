@@ -1417,6 +1417,11 @@ func (pc *partitionConsumer) requestSeek(msgID *messageID) error {
 	if err := pc.requestSeekWithoutClear(msgID); err != nil {
 		return err
 	}
+	// The broker has confirmed the seek. Discard any ack made while it was in
+	// flight, so it cannot be sent after the seek and move the cursor past the
+	// new position for later consumers. The seek flushed the acks pending before
+	// it; this must not send anything, since it runs on the events loop.
+	pc.ackGroupingTracker.reset()
 	// When the seek operation is successful, it indicates:
 	// 1. The broker has reset the cursor and sent a request to close the consumer on the client side.
 	//    Since this method is in the same goroutine as the reconnectToBroker,
@@ -1498,6 +1503,9 @@ func (pc *partitionConsumer) internalSeekByTime(seek *seekByTimeRequest) {
 		seek.err = err
 		return
 	}
+	// The broker has confirmed the seek: discard any ack made while it was in
+	// flight, as requestSeek does.
+	pc.ackGroupingTracker.reset()
 	pc.lastDequeuedMsg = nil
 	pc.hasSoughtByTime.Store(true)
 	pc.clearQueueAndGetNextMessage()

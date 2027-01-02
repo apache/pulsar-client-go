@@ -38,6 +38,8 @@ type ackGroupingTracker interface {
 
 	flushAndClean()
 
+	reset()
+
 	close()
 }
 
@@ -108,6 +110,9 @@ func (i *immediateAckGroupingTracker) flush() {
 func (i *immediateAckGroupingTracker) flushAndClean() {
 }
 
+func (i *immediateAckGroupingTracker) reset() {
+}
+
 func (i *immediateAckGroupingTracker) close() {
 }
 
@@ -125,6 +130,7 @@ func (*nonPersistentAckGroupingTracker) addCumulative(_ MessageID)    {}
 func (*nonPersistentAckGroupingTracker) isDuplicate(_ MessageID) bool { return false }
 func (*nonPersistentAckGroupingTracker) flush()                       {}
 func (*nonPersistentAckGroupingTracker) flushAndClean()               {}
+func (*nonPersistentAckGroupingTracker) reset()                       {}
 func (*nonPersistentAckGroupingTracker) close()                       {}
 
 func newNonPersistentAckGroupingTracker() ackGroupingTracker {
@@ -247,10 +253,7 @@ func (t *timedAckGroupingTracker) flush() {
 	if acks := t.clearPendingAcks(); len(acks) > 0 {
 		t.flushIndividual(acks)
 	}
-	if atomic.CompareAndSwapInt32(&t.cumulativeAckRequired, 1, 0) {
-		t.RLock()
-		id := t.lastCumulativeAck
-		t.RUnlock()
+	if id, ok := t.takeCumulativeAck(false); ok {
 		t.ackCumulative(id)
 	}
 }
@@ -259,13 +262,45 @@ func (t *timedAckGroupingTracker) flushAndClean() {
 	if acks := t.clearPendingAcks(); len(acks) > 0 {
 		t.flushIndividual(acks)
 	}
-	if atomic.CompareAndSwapInt32(&t.cumulativeAckRequired, 1, 0) {
-		t.Lock()
-		id := t.lastCumulativeAck
-		t.lastCumulativeAck = EarliestMessageID()
-		t.Unlock()
+	if id, ok := t.takeCumulativeAck(true); ok {
 		t.ackCumulative(id)
 	}
+}
+
+// reset forgets the cumulative ack position, the pending cumulative ack flag
+// and the pending individual acks without sending anything. requestSeek and
+// internalSeekByTime call it once the broker has confirmed a seek: an ack made
+// while the seek was in flight is accepted against the position flushAndClean
+// reset before the request, and sending it after the seek would move the
+// cursor past the new position for later consumers.
+//
+// It must not send anything: flushAndClean sends on the consumer's events
+// channel, which only the events loop drains, and the seek success path runs
+// on that loop, so calling it there can deadlock.
+func (t *timedAckGroupingTracker) reset() {
+	t.Lock()
+	defer t.Unlock()
+	t.lastCumulativeAck = EarliestMessageID()
+	atomic.StoreInt32(&t.cumulativeAckRequired, 0)
+	t.pendingAcks = make(map[position]*bitset.BitSet)
+}
+
+// takeCumulativeAck returns the cumulative ack waiting to be sent, if any, and
+// clears the flag. With reset set it also forgets the cumulative ack position,
+// whether or not one is waiting: after a seek (or close) the broker delivers
+// the messages again from a new position, so isDuplicate must not report them
+// as duplicates of the acks sent before it. Reading the position and the flag
+// under the same lock keeps a concurrent flush from sending the reset value.
+// Caller must not hold t's lock.
+func (t *timedAckGroupingTracker) takeCumulativeAck(reset bool) (MessageID, bool) {
+	t.Lock()
+	defer t.Unlock()
+	required := atomic.SwapInt32(&t.cumulativeAckRequired, 0) == 1
+	id := t.lastCumulativeAck
+	if reset {
+		t.lastCumulativeAck = EarliestMessageID()
+	}
+	return id, required
 }
 
 func (t *timedAckGroupingTracker) clearPendingAcks() map[position]*bitset.BitSet {
