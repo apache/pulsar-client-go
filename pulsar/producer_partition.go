@@ -446,6 +446,11 @@ func (p *partitionProducer) grabCnx(assignedBroker assignedBrokerTarget) error {
 	defer p.pendingQueue.Unlock()
 	p.pendingQueue.IterateUnsafe(func(item any) {
 		pi := item.(*pendingItem)
+		if pi.refusal() != nil {
+			// The broker already refused this message. It stays queued to fail at the head with the
+			// broker's error; sending it again would be refused again.
+			return
+		}
 		// when resending pending batches, we update the sendAt timestamp to record the metric.
 		pi.Lock()
 		pi.sentAt = time.Now()
@@ -1241,20 +1246,27 @@ func (p *partitionProducer) internalSingleSend(
 		return
 	}
 
-	p.writeData(buffer, sid, []interface{}{sr})
+	p.writeData(buffer, sid, sid, []interface{}{sr})
 }
 
 type pendingItem struct {
 	sync.Mutex
-	ctx            context.Context
-	cancel         context.CancelFunc
-	buffer         internal.Buffer
-	sequenceID     uint64
-	createdAt      time.Time
-	sentAt         time.Time
-	sendRequests   []interface{}
-	isDone         bool
-	flushCallbacks []func(err error)
+	ctx        context.Context
+	cancel     context.CancelFunc
+	buffer     internal.Buffer
+	sequenceID uint64
+	// highestSequenceID is the last sequence id the broker answers this item's SEND with: the
+	// highest_sequence_id the SEND carries, or sequenceID when it carries none.
+	highestSequenceID uint64
+	createdAt         time.Time
+	sentAt            time.Time
+	sendRequests      []interface{}
+	isDone            bool
+	flushCallbacks    []func(err error)
+	// refused holds the error the broker returned for this message when it arrived before the messages
+	// written before it were receipted. The message stays in pendingQueue until it reaches the head, where
+	// failRefusedHead fails it with this error. Guarded by the item's mutex.
+	refused error
 }
 
 func (p *partitionProducer) internalFlushCurrentBatch() {
@@ -1288,11 +1300,17 @@ func (p *partitionProducer) internalFlushCurrentBatch() {
 		return
 	}
 
-	p.writeData(batchData, sequenceID, callbacks)
+	p.writeData(batchData, sequenceID, batch.HighestSequenceID, callbacks)
 }
 
-func (p *partitionProducer) writeData(buffer internal.Buffer, sequenceID uint64, callbacks []interface{}) {
+func (p *partitionProducer) writeData(buffer internal.Buffer, sequenceID, highestSequenceID uint64,
+	callbacks []interface{}) {
 	now := time.Now()
+	if highestSequenceID == 0 {
+		// A single message, or a batch that carries no highest_sequence_id, is answered with its
+		// first sequence id.
+		highestSequenceID = sequenceID
+	}
 	if p.ctx.Err() != nil {
 		// Close was called, so do not send, now or on a reconnect. Close queues a close request after cancelling the
 		// context, and its teardown fails these messages before Close returns. Keep them out of pendingQueue, where a
@@ -1300,11 +1318,12 @@ func (p *partitionProducer) writeData(buffer internal.Buffer, sequenceID uint64,
 		// reconnect could reach them.
 		p.log.Debug("Skipping write to connection, producer is closing")
 		p.skippedItems = append(p.skippedItems, &pendingItem{
-			createdAt:    now,
-			sentAt:       now,
-			buffer:       buffer,
-			sequenceID:   sequenceID,
-			sendRequests: callbacks,
+			createdAt:         now,
+			sentAt:            now,
+			buffer:            buffer,
+			sequenceID:        sequenceID,
+			highestSequenceID: highestSequenceID,
+			sendRequests:      callbacks,
 		})
 		return
 	}
@@ -1322,13 +1341,14 @@ func (p *partitionProducer) writeData(buffer internal.Buffer, sequenceID uint64,
 		p.log.Debug("Skipping write to connection, producer state: ", p.getProducerState())
 	}
 	p.pendingQueue.PutUnsafe(&pendingItem{
-		ctx:          ctx,
-		cancel:       cancel,
-		createdAt:    now,
-		sentAt:       now,
-		buffer:       buffer,
-		sequenceID:   sequenceID,
-		sendRequests: callbacks,
+		ctx:               ctx,
+		cancel:            cancel,
+		createdAt:         now,
+		sentAt:            now,
+		buffer:            buffer,
+		sequenceID:        sequenceID,
+		highestSequenceID: highestSequenceID,
+		sendRequests:      callbacks,
 	})
 }
 
@@ -1344,6 +1364,10 @@ func (p *partitionProducer) failTimeoutMessages() {
 		if p.isClosingOrClosed() {
 			return
 		}
+
+		// A message the broker refused behind the head fails with the broker's error once it is at the
+		// head, even when its send timeout comes first.
+		p.failRefusedHead()
 
 		item := p.pendingQueue.Peek()
 		if item == nil {
@@ -1403,7 +1427,11 @@ func (p *partitionProducer) failTimeoutMessages() {
 			}
 
 			pi := item.(*pendingItem)
-			failPendingItem(pi, ErrSendTimeout)
+			if refused := pi.refusal(); refused != nil {
+				p.failRefusedItem(pi, refused)
+			} else {
+				failPendingItem(pi, ErrSendTimeout)
+			}
 
 			// finally reached the last view item, current iteration ends
 			if pi == lastViewItem {
@@ -1435,7 +1463,7 @@ func (p *partitionProducer) internalFlushCurrentBatches() {
 		if b.BatchData == nil {
 			continue
 		}
-		p.writeData(b.BatchData, b.SequenceID, b.Callbacks)
+		p.writeData(b.BatchData, b.SequenceID, b.HighestSequenceID, b.Callbacks)
 	}
 
 }
@@ -1844,35 +1872,99 @@ func (p *partitionProducer) enqueueSendRequest(ctx context.Context, sr *sendRequ
 	}
 }
 
-// ReceivedSendError fails the pending message the broker refused with the error the
-// broker returned, while the later pending messages stay queued for their receipts
-// and the producer stays registered on the connection.
-func (p *partitionProducer) ReceivedSendError(sendError *pb.CommandSendError) {
-	pi, ok := p.pendingQueue.Peek().(*pendingItem)
-	if !ok {
-		p.log.Warnf("Got send error %v: %s for a message that is not pending",
-			sendError.GetError(), sendError.GetMessage())
-		return
+// brokerSendError returns the error a message the broker refused fails with. It is a *Error with its own
+// Result, as the send timeout, queue-full and producer-closed failures are, so a caller can tell a permanent
+// refusal from a transient failure without matching the message text.
+func brokerSendError(sendError *pb.CommandSendError) error {
+	return &Error{
+		msg:    fmt.Sprintf("server error: %s: %s", sendError.GetError(), sendError.GetMessage()),
+		result: NotAllowedError,
 	}
-	if pi.sequenceID != sendError.GetSequenceId() {
-		p.log.Warnf("Got send error %v: %s for sequence id %d - expected: %d, ignore it",
-			sendError.GetError(), sendError.GetMessage(), sendError.GetSequenceId(), pi.sequenceID)
-		return
-	}
-	// Only the owner that removes this exact item may complete its requests. A
-	// timeout, close, or receipt may have claimed it since Peek().
-	if p.pendingQueue.CompareAndPoll(func(item any) bool {
-		return item == pi
-	}) != pi {
-		return
-	}
+}
 
-	err := fmt.Errorf("server error: %s: %s", sendError.GetError(), sendError.GetMessage())
+// matchesSendSequenceID reports whether a send error the broker returned for sequenceID is about this item.
+// The broker answers a batch with its highest_sequence_id when the SEND carried one, and with the first
+// sequence id otherwise, as for a key-based batch.
+func (pi *pendingItem) matchesSendSequenceID(sequenceID uint64) bool {
+	return sequenceID == pi.sequenceID || sequenceID == pi.highestSequenceID
+}
+
+// refusal returns the error the broker returned for this message, or nil while the broker has not refused it.
+func (pi *pendingItem) refusal() error {
+	pi.Lock()
+	defer pi.Unlock()
+	return pi.refused
+}
+
+// setRefusal remembers the error the broker returned for this message. The first refusal is kept.
+func (pi *pendingItem) setRefusal(err error) {
+	pi.Lock()
+	defer pi.Unlock()
+	if pi.refused == nil {
+		pi.refused = err
+	}
+}
+
+// ReceivedSendError fails the pending message the broker refused with the error the broker
+// returned, while the later pending messages stay queued for their receipts and the producer
+// stays registered on the connection. The broker answers a refused batch with the
+// highest_sequence_id the batch was sent with, and it can report the refusal before the receipts
+// of the messages written before it, so the whole pending queue is searched. A message behind the
+// head is remembered and failed once it reaches the head.
+func (p *partitionProducer) ReceivedSendError(sendError *pb.CommandSendError) {
+	sequenceID := sendError.GetSequenceId()
+	for _, item := range p.pendingQueue.ReadableSlice() {
+		pi, ok := item.(*pendingItem)
+		if !ok || !pi.matchesSendSequenceID(sequenceID) {
+			continue
+		}
+		pi.setRefusal(brokerSendError(sendError))
+		p.failRefusedHead()
+		return
+	}
+	p.log.Warnf("Got send error %v: %s for a message that is not pending",
+		sendError.GetError(), sendError.GetMessage())
+}
+
+// failRefusedHead fails, in order from the head, the pending messages the broker already refused. It runs
+// before ReceivedSendReceipt compares the head's sequence id with a receipt, and after ReceivedSendError
+// records a refusal, so a refused message fails with the broker's error instead of letting the receipt of
+// a later message look ahead of the head and close the connection.
+func (p *partitionProducer) failRefusedHead() {
+	for {
+		pi, ok := p.pendingQueue.Peek().(*pendingItem)
+		if !ok {
+			return
+		}
+		err := pi.refusal()
+		if err == nil {
+			return
+		}
+		// Only the owner that removes this exact item may complete its requests. A
+		// timeout, close, or receipt may have claimed it since Peek().
+		if p.pendingQueue.CompareAndPoll(func(item any) bool {
+			return item == pi
+		}) != pi {
+			return
+		}
+		p.failRefusedItem(pi, err)
+	}
+}
+
+// failRefusedItem fails the message the broker refused with the error the broker returned. Its callback
+// runs on the send error callbacks goroutine, off the connection's read goroutine, so a callback that
+// calls Close does not wait for a response only the read goroutine can receive.
+func (p *partitionProducer) failRefusedItem(pi *pendingItem, err error) {
 	p.log.Warnf("Failing message with sequence id %d: %s", pi.sequenceID, err)
-	failPendingItem(pi, err)
+	p.sendErrorCallbacks.run(err, func() {
+		failPendingItem(pi, err)
+	})
 }
 
 func (p *partitionProducer) ReceivedSendReceipt(response *pb.CommandSendReceipt) {
+	// A message the broker refused may already be at the head, from a refusal that raced with the
+	// receipt of the message before it. It fails with the broker's error, not against this receipt.
+	p.failRefusedHead()
 	pi, ok := p.pendingQueue.Peek().(*pendingItem)
 
 	if !ok {
@@ -1964,6 +2056,9 @@ func (p *partitionProducer) ReceivedSendReceipt(response *pb.CommandSendReceipt)
 	pi.Lock()
 	pi.done(nil)
 	pi.Unlock()
+
+	// The message now at the head may have been refused while this one was pending.
+	p.failRefusedHead()
 }
 
 // internalClose closes the producer on the event loop, for Close.
@@ -2244,7 +2339,11 @@ type callbackQueue struct {
 	running bool
 	id      uint64
 	current error
-	wg      sync.WaitGroup
+	// pending counts the callbacks queued that have not returned yet, the one that runs now included, and
+	// cond wakes wait once it reaches zero. A count with a condition rather than a WaitGroup, so that a
+	// connection goroutine may queue a callback while Close waits for the callbacks already queued.
+	pending int
+	cond    *sync.Cond
 }
 
 type queuedCallback struct {
@@ -2252,21 +2351,20 @@ type queuedCallback struct {
 	run func()
 }
 
-// run queues f, which reports err to the callbacks it runs. err must not be nil. The caller must not call run once
-// wait may have started: the event loop calls it, and Close waits only after the event loop has stopped sending.
+// run queues f, which reports err to the callbacks it runs. err must not be nil. The event loop and the
+// connection's read goroutine call it; Close waits for the callbacks queued before it waits.
 func (c *callbackQueue) run(err error, f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.queued = append(c.queued, queuedCallback{err: err, run: f})
+	c.pending++
 	if !c.running {
 		c.running = true
-		c.wg.Add(1)
 		go c.runQueued()
 	}
 }
 
 func (c *callbackQueue) runQueued() {
-	defer c.wg.Done()
 	id := goroutineID()
 	c.mu.Lock()
 	c.id = id
@@ -2279,6 +2377,10 @@ func (c *callbackQueue) runQueued() {
 		next.run()
 		c.mu.Lock()
 		c.current = nil
+		c.pending--
+		if c.pending == 0 && c.cond != nil {
+			c.cond.Broadcast()
+		}
 	}
 	c.queued, c.running, c.id = nil, false, 0
 	c.mu.Unlock()
@@ -2302,10 +2404,15 @@ func (c *callbackQueue) pendingErr() error {
 func (c *callbackQueue) wait() {
 	id := goroutineID()
 	c.mu.Lock()
-	inCallback := c.running && c.id == id
-	c.mu.Unlock()
-	if !inCallback {
-		c.wg.Wait()
+	defer c.mu.Unlock()
+	if c.running && c.id == id {
+		return
+	}
+	for c.pending > 0 {
+		if c.cond == nil {
+			c.cond = sync.NewCond(&c.mu)
+		}
+		c.cond.Wait()
 	}
 }
 
