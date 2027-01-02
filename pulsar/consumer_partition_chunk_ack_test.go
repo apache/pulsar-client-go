@@ -19,16 +19,18 @@ package pulsar
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // newChunkAckTestConsumer returns a partitionConsumer with no broker behind it.
-// Acks sent with a response arrive on eventsCh as *ackRequest values, which the
-// test completes itself; acks without a response go to grouped.
+// Acks sent with a response arrive on eventsCh as *ackListRequest values, which
+// the test completes itself; acks without a response go to grouped.
 func newChunkAckTestConsumer() (*partitionConsumer, *[]MessageID) {
 	grouped := &[]MessageID{}
 	pc := &partitionConsumer{
@@ -54,13 +56,13 @@ func addTestChunkedMessage(pc *partitionConsumer) *chunkMessageID {
 	return cmid
 }
 
-func nextAckRequest(t *testing.T, eventsCh chan interface{}) *ackRequest {
+func nextAckListRequest(t *testing.T, eventsCh chan interface{}) *ackListRequest {
 	t.Helper()
 	select {
 	case ev := <-eventsCh:
-		req, ok := ev.(*ackRequest)
+		req, ok := ev.(*ackListRequest)
 		if !ok {
-			t.Fatalf("expected an ack request, got %T", ev)
+			t.Fatalf("expected an ack list request, got %T", ev)
 		}
 		return req
 	case <-time.After(2 * time.Second):
@@ -69,12 +71,21 @@ func nextAckRequest(t *testing.T, eventsCh chan interface{}) *ackRequest {
 	}
 }
 
+func ackListEntries(req *ackListRequest) []string {
+	entries := make([]string, 0, len(req.msgIDs))
+	for _, id := range req.msgIDs {
+		entries = append(entries, fmt.Sprintf("%d:%d", id.GetLedgerId(), id.GetEntryId()))
+	}
+	return entries
+}
+
 // TestChunkedMessageAckWithResponse verifies that acknowledging a chunked
-// message with AckWithResponse waits for the broker's answer to every chunk
-// and returns its error, and that a plain ack still goes through the grouping
-// tracker without waiting.
+// message with AckWithResponse sends every chunk ID in one CommandAck with a
+// request ID, waits for the broker's answer once, keeps the chunk tracker entry
+// until that answer succeeds, and returns the broker's error on failure. A
+// plain ack still goes through the grouping tracker without waiting.
 func TestChunkedMessageAckWithResponse(t *testing.T) {
-	t.Run("waits for the broker and returns its error", func(t *testing.T) {
+	t.Run("sends one command with every chunk ID and waits for the broker", func(t *testing.T) {
 		pc, grouped := newChunkAckTestConsumer()
 		cmid := addTestChunkedMessage(pc)
 
@@ -82,44 +93,43 @@ func TestChunkedMessageAckWithResponse(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- pc.AckIDWithResponse(cmid) }()
 
-		// The first chunk is acknowledged on its own and the call waits for it.
-		ev := nextAckRequest(t, pc.eventsCh)
-		assert.Equal(t, int64(1), ev.msgID.ledgerID)
-		assert.Equal(t, int64(1), ev.msgID.entryID)
+		req := nextAckListRequest(t, pc.eventsCh)
+		assert.ElementsMatch(t, []string{"1:1", "1:2"}, ackListEntries(req))
+		assert.NotNil(t, req.errCh, "the ack must wait for the broker with a request ID")
+		assert.Empty(t, pc.eventsCh, "every chunk ID must go in the same CommandAck")
+		assert.Len(t, pc.unAckChunksTracker.get(cmid), 2, "the tracker entry stays until the broker answers")
+
 		select {
 		case err := <-done:
-			t.Fatalf("AckIDWithResponse returned %v before the broker answered the first chunk", err)
+			t.Fatalf("AckIDWithResponse returned %v before the broker answered", err)
 		case <-time.After(50 * time.Millisecond):
 		}
-		close(ev.doneCh)
 
-		// The broker's error on the second chunk is returned to the caller.
-		ev = nextAckRequest(t, pc.eventsCh)
-		assert.Equal(t, int64(2), ev.msgID.entryID)
-		ev.err = brokerErr
-		close(ev.doneCh)
+		req.errCh <- brokerErr
 
 		select {
 		case err := <-done:
-			assert.ErrorIs(t, err, brokerErr)
+			var ackErr AckError
+			require.ErrorAs(t, err, &ackErr)
+			assert.ErrorIs(t, ackErr[cmid], brokerErr)
 		case <-time.After(2 * time.Second):
 			t.Fatal("AckIDWithResponse did not return after the broker answered")
 		}
+		assert.Len(t, pc.unAckChunksTracker.get(cmid), 2, "a failed ack keeps the tracker entry")
 		assert.Empty(t, *grouped, "ack with response must not use the grouping tracker")
 	})
 
-	t.Run("acks every chunk and clears the tracker on success", func(t *testing.T) {
+	t.Run("clears the tracker on success", func(t *testing.T) {
 		pc, grouped := newChunkAckTestConsumer()
 		cmid := addTestChunkedMessage(pc)
 
 		done := make(chan error, 1)
 		go func() { done <- pc.AckIDWithResponse(cmid) }()
 
-		for _, entryID := range []int64{1, 2} {
-			ev := nextAckRequest(t, pc.eventsCh)
-			assert.Equal(t, entryID, ev.msgID.entryID)
-			close(ev.doneCh)
-		}
+		req := nextAckListRequest(t, pc.eventsCh)
+		assert.ElementsMatch(t, []string{"1:1", "1:2"}, ackListEntries(req))
+		assert.NotNil(t, req.errCh)
+		req.errCh <- nil
 
 		select {
 		case err := <-done:
