@@ -88,6 +88,7 @@ func TestBatchBuilderFlushSetsHighestSequenceID(t *testing.T) {
 	require.NotNil(t, flushed)
 	require.NoError(t, flushed.Error)
 	require.Equal(t, uint64(5), flushed.SequenceID)
+	require.Equal(t, uint64(7), flushed.HighestSequenceID)
 
 	send, meta := parseSendFrame(t, flushed.BatchData.ReadableSlice())
 	require.Equal(t, uint64(5), send.GetSequenceId())
@@ -114,6 +115,7 @@ func TestKeyBasedBatchFlushDoesNotSetHighestSequenceID(t *testing.T) {
 		first := uint64(i + 1)
 		require.NoError(t, fb.Error)
 		require.Equal(t, first, fb.SequenceID)
+		require.Equal(t, first, fb.HighestSequenceID)
 		send, meta := parseSendFrame(t, fb.BatchData.ReadableSlice())
 		require.Equal(t, first, send.GetSequenceId())
 		require.Nil(t, send.HighestSequenceId)

@@ -69,6 +69,9 @@ type ConnectionListener interface {
 	// ReceivedSendReceipt receive and process the return value of the send command.
 	ReceivedSendReceipt(response *pb.CommandSendReceipt)
 
+	// ReceivedSendError receives the error the broker returned for a send command.
+	ReceivedSendError(sendError *pb.CommandSendError)
+
 	// ConnectionClosed is invoked when the broker closes the producer or connection.
 	ConnectionClosed(cnx Connection, closeProducer *pb.CommandCloseProducer)
 
@@ -1021,7 +1024,9 @@ func (c *connection) handleSendError(sendError *pb.CommandSendError) {
 
 	switch sendError.GetError() {
 	case pb.ServerError_NotAllowedError:
-		_, ok := c.deletePendingProducers(producerID)
+		c.mu.RLock()
+		producer, ok := c.listeners[producerID]
+		c.mu.RUnlock()
 		if !ok {
 			c.log.Warnf("Received unexpected error response for request %d of type %s",
 				producerID, sendError.GetError())
@@ -1029,6 +1034,7 @@ func (c *connection) handleSendError(sendError *pb.CommandSendError) {
 		}
 
 		c.log.Warnf("server error: %s: %s", sendError.GetError(), sendError.GetMessage())
+		producer.ReceivedSendError(sendError)
 	case pb.ServerError_TopicTerminatedError:
 		_, ok := c.deletePendingProducers(producerID)
 		if !ok {

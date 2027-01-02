@@ -1855,6 +1855,238 @@ func TestReceivedSendReceiptTracksLatestPublishedSequenceID(t *testing.T) {
 	require.Zero(t, q.Size())
 }
 
+// A send error that refuses one message fails that message at once with the
+// broker's reason and leaves the later messages pending for their receipts.
+func TestReceivedSendErrorFailsRefusedMessageAndKeepsProducer(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	_, callbackErrs := enqueuePendingSends(p, 1, 2)
+
+	p.ReceivedSendError(&pb.CommandSendError{
+		SequenceId: proto.Uint64(1),
+		Error:      pb.ServerError_NotAllowedError.Enum(),
+		Message:    proto.String("delay is larger than the allowed maximum"),
+	})
+	p.sendErrorCallbacks.wait()
+
+	err := callbackErrs[1]
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "NotAllowedError")
+	require.Contains(t, err.Error(), "delay is larger than the allowed maximum")
+	var pulsarErr *Error
+	require.ErrorAs(t, err, &pulsarErr)
+	require.Equal(t, NotAllowedError, pulsarErr.Result())
+	require.NoError(t, callbackErrs[2])
+	require.Equal(t, 1, q.Size())
+
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(2),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(2)},
+	})
+	require.NoError(t, callbackErrs[2])
+	require.Zero(t, q.Size())
+}
+
+// enqueuePendingItem queues one pending item holding a send request per sequence id, sent with
+// highestSequenceID as the batch's highest_sequence_id, and records each callback's error.
+func enqueuePendingItem(p *partitionProducer, highestSequenceID uint64, seqs ...uint64) map[uint64]error {
+	callbackErrs := map[uint64]error{}
+	ctx, cancel := context.WithCancel(context.Background())
+	pi := &pendingItem{
+		ctx: ctx, cancel: cancel, buffer: internal.NewBuffer(1),
+		sequenceID: seqs[0], highestSequenceID: highestSequenceID,
+		createdAt: time.Now(), sentAt: time.Now(),
+	}
+	for _, seq := range seqs {
+		seq := seq
+		pi.sendRequests = append(pi.sendRequests, &sendRequest{
+			producer: p, pool: &sync.Pool{}, msg: &ProducerMessage{},
+			callbackOnce: &sync.Once{}, publishTime: time.Now(),
+			callback: func(_ MessageID, _ *ProducerMessage, err error) {
+				callbackErrs[seq] = err
+			},
+		})
+	}
+	pi.buffer.Retain()
+	p.pendingQueue.Put(pi)
+	return callbackErrs
+}
+
+// The broker answers a refused batch with the highest_sequence_id the SEND carried, not with the
+// batch's first sequence id. The refusal has to fail every message of the batch and leave the
+// messages written after it pending for their receipts.
+func TestReceivedSendErrorFailsRefusedBatchByHighestSequenceID(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	batchErrs := enqueuePendingItem(p, 7, 5, 6, 7)
+	_, nextErrs := enqueuePendingSends(p, 8)
+
+	p.ReceivedSendError(&pb.CommandSendError{
+		SequenceId: proto.Uint64(7),
+		Error:      pb.ServerError_NotAllowedError.Enum(),
+		Message:    proto.String("delay is larger than the allowed maximum"),
+	})
+	p.sendErrorCallbacks.wait()
+
+	for _, seq := range []uint64{5, 6, 7} {
+		require.Error(t, batchErrs[seq])
+		require.Same(t, batchErrs[5], batchErrs[seq])
+	}
+	require.Equal(t, 1, q.Size())
+
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(8),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(8)},
+	})
+	require.NoError(t, nextErrs[8])
+	require.Zero(t, q.Size())
+}
+
+// The broker refuses a message at once but sends its receipt only after persisting, so the
+// refusal of a message usually arrives before the receipts of the messages written before it.
+// The refused message is failed when it reaches the head, and the receipt of the message before
+// it completes normally instead of looking ahead of the head.
+func TestReceivedSendErrorAheadOfEarlierReceiptFailsAtHead(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	_, callbackErrs := enqueuePendingSends(p, 1, 2)
+
+	// Message 2 is refused while message 1 is still waiting for its receipt.
+	p.ReceivedSendError(&pb.CommandSendError{
+		SequenceId: proto.Uint64(2),
+		Error:      pb.ServerError_NotAllowedError.Enum(),
+		Message:    proto.String("delay is larger than the allowed maximum"),
+	})
+	require.Equal(t, 2, q.Size())
+	require.Nil(t, callbackErrs[1])
+	require.Nil(t, callbackErrs[2])
+
+	// The receipt of message 1 completes it, and message 2 fails as it reaches the head.
+	p.ReceivedSendReceipt(&pb.CommandSendReceipt{
+		SequenceId: proto.Uint64(1),
+		MessageId:  &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(1)},
+	})
+	p.sendErrorCallbacks.wait()
+
+	require.NoError(t, callbackErrs[1])
+	require.Error(t, callbackErrs[2])
+	require.Contains(t, callbackErrs[2].Error(), "delay is larger than the allowed maximum")
+	require.Zero(t, q.Size())
+}
+
+// A refused message's callback runs off the connection's read goroutine: the read goroutine must
+// not wait for a callback that blocks, which would stall every producer on the connection.
+func TestReceivedSendErrorRunsCallbackOffTheReadGoroutine(t *testing.T) {
+	p, q := newReceiptTestProducer()
+	cbEntered, cbRelease := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	pi := &pendingItem{
+		ctx: ctx, cancel: cancel, buffer: internal.NewBuffer(1),
+		sequenceID: 1, highestSequenceID: 1, createdAt: time.Now(), sentAt: time.Now(),
+		sendRequests: []interface{}{&sendRequest{
+			producer: p, pool: &sync.Pool{}, msg: &ProducerMessage{},
+			callbackOnce: &sync.Once{}, publishTime: time.Now(),
+			callback: func(_ MessageID, _ *ProducerMessage, _ error) {
+				close(cbEntered)
+				<-cbRelease
+			},
+		}},
+	}
+	pi.buffer.Retain()
+	q.Put(pi)
+
+	sendErrorDone := runAsync(func() {
+		p.ReceivedSendError(&pb.CommandSendError{
+			SequenceId: proto.Uint64(1),
+			Error:      pb.ServerError_NotAllowedError.Enum(),
+			Message:    proto.String("delay is larger than the allowed maximum"),
+		})
+	})
+	awaitSignal(t, cbEntered, "the refused message callback to run")
+	awaitSignal(t, sendErrorDone, "ReceivedSendError to return while the callback runs")
+	require.Zero(t, q.Size())
+
+	close(cbRelease)
+	p.sendErrorCallbacks.wait()
+	require.Zero(t, pi.buffer.RefCnt())
+	require.ErrorIs(t, pi.ctx.Err(), context.Canceled)
+}
+
+// The callback of a refused message may close the producer. It runs on the send error callbacks
+// goroutine, so Close does not wait for a response only the connection's read goroutine can
+// receive, and it still completes.
+func TestRefusedMessageCallbackClosesProducer(t *testing.T) {
+	p := newClosableTestProducer(t, 1)
+	pp := newTestTopLevelProducer(p)
+	startEventLoop(p)
+	cbErr := make(chan error, 1)
+	addPendingSend(t, p, func(_ MessageID, _ *ProducerMessage, err error) {
+		pp.Close()
+		cbErr <- err
+	})
+
+	p.ReceivedSendError(&pb.CommandSendError{
+		SequenceId: proto.Uint64(1),
+		Error:      pb.ServerError_NotAllowedError.Enum(),
+		Message:    proto.String("delay is larger than the allowed maximum"),
+	})
+
+	select {
+	case err := <-cbErr:
+		var pulsarErr *Error
+		require.ErrorAs(t, err, &pulsarErr)
+		require.Equal(t, NotAllowedError, pulsarErr.Result())
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close called from the refused message callback did not return")
+	}
+}
+
+// A batch is sent with highest_sequence_id and the pending item records it, so a refusal the
+// broker sends for that id fails every message of the batch.
+func TestReceivedSendErrorFailsRefusedBatchSentWithHighestSequenceID(t *testing.T) {
+	p := newClosableTestProducer(t, 4)
+	cnx := &frameRecordingConnection{}
+	p._setConn(cnx)
+	setTestBatchBuilder(t, p, DefaultBatchBuilder, internalcrypto.NewNoopEncryptor())
+
+	const messages = 3
+	results := make(chan error, messages)
+	for i := 0; i < messages; i++ {
+		p.SendAsync(context.Background(), &ProducerMessage{Payload: []byte("batched")},
+			func(_ MessageID, _ *ProducerMessage, err error) { results <- err })
+		p.internalSend(<-p.dataChan)
+	}
+	p.internalFlushCurrentBatch()
+
+	require.Len(t, cnx.sends, 1)
+	require.Equal(t, uint64(0), cnx.sends[0].GetSequenceId())
+	require.Equal(t, uint64(messages-1), cnx.sends[0].GetHighestSequenceId())
+	require.Equal(t, 1, p.pendingQueue.Size())
+	item := p.pendingQueue.Peek().(*pendingItem)
+	require.Equal(t, uint64(0), item.sequenceID)
+	require.Equal(t, uint64(messages-1), item.highestSequenceID)
+
+	p.ReceivedSendError(&pb.CommandSendError{
+		SequenceId: proto.Uint64(messages - 1),
+		Error:      pb.ServerError_NotAllowedError.Enum(),
+		Message:    proto.String("delay is larger than the allowed maximum"),
+	})
+	p.sendErrorCallbacks.wait()
+	require.Zero(t, p.pendingQueue.Size())
+
+	for i := 0; i < messages; i++ {
+		select {
+		case err := <-results:
+			var pulsarErr *Error
+			require.ErrorAs(t, err, &pulsarErr)
+			require.Equal(t, NotAllowedError, pulsarErr.Result())
+			require.Contains(t, err.Error(), "delay is larger than the allowed maximum")
+		case <-time.After(5 * time.Second):
+			t.Fatalf("callback %d of %d was never invoked", i+1, messages)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		require.True(t, p.publishSemaphore.TryAcquire(), "permit %d was not released", i)
+	}
+}
+
 func newReceiptTestProducer() (*partitionProducer, internal.BlockingQueue) {
 	q := internal.NewBlockingQueue(2)
 	p := &partitionProducer{

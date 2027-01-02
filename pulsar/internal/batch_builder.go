@@ -72,8 +72,12 @@ type BatchBuilder interface {
 type FlushBatch struct {
 	BatchData  Buffer
 	SequenceID uint64
-	Callbacks  []interface{}
-	Error      error
+	// HighestSequenceID is the last sequence id in the batch: the highest_sequence_id the SEND carries,
+	// or SequenceID when it carries none. The broker answers a receipt and a send error for the batch
+	// with this id.
+	HighestSequenceID uint64
+	Callbacks         []interface{}
+	Error             error
 }
 
 // batchContainer wraps the objects needed to a batch.
@@ -296,21 +300,28 @@ func (bc *batchContainer) Flush() *FlushBatch {
 	buffer.SetReleaseCallback(func() { bufferCount.Dec() })
 
 	sequenceID := uint64(0)
+	highestSequenceID := uint64(0)
 	var err error
 	if err = serializeMessage(
 		buffer, bc.cmdSend, bc.msgMetadata, bc.buffer, bc.compressionProvider,
 		bc.encryptor, bc.maxMessageSize, true,
 	); err == nil { // no error in serializing Batch
 		sequenceID = bc.cmdSend.Send.GetSequenceId()
+		highestSequenceID = sequenceID
+		if bc.setHighestSequenceID {
+			// The broker answers the batch with the highest_sequence_id the SEND carries.
+			highestSequenceID = bc.cmdSend.Send.GetHighestSequenceId()
+		}
 	}
 
 	callbacks := bc.callbacks
 	bc.reset()
 	return &FlushBatch{
-		BatchData:  buffer,
-		SequenceID: sequenceID,
-		Callbacks:  callbacks,
-		Error:      err,
+		BatchData:         buffer,
+		SequenceID:        sequenceID,
+		HighestSequenceID: highestSequenceID,
+		Callbacks:         callbacks,
+		Error:             err,
 	}
 }
 

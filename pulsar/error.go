@@ -129,6 +129,9 @@ const (
 	// but the transaction coordinator feature is not enabled in the system or the transaction coordinator
 	// has not initialized
 	TransactionCoordinatorNotEnabled
+	// NotAllowedError means the broker refused a message it does not allow, for example a delayed
+	// delivery longer than the namespace allows. Sending the same message again is refused again.
+	NotAllowedError
 )
 
 // Error implement error interface, composed of two parts: msg and result.
@@ -249,6 +252,8 @@ func getResultStr(r Result) string {
 		return "ClientMemoryBufferIsFull"
 	case TransactionNoFoundError:
 		return "TransactionNoFoundError"
+	case NotAllowedError:
+		return "NotAllowedError"
 	default:
 		return fmt.Sprintf("Result(%d)", r)
 	}
